@@ -171,7 +171,7 @@ fn ls_with_a_status_lists_the_briefs_of_that_status() {
     // Filed is where the file is; the archived brief has no header to say so.
     assert_eq!(
         a.board(&["ls", "--status", "filed"]).ok(),
-        "90 filed archive\n126 filed login\n"
+        "126 filed login\n90 filed archive\n"
     );
 }
 
@@ -1180,7 +1180,7 @@ fn a_filed_brief_with_unpushed_commits_is_listed_as_unpushed() {
     assert_eq!(ls(&["--status", "unpushed"]), "1 unpushed one\n");
     assert_eq!(
         ls(&["--status", "filed"]),
-        "12 filed twelve\n120 filed more\n"
+        "120 filed more\n12 filed twelve\n"
     );
     assert!(
         a.board(&["ls"])
@@ -1205,7 +1205,7 @@ fn a_filed_brief_with_unpushed_commits_is_listed_as_unpushed() {
     assert_eq!(ls(&["--status", "unpushed"]), "");
     assert_eq!(
         ls(&["--status", "filed"]),
-        "1 filed one\n12 filed twelve\n120 filed more\n"
+        "120 filed more\n12 filed twelve\n1 filed one\n"
     );
     // A log encoding with NUL bytes in it does not split the messages.
     a.git(&a.proj(), ["config", "i18n.logOutputEncoding", "UTF-16"]);

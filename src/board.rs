@@ -694,7 +694,8 @@ pub struct Snapshot {
     pub open: Vec<BriefRow>,
     /// The briefs in `briefs/parked/`, by number.
     pub parked: Vec<BriefRow>,
-    /// The briefs in `briefs/done/` that are not unpushed, by number.
+    /// The briefs in `briefs/done/` that are not unpushed, by number from
+    /// the highest.
     pub filed: Vec<BriefRow>,
     pub chores: Vec<ListRow>,
     pub backlog: Vec<ListRow>,
@@ -861,8 +862,11 @@ pub const UNPUSHED: &str = "unpushed";
 /// [`BriefRow::rank`], the queued ones in queue order ([`QueuePlace`]),
 /// then by number. One order for `ls` and the TUI, which hold a brief as a
 /// row or as an item: `row` gives an item's row and where its file is.
-/// Parked and filed ones go by number: the place decides their status
-/// ([`BriefFile::status`]), so all rank alike.
+/// Parked ones go by number, filed ones by number from the highest, latest
+/// first (owner, 2026-11-27): the place decides their status
+/// ([`BriefFile::status`]), so all rank alike. Latest by number, not by the
+/// `filed:` time: a brief filed by hand may have no header, and the number
+/// is what the row shows.
 pub(crate) fn arrange<T>(
     briefs: impl IntoIterator<Item = T>,
     unpushed: &BTreeSet<BriefId>,
@@ -889,7 +893,7 @@ pub(crate) fn arrange<T>(
     Arranged {
         open: sorted(open),
         parked: sorted(parked),
-        filed: sorted(filed),
+        filed: sorted(filed).into_iter().rev().collect(),
     }
 }
 
@@ -1039,7 +1043,7 @@ mod tests {
         );
         assert_eq!(
             listed(snapshot.briefs(Some(Shown::Status(Status::Filed)))),
-            ["7 filed older", "10 filed old"]
+            ["10 filed old", "7 filed older"]
         );
         assert_eq!(
             listed(snapshot.briefs(Some(Shown::Status(Status::Blocked)))).len(),
@@ -1080,7 +1084,7 @@ mod tests {
         );
         assert_eq!(
             listed(snapshot.briefs(Some(Shown::Status(Status::Filed)))),
-            ["10 filed old", "120 filed other"]
+            ["120 filed other", "10 filed old"]
         );
         assert_eq!(
             listed(snapshot.briefs(Some(Shown::Status(Status::Queued)))),
@@ -1159,22 +1163,31 @@ mod tests {
     }
 
     proptest! {
-        /// Every brief is on the board once, in one of the two lists, and
-        /// each status lists exactly its briefs.
+        /// Every brief is on the board once, in one of the three lists,
+        /// each status lists exactly its briefs, and each list is in its
+        /// order: the filed one latest first.
         #[test]
         fn every_brief_is_listed_once(
-            briefs in prop::collection::btree_map(
-                (0u32..40, any::<bool>()),
+            placed in prop::collection::btree_map(
+                (0u32..40, 0u8..3),
                 any_status_line(),
                 0..12,
             ),
+            // Filed and never unpushed (above the numbers `unpushed` draws
+            // from): at least two in every case, so the order of the filed
+            // list is put to the test in each.
+            done in prop::collection::btree_map(40u32..80, any_status_line(), 2..5),
             unpushed in prop::collection::btree_set(0u32..40, 0..6),
         ) {
+            let briefs: std::collections::BTreeMap<(u32, u8), &str> = placed
+                .into_iter()
+                .chain(done.into_iter().map(|(number, status)| ((number, 2), status)))
+                .collect();
             let files: Vec<BriefFile> = briefs
                 .iter()
-                .map(|((number, filed), status)| {
-                    let done = if *filed { "done/" } else { "" };
-                    brief(&format!("briefs/{done}{number}-x.md"), status)
+                .map(|((number, place), status)| {
+                    let dir = ["", "parked/", "done/"][usize::from(*place)];
+                    brief(&format!("briefs/{dir}{number}-x.md"), status)
                 })
                 .collect();
             let set: BTreeSet<BriefId> = unpushed.iter().copied().map(BriefId::new).collect();
@@ -1185,19 +1198,34 @@ mod tests {
             };
             let mut open = numbers(snapshot.briefs(None).collect());
             let filed = numbers(snapshot.briefs(Some(Shown::Status(Status::Filed))).collect());
-            // Open: outside `briefs/done/`, or in it and unpushed.
-            let expected = |want: bool| -> Vec<u32> {
+            let parked = numbers(snapshot.parked.iter().collect());
+            // Each list's numbers, ascending. Open: in `briefs/`, or in
+            // `briefs/done/` and unpushed.
+            let expected = |list: Place| -> Vec<u32> {
                 briefs
                     .keys()
-                    .filter(|(n, filed)| (!*filed || unpushed.contains(n)) != want)
+                    .filter(|(n, place)| {
+                        list == match place {
+                            0 => Place::Open,
+                            1 => Place::Parked,
+                            _ if unpushed.contains(n) => Place::Open,
+                            _ => Place::Done,
+                        }
+                    })
                     .map(|(n, _)| *n)
                     .collect()
             };
-            prop_assert_eq!(&filed, &expected(true));
+            // Latest first: by number, from the highest.
+            prop_assert_eq!(
+                &filed,
+                &expected(Place::Done).into_iter().rev().collect::<Vec<_>>()
+            );
+            prop_assert!(filed.len() >= 2);
+            prop_assert_eq!(&parked, &expected(Place::Parked));
             let labelled = numbers(snapshot.briefs(Some(Shown::Unpushed)).collect());
             let want: Vec<u32> = briefs
                 .keys()
-                .filter(|(n, filed)| *filed && unpushed.contains(n))
+                .filter(|(n, place)| *place == 2 && unpushed.contains(n))
                 .map(|(n, _)| *n)
                 .collect();
             let mut got = labelled.clone();
@@ -1211,15 +1239,16 @@ mod tests {
                 .collect();
             prop_assert!(keys.is_sorted(), "{:?}", keys);
             open.sort_unstable();
-            prop_assert_eq!(&open, &expected(false));
+            prop_assert_eq!(&open, &expected(Place::Open));
 
             // The statuses and `unpushed` split the open briefs; what none
-            // of them lists is shown as unknown.
+            // of them lists is shown as unknown. Parked and filed are lists
+            // of their own.
             let mut by_status = labelled.len();
             for status in Status::ALL {
                 let rows: Vec<&BriefRow> = snapshot.briefs(Some(Shown::Status(status))).collect();
                 prop_assert!(rows.iter().all(|row| row.status == Some(status) && !row.unpushed));
-                if status != Status::Filed {
+                if !matches!(status, Status::Filed | Status::Parked) {
                     by_status += rows.len();
                 }
             }

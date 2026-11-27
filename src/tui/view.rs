@@ -926,6 +926,43 @@ mod tests {
         assert_eq!(commands, Vec::<Command>::new());
     }
 
+    /// The Filed tab lists latest first, by number from the highest,
+    /// whatever order the files come in; the cursor starts on the newest.
+    #[test]
+    fn the_filed_tab_lists_the_latest_first() {
+        let data = from_files(
+            &[
+                ("briefs/1-open.md", "status: draft\n"),
+                ("briefs/done/12-mid.md", "status: filed\n"),
+                ("briefs/done/3-old.md", "status: filed\n"),
+                ("briefs/done/40-new.md", "status: filed\n"),
+                ("briefs/done/9-older.md", "status: filed\n"),
+            ],
+            &[],
+            &[],
+        );
+        let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
+        let lines = screen(&press(state, "]]"));
+        let rows: Vec<String> = lines
+            .iter()
+            .take_while(|line| !line.starts_with("╰"))
+            .skip(1)
+            .map(|line| line.split('│').nth(1).unwrap().trim_end().to_owned())
+            .filter(|row| !row.trim().is_empty())
+            .collect();
+        let numbers: Vec<&str> = rows
+            .iter()
+            .map(|row| {
+                row.trim_start_matches(['▶', ' '])
+                    .split(' ')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(numbers, ["40", "12", "9", "3"], "{rows:?}");
+        assert!(rows[0].starts_with("▶40 "), "{rows:?}");
+    }
+
     /// The board of the count tests: briefs 1 and 2 open, 3 filed and
     /// unpushed (so in the Briefs tab), 4 to 6 filed, 7 and 8 parked, three
     /// of them `red`; five chores in two groups; ten backlog items in three
