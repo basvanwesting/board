@@ -7,10 +7,15 @@
 //! `next`, which skips a brief whose target is unsatisfied; on chores and
 //! backlog items it is shown, never enforced. So no order of the queue can
 //! break a dependency, and `queue --first` needs no check of its own.
+//!
+//! A talk can be waited on (a brief that needs a decision still being
+//! talked over) and waits on nothing itself: a talk is the owner's and the
+//! planner's to keep going, and nothing claims it.
 
 use crate::brief::Status;
 use crate::id::{BacklogId, ItemId, ListId};
 use crate::project::Project;
+use crate::talk::TalkStatus;
 
 /// The header key.
 pub(crate) const KEY: &str = "after";
@@ -35,6 +40,8 @@ fn value_of(project: &Project, id: ItemId) -> Option<&[u8]> {
             let list = list_id(id)?;
             project.list(list.kind()).get(list.get())?.get(KEY)
         }
+        // A talk waits on nothing: an `after:` typed into one is not read.
+        ItemId::Talk(_) => None,
     }
 }
 
@@ -43,11 +50,11 @@ pub(crate) fn target_of(project: &Project, id: ItemId) -> Option<ItemId> {
     value_of(project, id).and_then(parse)
 }
 
-/// Whether a wait on `target` is over: a brief that is reported or filed,
-/// or no file with that id on the board (a chore done, a backlog item
-/// dropped or closed, a brief deleted by hand, or an id never given: a
-/// hand-written `after:` the write-time check never saw, which so holds
-/// nothing up). One rule for every kind of target.
+/// Whether a wait on `target` is over: a brief that is reported or filed, a
+/// talk that is filed, or no file with that id on the board (a chore done,
+/// a backlog item dropped or closed, a brief or talk deleted by hand, or an
+/// id never given: a hand-written `after:` the write-time check never saw,
+/// which so holds nothing up). One rule for every kind of target.
 pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
     match target {
         ItemId::Brief(number) => project
@@ -61,6 +68,11 @@ pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
             };
             project.list(list.kind()).get(list.get()).is_none()
         }
+        ItemId::Talk(id) => project
+            .talks()
+            .iter()
+            .filter(|file| file.id == id)
+            .all(|file| file.status() == Ok(TalkStatus::Filed)),
     }
 }
 
@@ -132,7 +144,7 @@ fn closing(id: ItemId, target: ItemId) -> String {
 /// A chore's or backlog item's id as the lists take it.
 fn list_id(id: ItemId) -> Option<ListId> {
     match id {
-        ItemId::Brief(_) => None,
+        ItemId::Brief(_) | ItemId::Talk(_) => None,
         ItemId::Chore(chore) => Some(ListId::Chore(chore)),
         ItemId::Backlog(backlog) => Some(ListId::Backlog(backlog)),
     }

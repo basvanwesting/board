@@ -14,13 +14,14 @@ Three parties:
 - **Worker**: an agent session in the same project that claims the next brief, implements it, commits and reports.
 - **User**: approves designs, does what only a human can, and keeps the board open in a pane of their own.
 
-Three lists, one board per project:
+Four kinds of item, one board per project:
 
+- **Talks** (`t7`): a feature under discussion between the user and the planner, before it is a brief: the user's words and the planner's questions with their answers, each an entry the tool heads with its time and who spoke. A talk waits on you while it is `asked`, so a question is not lost in the planner's transcript. It never becomes a brief: it ends filed in `talks/done/`, with what became of it (the briefs it yielded, the backlog item it was set aside as, or that it was dropped).
 - **Briefs** (`126`): one markdown file per piece of work: the planner's design, then the worker's questions and report. Numbered per project. Written by the planner, moved along by both; it ends filed.
 - **Chores** (`c12`): an action of the user's that a brief leaves behind (a deploy, an edit on production, something to judge by eye). A file of its own with a title, a group, and when the title does not show how to see it is done, a check: a chore expires unannounced, and the check is how to see it did. It ends deleted, by the user or the planner.
 - **Backlog** (`b41`): an unrefined item for later, a file of its own with a title and a group. Added on the user's word or from a worker's out-of-scope findings; it ends deleted, closed by the brief that resolves it or dropped.
 
-An item is listed as one line, its ID first (`b41 Dark mode  (from 126)`), so it copies and greps cleanly; its file is named by the ID (`backlog/b41.md`). Header lines hold what the board needs (`id`, `group`, a chore's `check`, `from`, `created`), then the `# ` title and, when there is one, the body: Markdown, kept as written, so a query or a list reads and copies whole. A body is written from stdin with `board add backlog "<text>" --body`, added to with `board amend <id>` and rewritten with `board amend <id> --replace`, or edited by hand; `board show <id>`, the TUI's preview and `yy` show the whole file, header included, as they do a brief's. Items have no order: both lists show by group, then by ID, which is the order they were made in. An item added without a group (`board add backlog "<text>"`) goes to `Default`, and `board group c1 b4 --to "<name>"` moves items, chores and backlog items alike, into a group in one commit; the groups are the planner's to keep few and balanced. Git history is the archive of everything deleted.
+An item is listed as one line, its ID first (`b41 Dark mode  (from 126)`), so it copies and greps cleanly; a chore's, backlog item's or talk's file is named by the ID (`backlog/b41.md`, `talks/t7.md`). Header lines hold what the board needs (`id`, `group`, a chore's `check`, `from`, `created`), then the `# ` title and, when there is one, the body: Markdown, kept as written, so a query or a list reads and copies whole. A body is written from stdin with `board add backlog "<text>" --body`, added to with `board amend <id>` and rewritten with `board amend <id> --replace`, or edited by hand; `board show <id>`, the TUI's preview and `yy` show the whole file, header included, as they do a brief's. Items have no order: both lists show by group, then by ID, which is the order they were made in. An item added without a group (`board add backlog "<text>"`) goes to `Default`, and `board group c1 b4 --to "<name>"` moves items, chores and backlog items alike, into a group in one commit; the groups are the planner's to keep few and balanced. Git history is the archive of everything deleted.
 
 ## The life of a brief
 
@@ -43,6 +44,21 @@ draft → parked → queued
 
 `board queue <id> --closes b41,b52` names the backlog items the brief resolves. `board queue <id> --after <id>` makes it wait: `board next` skips it until that brief is reported or filed, or that chore or backlog item is gone, and says what the queue waits on when nothing else is left (`queue empty, 1 waiting on c9`). `board park <id>` parks a finished brief in `briefs/parked/` instead of queueing it, for briefs the planner wrote from a report that wait for your word; `board queue <id>` releases one, `board queue --parked` all, and `Q` in the TUI one, asked first. `board file <id> --not-built` files a brief that built nothing because a premise failed, and keeps the backlog items it closes. `board queue <id> --first` puts a queued brief before the others (the latest one put first wins). Chores and backlog items can wait too (`board add chore "<text>" --after <id>`, or later `board after <id> <id>`, `board after <id> --none`), shown at the end of their line (`c3 Clean  after c9`) and never enforced. `board file <id>` checks the repository it runs in, also when the board is named (`board file <id> --board shop`), for commits carrying the trailer `Brief: <id>` on a line of their own (a rebase keeps it, where it would change every SHA), refuses a brief with none (`board file <id> --no-commits` for one that changed no code, such as an investigation), deletes the backlog items it closes and moves the brief to `briefs/done/`. `board amend <id>` adds to a queued, started or blocked brief without changing who has it; only on a blocked one does it resume the work.
 
+## The life of a talk
+
+```text
+discussing ⇄ asked → filed
+discussing → filed
+```
+
+| Status | Meaning | Who moves it there | Command |
+|---|---|---|---|
+| `discussing` | The planner is on it: just added, or answered. | you, through the planner | `board add talk "<text>"`, `board amend <id>` |
+| `asked` | The planner asked you a question and waits for your answer; `asked:` says since when. | planner | `board ask <id>` |
+| `filed` | Concluded; the file moves to `talks/done/`, a closed record. | planner | `board file <id> "<text>"` |
+
+`board add talk "<text>"` reads your words from stdin and prints the new ID; `board ask <id>` and `board amend <id>` read the question and the answer from stdin, so a question carries its options over several lines. `board ls talks` lists the open talks, the asked ones first, the longest waiting first; `board ls talks --status filed` the filed ones, the highest ID first, as filed briefs go by number. A talk set aside for later is a backlog item made from it (`board add backlog "<text>" --from <id>`), and then filed as set aside. A brief can wait on a talk (`board queue <id> --after <id>`) until the talk is filed; a talk waits on nothing.
+
 ## Install and setup
 
 ```sh
@@ -58,6 +74,8 @@ A command finds its project's board from the directory it runs in: the path of t
 ```text
 board-data/
   shop/
+    talks/t1.md
+    talks/done/
     briefs/1-fix-login.md
     briefs/done/
     chores/c1.md
@@ -66,7 +84,7 @@ board-data/
 
 ## Usage
 
-The planner runs `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls briefs --status reported` and `board show <id>`. The worker runs `board next`, `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
+The planner runs `board add talk "<text>"` with your words, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The worker runs `board next`, `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
 
 A session in `~/Work/shop`, from a backlog item to a filed brief:
 
@@ -95,7 +113,7 @@ $ board done c1
 done c1
 ```
 
-The user runs `board` without a command for the TUI (piped, it prints the board as `board ls` does). On the left three panels: Briefs (tabs Briefs, the open ones and the unpushed, Parked and Filed), Chores and Backlog by group, each titled with its jump key (`[1]`) and how many items each tab holds (`Chores (5)`, `Backlog (3/10)` under a filter; Filed has no count); on the right a preview of the item under the cursor, `[0]`; at the bottom the project, the sync state and the brief in flight. The keys to start with:
+The user runs `board` without a command for the TUI (piped, it prints the board as `board ls` does, the talks first). The TUI shows no talks yet. On the left three panels: Briefs (tabs Briefs, the open ones and the unpushed, Parked and Filed), Chores and Backlog by group, each titled with its jump key (`[1]`) and how many items each tab holds (`Chores (5)`, `Backlog (3/10)` under a filter; Filed has no count); on the right a preview of the item under the cursor, `[0]`; at the bottom the project, the sync state and the brief in flight. The keys to start with:
 
 - `j`/`k` move, `1` `2` `3` or Tab focus a panel, `0` or Enter scrolls the preview, `/` filters the panel.
 - A click focuses a pane and selects the row clicked, or shows the Briefs tab whose label it is on; the wheel moves as `j`/`k`. The TUI captures the mouse for that, so selecting text with the mouse takes the terminal's bypass (Shift-drag in most); `y`, `Y` and `yy` copy.
@@ -106,7 +124,7 @@ The TUI edits no text itself: every action is the CLI command of the same name, 
 
 ## Sync
 
-The tool is the only thing that runs git in the board-data clone, and it pushes: the board is shared data, not code waiting for review. Every write takes a lock, commits any hand edits, fetches and merges, applies the change, commits and pushes (but with the local flag, below); reads never touch the network. Editing an item's or a brief's file in an editor is fine: the next write commits it. `board sync` brings the clone and the remote together without a change of its own; `board lint` checks the files (an item's ID or keys, a brief's number or status, a misnamed file) and is also run after every write of a project. `board sync` is also the one command that runs in the board-data clone itself without naming a board: it syncs every project's hand edits there, without lint. An item or a brief changed on two machines keeps the remote's version, and the other is saved beside it as `<file>.local` for you to merge; an item deleted on one machine is deleted, whatever the other did to it. A write that hands out an ID needs the remote, and so does `board next`: it tries up to eight pushes and is refused when none gets through. Every other write is local first (owner, 2026-11-27): two pushes at most, and when both fail it still succeeds, its commit kept on the clone (`not pushed yet`) to go out with the next write that pushes, or with `board sync`. A local-first write with the local flag (`board retitle <id> "<text>" --local`) makes no fetch and no push at all, and its commit waits on the clone in the same way: an agent changing many items runs `board sync`, then a flagged command per item (`board amend <id> --replace --local`), then `board sync`, one push for them all. The flag is refused on the four commands that need the remote, on `board sync`, and on what writes nothing (`ls`, `show`, `lint` and the TUI).
+The tool is the only thing that runs git in the board-data clone, and it pushes: the board is shared data, not code waiting for review. Every write takes a lock, commits any hand edits, fetches and merges, applies the change, commits and pushes (but with the local flag, below); reads never touch the network. Editing an item's or a brief's file in an editor is fine: the next write commits it. `board sync` brings the clone and the remote together without a change of its own; `board lint` checks the files (an item's or talk's ID or keys, a brief's number or status, a talk's status, a misnamed file) and is also run after every write of a project. `board sync` is also the one command that runs in the board-data clone itself without naming a board: it syncs every project's hand edits there, without lint. An item, a brief or a talk changed on two machines keeps the remote's version, and the other is saved beside it as `<file>.local` for you to merge; an item deleted on one machine is deleted, whatever the other did to it. A write that hands out an ID needs the remote, and so does `board next`: it tries up to eight pushes and is refused when none gets through. Every other write is local first (owner, 2026-11-27): two pushes at most, and when both fail it still succeeds, its commit kept on the clone (`not pushed yet`) to go out with the next write that pushes, or with `board sync`. A local-first write with the local flag (`board retitle <id> "<text>" --local`) makes no fetch and no push at all, and its commit waits on the clone in the same way: an agent changing many items runs `board sync`, then a flagged command per item (`board amend <id> --replace --local`), then `board sync`, one push for them all. The flag is refused on the five commands that need the remote (`add chore`, `add backlog`, `add talk`, `new brief`, `next`), on `board sync`, and on what writes nothing (`ls`, `show`, `lint` and the TUI).
 
 ## The planner skill
 

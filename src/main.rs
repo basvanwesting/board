@@ -3,10 +3,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
     EmptyText, Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore,
-    Next, Queueing, Shown, Slug, Snapshot, Text,
+    Next, Queueing, Shown, Slug, Snapshot, TalkId, TalkRow, Text,
 };
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
@@ -30,17 +31,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List the open briefs, the chores and the backlog, or one of the three
+    /// List the open talks, the open briefs, the chores and the backlog, or
+    /// one of the four
     Ls {
         kind: Option<Kind>,
         /// The briefs shown with this word: a status, or `unpushed` (filed,
-        /// with commits not yet pushed); `filed` lists the other filed ones
+        /// with commits not yet pushed); `filed` lists the other filed ones.
+        /// With `talks`: discussing, asked or filed
         #[arg(long, value_name = "STATUS")]
-        status: Option<Shown>,
+        status: Option<String>,
     },
-    /// Print a brief's, a chore's or a backlog item's file, as stored
+    /// Print a brief's, a chore's, a backlog item's or a talk's file, as
+    /// stored
     Show {
-        /// Like 128, c12 or b41
+        /// Like 128, c12, b41 or t7
         id: ItemId,
     },
     /// Check the board's files: `ok`, or a line per finding
@@ -94,14 +98,15 @@ enum Command {
         question: Text,
     },
     /// Append stdin under a brief's ## Amendments (a blocked brief resumes),
-    /// or to a chore's or backlog item's body after a blank line: Markdown,
-    /// stored as given
+    /// to a talk as the owner's words (an asked talk resumes), or to a
+    /// chore's or backlog item's body after a blank line: Markdown, stored
+    /// as given
     Amend {
-        /// Like 128, c12 or b41
+        /// Like 128, c12, b41 or t7
         id: ItemId,
         /// Make stdin the item's body in place of the one it has; empty
-        /// stdin removes it. Not for a brief: its amendments are a record of
-        /// what was decided when
+        /// stdin removes it. Not for a brief or a talk: its amendments or
+        /// turns are a record of what was decided when
         #[arg(long)]
         replace: bool,
     },
@@ -111,10 +116,15 @@ enum Command {
         id: BriefId,
     },
     /// File a reported brief: check its commits, delete the backlog items it
-    /// closes, move it to briefs/done/
+    /// closes, move it to briefs/done/. Or file a talk with what became of
+    /// it: moved to talks/done/
     File {
-        /// Like 128
-        id: BriefId,
+        /// Like 128 or t7
+        id: ItemId,
+        /// A talk's outcome, its last entry: the briefs it yielded, the
+        /// backlog item it was set aside as, or that it was dropped. Required
+        /// for a talk, refused for a brief
+        outcome: Option<Text>,
         /// The brief changed nothing in the repository: no commit with its
         /// `Brief: <id>` trailer is asked for
         #[arg(long, conflicts_with = "not_built")]
@@ -124,7 +134,13 @@ enum Command {
         #[arg(long)]
         not_built: bool,
     },
-    /// Add a chore or a backlog item; prints its new id
+    /// Append stdin to a talk as the planner's question; the talk waits on
+    /// the owner then (asked)
+    Ask {
+        /// Like t7
+        id: TalkId,
+    },
+    /// Add a chore, a backlog item or a talk; prints its new id
     Add {
         #[command(subcommand)]
         item: AddItem,
@@ -141,8 +157,8 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<BacklogId>,
     },
-    /// Change a chore's or backlog item's title, a chore's check, or both.
-    /// Its id, group, reference, body and other keys stay
+    /// Change a chore's, backlog item's or open talk's title, a chore's
+    /// check, or both. Its id, group, reference, body and other keys stay
     // The group alone would print `<TEXT|--check <CHECK>> <ID>`, as if
     // the text came first.
     #[command(
@@ -150,7 +166,7 @@ enum Command {
         override_usage = "board retitle <ID> [TEXT] [--check <CHECK>]"
     )]
     Retitle {
-        /// Like c12 or b41
+        /// Like c12, b41 or t7
         id: ItemId,
         /// The new title
         text: Option<Line>,
@@ -217,6 +233,9 @@ enum AddItem {
         #[arg(long)]
         body: bool,
     },
+    /// A feature under discussion: stdin is the owner's words, its first
+    /// entry; the title follows the talk (`retitle`)
+    Talk { text: Line },
     /// An item for later, in a group
     Backlog {
         text: Line,
@@ -237,29 +256,46 @@ enum AddItem {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Kind {
+    Talks,
     Briefs,
     Chores,
     Backlog,
 }
 
-/// What `ls` lists. `--status` goes with briefs only, and after this type
-/// nothing can ask for the chores of a status.
+/// What `ls` lists. `--status` goes with briefs and talks only, each with
+/// its own words, and after this type nothing can ask for the chores of a
+/// status.
 enum Selection {
-    /// The three blocks, each under its head.
+    /// The four blocks, each under its head.
     Board,
+    Talks(Option<TalkStatus>),
     Briefs(Option<Shown>),
     List(ListKind),
 }
 
 impl Selection {
-    fn new(kind: Option<Kind>, status: Option<Shown>) -> Result<Selection, Error> {
+    /// `--status` is read here and not by clap: `filed` is a word of both
+    /// kinds, and which one it is depends on the kind beside it.
+    fn new(kind: Option<Kind>, status: Option<String>) -> Result<Selection, Error> {
+        let wrong = |why: String| Error::Usage(format!("--status: {why}"));
         match (kind, status) {
             (None, None) => Ok(Selection::Board),
-            (None | Some(Kind::Briefs), status) => Ok(Selection::Briefs(status)),
+            (None | Some(Kind::Briefs), status) => status
+                .map(|word| word.parse::<Shown>().map_err(|why| wrong(why.to_string())))
+                .transpose()
+                .map(Selection::Briefs),
+            (Some(Kind::Talks), status) => status
+                .map(|word| {
+                    word.parse::<TalkStatus>()
+                        .map_err(|why| wrong(why.to_string()))
+                })
+                .transpose()
+                .map(Selection::Talks),
             (Some(Kind::Chores), None) => Ok(Selection::List(ListKind::Chores)),
             (Some(Kind::Backlog), None) => Ok(Selection::List(ListKind::Backlog)),
             (Some(Kind::Chores | Kind::Backlog), Some(_)) => Err(Error::Usage(
-                "--status is for briefs; chores and backlog items have no status".to_owned(),
+                "--status is for briefs and talks; chores and backlog items have no status"
+                    .to_owned(),
             )),
         }
     }
@@ -340,19 +376,14 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Next) => Run::Next,
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
+        Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
         Some(Command::Report { id }) => Run::Report(id, stdin_text(&format!("report {id}"))?),
         Some(Command::File {
             id,
+            outcome,
             no_commits,
             not_built,
-        }) => Run::File(
-            id,
-            match (no_commits, not_built) {
-                (true, _) => CommitCheck::Skip,
-                (false, true) => CommitCheck::NotBuilt,
-                (false, false) => CommitCheck::Trailer,
-            },
-        ),
+        }) => file(id, outcome, no_commits, not_built)?,
         Some(Command::Add {
             item:
                 AddItem::Chore {
@@ -371,6 +402,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             from,
             body: stdin_body(body, "add chore")?,
         }),
+        Some(Command::Add {
+            item: AddItem::Talk { text },
+        }) => Run::AddTalk(text, stdin_text("add talk")?),
         Some(Command::Add {
             item:
                 AddItem::Backlog {
@@ -441,6 +475,11 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line(format!("reported {id}"))
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
+        Run::FileTalk(id, outcome) => line(board.file_talk(id, &outcome)?),
+        Run::AddTalk(title, words) => line(board.add_talk(&title, &words)?.to_string()),
+        Run::Ask(id, question) => line(board.ask(id, &question)?),
+        Run::AmendTalk(id, text) => line(board.amend_talk(id, &text)?),
+        Run::RetitleTalk(id, title) => line(board.retitle_talk(id, &title)?),
         Run::AddChore(new) => line(board.add_chore(&new)?.to_string()),
         Run::AddBacklog(new) => line(board.add_backlog(&new)?.to_string()),
         Run::Done(ids) => line(board.done(&ids)?),
@@ -513,6 +552,9 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Add {
             item: AddItem::Backlog { .. },
         }) => needs_remote("add backlog"),
+        Some(Command::Add {
+            item: AddItem::Talk { .. },
+        }) => needs_remote("add talk"),
         Some(Command::Next) => needs_remote("next"),
         Some(Command::Sync) => Err(Error::Usage(
             "sync --local: sync is the command that publishes what --local left on the clone; \
@@ -524,6 +566,7 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
             | Command::Park { .. }
             | Command::Block { .. }
             | Command::Amend { .. }
+            | Command::Ask { .. }
             | Command::Report { .. }
             | Command::File { .. }
             | Command::Done { .. }
@@ -550,15 +593,20 @@ enum Run {
     Block(BriefId, Text),
     Amend(BriefId, Text),
     AmendItem(ListId, Body, bool),
+    AmendTalk(TalkId, Text),
+    Ask(TalkId, Text),
     Report(BriefId, Text),
     File(BriefId, CommitCheck),
+    FileTalk(TalkId, Text),
     AddChore(NewChore),
+    AddTalk(Line, Text),
     AddBacklog(NewBacklog),
     Done(Vec<ChoreId>),
     Drop(Vec<BacklogId>),
     Group(Vec<ListId>, Line),
     After(ItemId, Option<ItemId>),
     Retitle(ListId, Option<Line>, Option<CheckChange>),
+    RetitleTalk(TalkId, Line),
     Sync,
     Migrate,
 }
@@ -586,8 +634,57 @@ fn retitle(id: ItemId, text: Option<Line>, check: Option<String>) -> Result<Run,
         ItemId::Backlog(_) if check.is_some() => {
             Err(Error::Usage(format!("{what}: a backlog item has no check")))
         }
+        ItemId::Talk(_) if check.is_some() => {
+            Err(Error::Usage(format!("{what}: a talk has no check")))
+        }
         ItemId::Chore(chore) => Ok(Run::Retitle(ListId::Chore(chore), text, check)),
         ItemId::Backlog(backlog) => Ok(Run::Retitle(ListId::Backlog(backlog), text, check)),
+        ItemId::Talk(talk) => text
+            .map(|text| Run::RetitleTalk(talk, text))
+            .ok_or_else(|| Error::Usage(format!("{what}: the new title is missing"))),
+    }
+}
+
+/// `file` of a brief, with how its commits are checked, or of a talk, with
+/// its outcome: what the command line alone rules out is a usage error,
+/// before the board is read.
+///
+/// One verb for both, not a talk's own (`conclude`): the owner asked for
+/// talks filed "exactly like briefs".
+fn file(
+    id: ItemId,
+    outcome: Option<Text>,
+    no_commits: bool,
+    not_built: bool,
+) -> Result<Run, Error> {
+    let what = format!("file {id}");
+    match id {
+        ItemId::Brief(number) => match outcome {
+            Some(_) => Err(Error::Usage(format!(
+                "{what}: a brief takes no text; its report says what became of it"
+            ))),
+            None => Ok(Run::File(
+                number,
+                match (no_commits, not_built) {
+                    (true, _) => CommitCheck::Skip,
+                    (false, true) => CommitCheck::NotBuilt,
+                    (false, false) => CommitCheck::Trailer,
+                },
+            )),
+        },
+        ItemId::Talk(_) if no_commits || not_built => Err(Error::Usage(format!(
+            "{what}: --no-commits and --not-built are for a brief; a talk has no commits"
+        ))),
+        ItemId::Talk(talk) => outcome
+            .map(|outcome| Run::FileTalk(talk, outcome))
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "{what}: say what became of it, as `board file {id} \"became 40, 41\"`"
+                ))
+            }),
+        ItemId::Chore(_) | ItemId::Backlog(_) => Err(Error::Usage(format!(
+            "{what}: file is for a brief or a talk; `done` a chore, `drop` a backlog item"
+        ))),
     }
 }
 
@@ -602,6 +699,13 @@ fn amend(id: ItemId, replace: bool) -> Result<Run, Error> {
             )));
         }
         ItemId::Brief(number) => return Ok(Run::Amend(number, stdin_text(&what)?)),
+        ItemId::Talk(_) if replace => {
+            return Err(Error::Usage(format!(
+                "{what}: --replace is for a chore's or backlog item's body; a talk's turns are \
+                 a record of what was said when"
+            )));
+        }
+        ItemId::Talk(talk) => return Ok(Run::AmendTalk(talk, stdin_text(&what)?)),
         ItemId::Chore(chore) => ListId::Chore(chore),
         ItemId::Backlog(backlog) => ListId::Backlog(backlog),
     };
@@ -656,8 +760,12 @@ fn no_text(what: &str) -> Error {
 
 fn ls(snapshot: &Snapshot, selection: &Selection) -> Vec<u8> {
     match selection {
+        // The talks first: the owner's main loop (owner, 2026-12-01: "my
+        // main work loop is discussing items").
         Selection::Board => [
-            b"# briefs\n".to_vec(),
+            b"# talks\n".to_vec(),
+            talk_lines(snapshot.talks(None)),
+            b"\n# briefs\n".to_vec(),
             brief_lines(snapshot.briefs(None)),
             b"\n# chores\n".to_vec(),
             list_lines(snapshot.list(ListKind::Chores)),
@@ -665,6 +773,7 @@ fn ls(snapshot: &Snapshot, selection: &Selection) -> Vec<u8> {
             list_lines(snapshot.list(ListKind::Backlog)),
         ]
         .concat(),
+        Selection::Talks(status) => talk_lines(snapshot.talks(*status)),
         Selection::Briefs(status) => brief_lines(snapshot.briefs(*status)),
         Selection::List(kind) => list_lines(snapshot.list(*kind)),
     }
@@ -674,6 +783,11 @@ fn brief_lines<'a>(rows: impl Iterator<Item = &'a BriefRow>) -> Vec<u8> {
     rows.map(|row| row.ls_line() + "\n")
         .collect::<String>()
         .into_bytes()
+}
+
+fn talk_lines<'a>(rows: impl Iterator<Item = &'a TalkRow>) -> Vec<u8> {
+    rows.flat_map(|row| [row.ls_line(), b"\n".to_vec()].concat())
+        .collect()
 }
 
 /// A path as a line of its bytes: the clone may sit below a directory whose
@@ -708,6 +822,7 @@ fn list_lines(rows: &[ListRow]) -> Vec<u8> {
 #[cfg(test)]
 mod docs {
     use board::Status;
+    use board::talk::TalkStatus;
 
     use clap::Parser;
 
@@ -787,7 +902,7 @@ mod docs {
     /// <id>` takes a chore, `board file <id>` a brief.
     fn samples(word: &str) -> Vec<&str> {
         match word {
-            "<id>" => vec!["128", "c12", "b41"],
+            "<id>" => vec!["128", "c12", "b41", "t7"],
             "<target>" => vec!["c9", "126", "b40"],
             "<slug>" => vec!["fix-login"],
             "<question>" | "…" => vec!["Which table holds the orders?"],
@@ -958,12 +1073,13 @@ mod docs {
     }
 
     /// The statuses the README's table has a row for: the first cell, in
-    /// backticks, of each row in the section on a brief's life.
-    fn statuses_in_table(text: &str) -> Vec<&str> {
+    /// backticks, of each row in the section on a brief's life, or on a
+    /// talk's.
+    fn statuses_in_table<'a>(text: &'a str, life: &str) -> Vec<&'a str> {
         let section = text
             .split("\n## ")
-            .find(|section| section.starts_with("The life of a brief"))
-            .expect("the README has a section on the life of a brief");
+            .find(|section| section.starts_with(life))
+            .unwrap_or_else(|| panic!("the README has a section {life}"));
         let mut statuses: Vec<&str> = section
             .lines()
             .filter_map(|line| line.strip_prefix('|')?.split('|').next())
@@ -981,9 +1097,20 @@ mod docs {
         known
     }
 
+    const BRIEF: &str = "The life of a brief";
+    const TALK: &str = "The life of a talk";
+
+    /// As [`known_statuses`], of a talk.
+    fn known_talk_statuses() -> Vec<&'static str> {
+        let mut known = TalkStatus::ALL.map(TalkStatus::as_str).to_vec();
+        known.sort_unstable();
+        known
+    }
+
     #[test]
     fn the_readme_has_a_row_for_every_status_and_no_other() {
-        assert_eq!(statuses_in_table(README), known_statuses());
+        assert_eq!(statuses_in_table(README, BRIEF), known_statuses());
+        assert_eq!(statuses_in_table(README, TALK), known_talk_statuses());
     }
 
     #[test]
@@ -993,8 +1120,15 @@ mod docs {
             .find(|line| line.starts_with("| `blocked` |"))
             .expect("the README has a row for blocked");
         let text = README.replacen(&format!("{row}\n"), "", 1);
-        assert_ne!(statuses_in_table(&text), known_statuses());
+        assert_ne!(statuses_in_table(&text, BRIEF), known_statuses());
         let text = README.replacen("| `filed` |", "| `closed` |", 1);
-        assert_ne!(statuses_in_table(&text), known_statuses());
+        assert_ne!(statuses_in_table(&text, BRIEF), known_statuses());
+        // The talk's table, the second `filed` row of the file.
+        let text = README.replacen("| `asked` |", "| `waiting` |", 1);
+        assert_ne!(statuses_in_table(&text, TALK), known_talk_statuses());
+        let at = README.rfind("| `filed` |").unwrap();
+        let text = format!("{}| `done` |{}", &README[..at], &README[at + 11..]);
+        assert_ne!(statuses_in_table(&text, TALK), known_talk_statuses());
+        assert_eq!(statuses_in_table(&text, BRIEF), known_statuses());
     }
 }

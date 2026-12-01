@@ -1,4 +1,5 @@
-//! Item ids: `128` (brief), `c12` (chore), `b41` (backlog item).
+//! Item ids: `128` (brief), `c12` (chore), `b41` (backlog item), `t7`
+//! (talk).
 
 use std::fmt;
 use std::str::FromStr;
@@ -161,12 +162,64 @@ list_id!(
     Wanted::Backlog
 );
 
-/// Any item's id, where a command takes all three kinds (`show`, `--from`).
+/// A talk's id (`t7`): a feature under discussion between the owner and
+/// the planner, a kind of its own (owner, 2026-12-01: "a talk is a talk
+/// with its own state machine, not a brief"). The grammar of a list id with
+/// its own prefix, so every number has one spelling, but no list: a talk
+/// has no group and lives in `talks/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TalkId(u32);
+
+impl TalkId {
+    pub const PREFIX: char = 't';
+
+    /// `None` for 0, which the id grammar cannot spell.
+    pub const fn new(number: u32) -> Option<TalkId> {
+        if number == 0 {
+            None
+        } else {
+            Some(TalkId(number))
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The one definition of a talk id: `t`, then `[1-9][0-9]*`, at most
+    /// `u32::MAX`; for an argument and a file name alike.
+    pub fn parse(word: &[u8]) -> Option<TalkId> {
+        match word {
+            [b't', digits @ ..] => match digits {
+                [b'1'..=b'9', ..] => parse_digits(digits).map(TalkId),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TalkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", TalkId::PREFIX, self.0)
+    }
+}
+
+impl FromStr for TalkId {
+    type Err = InvalidId;
+
+    fn from_str(s: &str) -> Result<TalkId, InvalidId> {
+        TalkId::parse(s.as_bytes()).ok_or_else(|| InvalidId::new(s, Wanted::Talk))
+    }
+}
+
+/// Any item's id, where a command takes every kind (`show`, `--from`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemId {
     Brief(BriefId),
     Chore(ChoreId),
     Backlog(BacklogId),
+    Talk(TalkId),
 }
 
 impl fmt::Display for ItemId {
@@ -175,6 +228,7 @@ impl fmt::Display for ItemId {
             ItemId::Brief(id) => id.fmt(f),
             ItemId::Chore(id) => id.fmt(f),
             ItemId::Backlog(id) => id.fmt(f),
+            ItemId::Talk(id) => id.fmt(f),
         }
     }
 }
@@ -183,7 +237,7 @@ impl FromStr for ItemId {
     type Err = InvalidId;
 
     fn from_str(s: &str) -> Result<ItemId, InvalidId> {
-        // The three grammars differ in their first byte, so the order of the
+        // The four grammars differ in their first byte, so the order of the
         // attempts decides nothing.
         if let Ok(id) = s.parse() {
             Ok(ItemId::Brief(id))
@@ -191,6 +245,8 @@ impl FromStr for ItemId {
             Ok(ItemId::Chore(id))
         } else if let Ok(id) = s.parse() {
             Ok(ItemId::Backlog(id))
+        } else if let Ok(id) = s.parse() {
+            Ok(ItemId::Talk(id))
         } else {
             Err(InvalidId::new(s, Wanted::Item))
         }
@@ -267,6 +323,7 @@ enum Wanted {
     Brief,
     Chore,
     Backlog,
+    Talk,
     ListItem,
     Item,
 }
@@ -293,8 +350,9 @@ impl fmt::Display for InvalidId {
             Wanted::Brief => "a brief number like 128",
             Wanted::Chore => "a chore id like c12",
             Wanted::Backlog => "a backlog id like b41",
+            Wanted::Talk => "a talk id like t7",
             Wanted::ListItem => "a chore or backlog id like c12 or b41",
-            Wanted::Item => "an id like 128, c12 or b41",
+            Wanted::Item => "an id like 128, c12, b41 or t7",
         };
         write!(f, "`{}` is not {wanted}", self.word)
     }
@@ -361,7 +419,11 @@ mod tests {
         );
         assert_eq!(
             "c012".parse::<ItemId>().unwrap_err().to_string(),
-            "`c012` is not an id like 128, c12 or b41"
+            "`c012` is not an id like 128, c12, b41 or t7"
+        );
+        assert_eq!(
+            "c7".parse::<TalkId>().unwrap_err().to_string(),
+            "`c7` is not a talk id like t7"
         );
         assert_eq!(
             "128".parse::<ListId>().unwrap_err().to_string(),
@@ -385,6 +447,28 @@ mod tests {
     }
 
     #[test]
+    fn talk_id_grammar() {
+        assert_eq!(TalkId::parse(b"t7"), TalkId::new(7));
+        assert_eq!(TalkId::parse(b"t4294967295"), TalkId::new(u32::MAX));
+        for not_an_id in [
+            "",
+            "t",
+            "t0",
+            "t07",
+            "T7",
+            "7",
+            "c7",
+            "t7.",
+            "t+1",
+            "t4294967296",
+        ] {
+            assert_eq!(TalkId::parse(not_an_id.as_bytes()), None, "{not_an_id}");
+        }
+        assert_eq!(TalkId::new(0), None);
+        assert_eq!("t7".parse::<ItemId>(), Ok(ItemId::Talk(TalkId(7))));
+    }
+
+    #[test]
     fn zero_is_not_a_list_id() {
         assert_eq!(ChoreId::new(0), None);
         assert_eq!(BacklogId::new(0), None);
@@ -396,6 +480,7 @@ mod tests {
             any::<u32>().prop_map(|n| ItemId::Brief(BriefId::new(n))),
             (1..=u32::MAX).prop_map(|n| ItemId::Chore(ChoreId::new(n).unwrap())),
             (1..=u32::MAX).prop_map(|n| ItemId::Backlog(BacklogId::new(n).unwrap())),
+            (1..=u32::MAX).prop_map(|n| ItemId::Talk(TalkId::new(n).unwrap())),
         ]
     }
 
@@ -411,6 +496,10 @@ mod tests {
                 ItemId::Backlog(backlog) => {
                     prop_assert_eq!(id.to_string().parse(), Ok(ListId::Backlog(backlog)));
                 }
+                ItemId::Talk(talk) => {
+                    prop_assert!(id.to_string().parse::<ListId>().is_err());
+                    prop_assert_eq!(id.to_string().parse(), Ok(talk));
+                }
             }
         }
 
@@ -418,7 +507,7 @@ mod tests {
         /// every line that carries it. A brief number may have leading zeros.
         #[test]
         fn a_word_that_parses_is_the_printed_id(
-            word in prop_oneof!["[bc0-9+ -]{0,12}", "[bc]?0{0,2}[0-9]{1,11}"],
+            word in prop_oneof!["[bct0-9+ -]{0,12}", "[bct]?0{0,2}[0-9]{1,11}"],
         ) {
             if let Ok(id) = word.parse::<ItemId>() {
                 match id {
@@ -426,7 +515,9 @@ mod tests {
                         prop_assert!(word.bytes().all(|b| b.is_ascii_digit()));
                         prop_assert_eq!(word.parse::<u64>().ok(), Some(u64::from(number.get())));
                     }
-                    ItemId::Chore(_) | ItemId::Backlog(_) => prop_assert_eq!(id.to_string(), word),
+                    ItemId::Chore(_) | ItemId::Backlog(_) | ItemId::Talk(_) => {
+                        prop_assert_eq!(id.to_string(), word);
+                    }
                 }
             }
         }

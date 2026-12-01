@@ -53,9 +53,25 @@
 //!   brief, by hand or by a command, is in the brief or in a conflict copy
 //!   of the clone that wrote it.
 //!
-//! Every item's title, every body line and every `mark:` carries a token
-//! (`t7`) used once, so a line applied twice, lost, mixed, given two ids or
-//! put into another item shows.
+//! And for talks, in every place after every step:
+//!
+//! - T1: one file per talk id over `talks/` and `talks/done/`, with that id
+//!   inside; an id never carries two titles; a talk in `done/` is filed and
+//!   ends with its `filed` entry, an open one is discussing or asked and has
+//!   none; no talk copy is on the remote;
+//! - T2: no talk is lost but by a delete by hand: an id once in a place
+//!   stays there, open or filed; at `Quiesce` every entry a command or a
+//!   hand wrote is in its talk on the remote, or in a `.local` copy of it
+//!   in the clone that wrote it (the `.local` rule), unless the talk was
+//!   deleted by hand;
+//! - T3: an entry is one writer's whole: its text is the one token its
+//!   writer wrote, under the speaker that writer is, in the talk it was
+//!   written for, once; a token of a refused command is in no talk.
+//!
+//! Every item's title, every body line, every `mark:` and every talk entry
+//! carries a token (`k7`) used once, so a line applied twice, lost, mixed,
+//! given two ids or put into another item shows. Not `t7`: that is a talk
+//! id, and an `id: t7` or a `from: t7` would read as a token.
 
 mod common;
 
@@ -140,7 +156,8 @@ enum Op {
         pick: Index,
         write: bool,
         closes: Option<Index>,
-        /// `--after`: an item of the board of this kind (0 a brief, 1 a chore, 2 a backlog item).
+        /// `--after`: an item of the board of this kind (0 a brief, 1 a
+        /// chore, 2 a backlog item, 3 a talk).
         after: Option<(u8, Index)>,
         first: bool,
     },
@@ -157,7 +174,8 @@ enum Op {
     /// `queue --parked`.
     ReleaseAll,
     /// `after <id> <target>`, or `--none`: an item or a brief of the clone
-    /// or the remote, of a kind: 0 a brief, 1 a chore, 2 a backlog item.
+    /// or the remote, of a kind: 0 a brief, 1 a chore, 2 a backlog item, 3
+    /// a talk (which waits on nothing, so `after` refuses it as the item).
     After {
         item: (u8, Index),
         target: Option<(u8, Index)>,
@@ -179,6 +197,42 @@ enum Op {
         pick: Index,
         trailer: bool,
     },
+    /// `add talk`: a title token, and a token as the owner's words.
+    AddTalk,
+    /// `ask`, `amend` or `file` of an open talk of the clone or the remote,
+    /// picked when the step runs: a token as the entry's text.
+    Talk(TalkWrite, Index),
+    /// `retitle` of an open talk of the clone or the remote: its title
+    /// token kept, a fresh mark after it.
+    RetitleTalk(Index),
+}
+
+/// A command that writes an entry into a talk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TalkWrite {
+    Ask,
+    Amend,
+    File,
+}
+
+impl TalkWrite {
+    /// The command's word.
+    fn word(self) -> &'static str {
+        match self {
+            TalkWrite::Ask => "ask",
+            TalkWrite::Amend => "amend",
+            TalkWrite::File => "file",
+        }
+    }
+
+    /// Who the entry it writes is from, as its heading names them.
+    fn speaker(self) -> &'static str {
+        match self {
+            TalkWrite::Ask => "planner",
+            TalkWrite::Amend => "owner",
+            TalkWrite::File => "filed",
+        }
+    }
 }
 
 /// Which brief a hand edit writes into.
@@ -218,6 +272,10 @@ enum Edit {
     /// A line added to a brief's body, after the planner's sections when it
     /// has none yet.
     Brief(BriefPick),
+    /// An entry of the owner's typed at the end of an open talk.
+    TalkLine(Index),
+    /// A talk's file deleted.
+    DeleteTalk(Index),
 }
 
 #[derive(Debug, Clone)]
@@ -284,14 +342,14 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Op::NewBrief),
         3 => (any::<Index>(), prop::bool::weighted(0.8), prop::option::of(any::<Index>()))
             .prop_map(|(pick, write, closes)| Op::Queue { pick, write, closes, after: None, first: false }),
-        2 => (any::<Index>(), prop::option::of((0..3u8, any::<Index>())), any::<bool>())
+        2 => (any::<Index>(), prop::option::of((0..4u8, any::<Index>())), any::<bool>())
             .prop_map(|(pick, after, first)| Op::Queue { pick, write: true, closes: None, after, first }),
         1 => any::<Index>().prop_map(Op::First),
         2 => (any::<Index>(), prop::option::of(any::<Index>()))
             .prop_map(|(pick, closes)| Op::Park { pick, closes }),
         1 => any::<Index>().prop_map(Op::Release),
         1 => Just(Op::ReleaseAll),
-        2 => ((0..3u8, any::<Index>()), prop::option::weighted(0.8, (0..3u8, any::<Index>())))
+        2 => ((0..4u8, any::<Index>()), prop::option::weighted(0.8, (0..4u8, any::<Index>())))
             .prop_map(|(item, target)| Op::After { item, target }),
         2 => Just(Op::Next),
         2 => any::<Index>().prop_map(Op::Block),
@@ -299,6 +357,17 @@ fn op() -> impl Strategy<Value = Op> {
         2 => any::<Index>().prop_map(Op::Report),
         2 => (any::<Index>(), prop::bool::weighted(0.8))
             .prop_map(|(pick, trailer)| Op::File { pick, trailer }),
+        1 => Just(Op::AddTalk),
+        2 => (talk_write(), any::<Index>()).prop_map(|(write, pick)| Op::Talk(write, pick)),
+        1 => any::<Index>().prop_map(Op::RetitleTalk),
+    ]
+}
+
+fn talk_write() -> impl Strategy<Value = TalkWrite> {
+    prop_oneof![
+        3 => Just(TalkWrite::Ask),
+        3 => Just(TalkWrite::Amend),
+        1 => Just(TalkWrite::File),
     ]
 }
 
@@ -308,7 +377,12 @@ fn local_op() -> impl Strategy<Value = Op> {
     op().prop_filter("a local-first write", |op| {
         !matches!(
             op,
-            Op::AddChore { .. } | Op::AddBacklog | Op::AddWithBody { .. } | Op::NewBrief | Op::Next
+            Op::AddChore { .. }
+                | Op::AddBacklog
+                | Op::AddWithBody { .. }
+                | Op::AddTalk
+                | Op::NewBrief
+                | Op::Next
         )
     })
 }
@@ -330,6 +404,8 @@ fn edit() -> impl Strategy<Value = Edit> {
         2 => any::<bool>().prop_map(|backlog| Edit::AddFile { backlog }),
         1 => any::<bool>().prop_map(|backlog| Edit::AddMisnamed { backlog }),
         5 => brief_pick().prop_map(Edit::Brief),
+        2 => any::<Index>().prop_map(Edit::TalkLine),
+        1 => any::<Index>().prop_map(Edit::DeleteTalk),
     ]
 }
 
@@ -608,10 +684,63 @@ fn parked_through() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
+/// A talk added, the other clone pulling it and writing to it offline (a
+/// command or a line typed by hand) while this clone asks, then the other
+/// clone's sync, which meets the two: the remote's talk stays and the other
+/// clone's is saved beside it. Then the talk asked again, answered, and at
+/// times filed or deleted by hand. Left to chance, two clones seldom write
+/// one talk between syncs, and a talk is seldom asked, answered and filed.
+fn talked() -> impl Strategy<Value = Vec<Step>> {
+    (who(), any::<Index>(), any::<bool>(), 0..3u8).prop_map(|(who, pick, by_hand, end)| {
+        let other = who.other();
+        let cmd = |who, op| Step::Cmd {
+            who,
+            op,
+            fault: None,
+        };
+        let mut steps = vec![
+            cmd(who, Op::AddTalk),
+            Step::Sync { who: other },
+            Step::Net {
+                who: other,
+                online: false,
+            },
+        ];
+        steps.push(if by_hand {
+            Step::HandEdit {
+                who: other,
+                edit: Edit::TalkLine(pick),
+            }
+        } else {
+            cmd(other, Op::Talk(TalkWrite::Amend, pick))
+        });
+        steps.extend([
+            cmd(who, Op::Talk(TalkWrite::Ask, pick)),
+            Step::Net {
+                who: other,
+                online: true,
+            },
+            Step::Sync { who: other },
+            cmd(other, Op::Talk(TalkWrite::Ask, pick)),
+            cmd(who, Op::Talk(TalkWrite::Amend, pick)),
+        ]);
+        match end {
+            0 => steps.push(cmd(who, Op::Talk(TalkWrite::File, pick))),
+            1 => steps.push(Step::HandEdit {
+                who,
+                edit: Edit::DeleteTalk(pick),
+            }),
+            _ => {}
+        }
+        steps
+    })
+}
+
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(
         prop_oneof![
             12 => step().prop_map(|step| vec![step]),
+            1 => talked(),
             1 => scene(),
             1 => waited(),
             1 => parked_through(),
@@ -631,13 +760,18 @@ const GROUPS: [&str; 3] = ["Home", "Work", "Later"];
 const KINDS: [(&str, char); 2] = [("proj/chores", 'c'), ("proj/backlog", 'b')];
 
 /// The directories of a clone the oracle reads.
-const DIRS: [&str; 5] = [
+const DIRS: [&str; 7] = [
     "proj/chores",
     "proj/backlog",
     "proj/briefs",
     "proj/briefs/parked",
     "proj/briefs/done",
+    "proj/talks",
+    "proj/talks/done",
 ];
+
+/// The stamp a talk entry typed by hand gets.
+const TYPED: &str = "2026-12-01T00:00:00Z";
 
 /// The stamp of a file made by hand: lint wants a `created:`, not a
 /// particular one.
@@ -740,6 +874,82 @@ fn brief_seen(path: &str, text: String) -> Option<BriefSeen> {
     })
 }
 
+/// A talk file, or a `.local` copy of one, as the oracle reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TalkSeen {
+    path: String,
+    /// From the file name.
+    id: u32,
+    /// In `talks/done/`.
+    done: bool,
+    /// A `.local` copy.
+    copy: bool,
+    header_id: Option<String>,
+    status: Option<String>,
+    /// The title's first word.
+    title: String,
+    /// The whole title.
+    heading: String,
+    /// The entries: the speaker (the last word of the heading), and the
+    /// non-blank lines of the text.
+    entries: Vec<(String, Vec<String>)>,
+    bytes: Vec<u8>,
+}
+
+/// The talk a path below `proj/talks/` is, or a copy of: `t<n>.md`, with
+/// `.local` or `.local<n>` after it for a copy.
+fn talk_seen(path: &str, bytes: Vec<u8>) -> Option<TalkSeen> {
+    let rest = path.strip_prefix("proj/talks/")?;
+    let (done, name) = match rest.strip_prefix("done/") {
+        Some(name) => (true, name),
+        None => (false, rest),
+    };
+    let (stem, copy) = match name.split_once(".md.local") {
+        Some((stem, n)) if n.bytes().all(|b| b.is_ascii_digit()) => (stem, true),
+        Some(_) => return None,
+        None => (name.strip_suffix(".md")?, false),
+    };
+    let (_, id) = id_of('t', stem)?;
+    let text = String::from_utf8(bytes.clone()).expect("the trace writes UTF-8");
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines.iter().take_while(|line| is_key_line(line)).count();
+    let key = |name: &str| {
+        lines[..header]
+            .iter()
+            .find_map(|line| line.strip_prefix(&format!("{name}:")))
+            .map(|value| value.trim().to_owned())
+    };
+    let heading = lines[header..]
+        .iter()
+        .find_map(|line| line.strip_prefix("# "))
+        .unwrap_or_default()
+        .to_owned();
+    let title = heading.split(' ').next().unwrap_or_default().to_owned();
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    for line in &lines[header..] {
+        if let Some(heading) = line.strip_prefix("### ") {
+            let speaker = heading.rsplit(' ').next().unwrap_or_default();
+            entries.push((speaker.to_owned(), Vec::new()));
+        } else if let Some((_, text)) = entries.last_mut()
+            && !line.trim().is_empty()
+        {
+            text.push((*line).to_owned());
+        }
+    }
+    Some(TalkSeen {
+        path: path.to_owned(),
+        id,
+        done,
+        copy,
+        header_id: key("id"),
+        status: key("status"),
+        title,
+        heading,
+        entries,
+        bytes,
+    })
+}
+
 /// An item id: `('c', 12)`.
 type Id = (char, u32);
 
@@ -813,7 +1023,7 @@ fn item_seen(id: Id, bytes: Vec<u8>) -> ItemSeen {
     let (mut body, mut odd) = (Vec::new(), Vec::new());
     for line in title_at.map_or(&[][..], |at| &after[at + 1..]) {
         match line.strip_prefix("- ") {
-            Some(token) if token.starts_with('t') && !token.contains(' ') => {
+            Some(token) if token.starts_with('k') && !token.contains(' ') => {
                 body.push(token.to_owned());
             }
             _ if line.trim().is_empty() => {}
@@ -942,6 +1152,12 @@ enum Subject {
     /// The brief, and the backlog ids its `closes:` named when the step
     /// began.
     File(u32, Vec<Id>),
+    /// `add talk`: the title token, and the token of the owner's words.
+    AddTalk(String, String),
+    /// `ask`, `amend` or `file` of talk `n`, with the token of its entry.
+    Talk(TalkWrite, u32, String),
+    /// `retitle` of talk `n`, and the mark its new title ends with.
+    RetitleTalk(u32, String),
 }
 
 impl Subject {
@@ -965,7 +1181,10 @@ impl Subject {
             | Subject::QueueParked
             | Subject::After(_)
             | Subject::Next
-            | Subject::File(..) => None,
+            | Subject::File(..)
+            | Subject::AddTalk(..)
+            | Subject::Talk(..)
+            | Subject::RetitleTalk(..) => None,
         }
     }
 
@@ -987,7 +1206,10 @@ impl Subject {
             | Subject::Block(..)
             | Subject::Amend(..)
             | Subject::Report(..)
-            | Subject::File(..) => Vec::new(),
+            | Subject::File(..)
+            | Subject::AddTalk(..)
+            | Subject::Talk(..)
+            | Subject::RetitleTalk(..) => Vec::new(),
         }
     }
 
@@ -1010,14 +1232,22 @@ impl Subject {
             | Subject::Next
             | Subject::Block(..)
             | Subject::Amend(..)
-            | Subject::Report(..) => Vec::new(),
+            | Subject::Report(..)
+            | Subject::AddTalk(..)
+            | Subject::Talk(..)
+            | Subject::RetitleTalk(..) => Vec::new(),
         }
     }
 
-    /// What the command reads from stdin: the text of `amend` and `report`.
+    /// What the command reads from stdin: the text of `amend` and `report`,
+    /// a talk's words, question or answer.
     fn input(&self) -> Option<String> {
         match self {
             Subject::Amend(_, token) | Subject::Report(_, token) => Some(format!("body {token}\n")),
+            Subject::AddTalk(_, token)
+            | Subject::Talk(TalkWrite::Ask | TalkWrite::Amend, _, token) => {
+                Some(format!("{token}\n"))
+            }
             Subject::Add(_, body) if !body.is_empty() => Some(body_text(body)),
             Subject::Body(_, lines, ..) => Some(body_text(lines)),
             Subject::Block(..)
@@ -1033,7 +1263,9 @@ impl Subject {
             | Subject::QueueParked
             | Subject::After(_)
             | Subject::Next
-            | Subject::File(..) => None,
+            | Subject::File(..)
+            | Subject::Talk(TalkWrite::File, ..)
+            | Subject::RetitleTalk(..) => None,
         }
     }
 }
@@ -1054,6 +1286,8 @@ enum Hand {
     Add,
     Misnamed,
     Brief,
+    TalkLine,
+    TalkDelete,
 }
 
 /// A write of an item's content as a hand edit makes it: the item's token,
@@ -1076,6 +1310,10 @@ struct Effect {
     brief: Option<(String, u32)>,
     /// A misnamed file made: its path and bytes.
     misnamed: Option<(String, Vec<u8>)>,
+    /// A token typed as an entry into a talk, and the talk's id.
+    talk_line: Option<(String, u32)>,
+    /// A talk's file deleted.
+    talk_deleted: Option<u32>,
 }
 
 impl Effect {
@@ -1088,6 +1326,8 @@ impl Effect {
             changed: None,
             brief: None,
             misnamed: None,
+            talk_line: None,
+            talk_deleted: None,
         }
     }
 }
@@ -1188,6 +1428,19 @@ struct Depth {
     files_deleted_by_hand: u32,
     files_added_by_hand: u32,
     misnamed_by_hand: u32,
+    talks_added: u32,
+    /// `ask` that left a talk asked.
+    talks_asked: u32,
+    /// `amend` that resumed an asked talk.
+    talks_answered: u32,
+    talks_filed: u32,
+    talks_retitled: u32,
+    /// A refused `ask`, `amend`, `file` or `retitle` of a talk.
+    talks_refused: u32,
+    /// Conflict notes of a talk, each with its `.local` copy.
+    talk_copies: u32,
+    talk_lines_by_hand: u32,
+    talks_deleted_by_hand: u32,
 }
 
 impl Depth {
@@ -1247,6 +1500,15 @@ impl Depth {
         self.files_deleted_by_hand += other.files_deleted_by_hand;
         self.files_added_by_hand += other.files_added_by_hand;
         self.misnamed_by_hand += other.misnamed_by_hand;
+        self.talks_added += other.talks_added;
+        self.talks_asked += other.talks_asked;
+        self.talks_answered += other.talks_answered;
+        self.talks_filed += other.talks_filed;
+        self.talks_retitled += other.talks_retitled;
+        self.talks_refused += other.talks_refused;
+        self.talk_copies += other.talk_copies;
+        self.talk_lines_by_hand += other.talk_lines_by_hand;
+        self.talks_deleted_by_hand += other.talks_deleted_by_hand;
     }
 }
 
@@ -1309,6 +1571,8 @@ struct Snapshot {
     /// Files below `chores/` and `backlog/` that are neither.
     other: Vec<String>,
     briefs: Vec<BriefSeen>,
+    /// The talk files and their copies.
+    talks: Vec<TalkSeen>,
 }
 
 impl Snapshot {
@@ -1330,6 +1594,10 @@ impl Snapshot {
                     snapshot.other.push(path.clone());
                 }
                 continue 'files;
+            }
+            if path.starts_with("proj/talks/") {
+                snapshot.talks.extend(talk_seen(&path, bytes));
+                continue;
             }
             let text = String::from_utf8(bytes).expect("the trace writes UTF-8");
             snapshot.briefs.extend(brief_seen(&path, text));
@@ -1412,6 +1680,29 @@ struct Oracle<'w> {
     closed_in_step: [BTreeSet<String>; 2],
     /// Misnamed files made by hand: the clone, the path, the bytes.
     misnamed: Vec<(Who, String, Vec<u8>)>,
+    /// Per talk id, the token of its title (T1).
+    talk_titles: BTreeMap<u32, String>,
+    /// Per entry token, the speaker its writer is (T3).
+    talk_speakers: BTreeMap<String, &'static str>,
+    /// Per entry token, the talk it was written into, once known (T3).
+    talk_line_of: BTreeMap<String, u32>,
+    /// Entries written: token, writer, talk id (T2).
+    talk_lines: Vec<(String, Who, u32)>,
+    /// Tokens of talk titles and entries a refused command wrote, or an add
+    /// that was never pushed: in no talk anywhere (T3).
+    talk_never: BTreeSet<String>,
+    /// Talks deleted by hand: the id, the clone, and how many entries were
+    /// written before (an index into `talk_lines`): an entry that clone had
+    /// and had not pushed went with its file, and only that one.
+    talk_deletes: Vec<(u32, Who, usize)>,
+    /// Per place, the talks a delete by hand may take from it, each used
+    /// once (T2): a delete that lost a merge leaves the talk, and a talk
+    /// gone later without another delete is lost.
+    talk_excused: [BTreeSet<u32>; 3],
+    /// Talks deleted by hand in this step.
+    talks_deleted_in_step: BTreeSet<u32>,
+    /// Per place, the talk ids last seen there (T2).
+    talks_here: [BTreeSet<u32>; 3],
     depth: Depth,
 }
 
@@ -1448,6 +1739,15 @@ impl<'w> Oracle<'w> {
             groups_unseen: Default::default(),
             closed_in_step: Default::default(),
             misnamed: Vec::new(),
+            talk_titles: BTreeMap::new(),
+            talk_speakers: BTreeMap::new(),
+            talk_line_of: BTreeMap::new(),
+            talk_lines: Vec::new(),
+            talk_never: BTreeSet::new(),
+            talk_deletes: Vec::new(),
+            talk_excused: Default::default(),
+            talks_deleted_in_step: BTreeSet::new(),
+            talks_here: Default::default(),
             depth: Depth::default(),
         }
     }
@@ -1506,7 +1806,7 @@ impl<'w> Oracle<'w> {
 
     fn token(&mut self) -> String {
         self.tokens += 1;
-        format!("t{}", self.tokens)
+        format!("k{}", self.tokens)
     }
 
     /// The files of a place: 0 and 1 are the clones' files, 2 the remote's
@@ -1843,6 +2143,51 @@ impl<'w> Oracle<'w> {
                 (args, Subject::File(number, self.closes_of(who, number)))
             }
             Op::Next => (owned(&["next"]), Subject::Next),
+            Op::AddTalk => {
+                let (title, words) = (self.token(), self.token());
+                self.talk_speakers.insert(words.clone(), "owner");
+                (
+                    owned(&["add", "talk", &title]),
+                    Subject::AddTalk(title, words),
+                )
+            }
+            Op::Talk(write, pick) => {
+                let ids = self.talk_ids(who, true);
+                // Nothing to pick: a talk that is not there, for a refusal.
+                let id = if ids.is_empty() {
+                    999_999
+                } else {
+                    *pick.get(&ids)
+                };
+                let token = self.token();
+                self.talk_speakers.insert(token.clone(), write.speaker());
+                self.talk_line_of.insert(token.clone(), id);
+                let mut args = owned(&[write.word(), &format!("t{id}")]);
+                if *write == TalkWrite::File {
+                    args.push(token.clone());
+                }
+                (args, Subject::Talk(*write, id, token))
+            }
+            Op::RetitleTalk(pick) => {
+                let ids = self.talk_ids(who, true);
+                let id = if ids.is_empty() {
+                    999_999
+                } else {
+                    *pick.get(&ids)
+                };
+                // The title token stays first, so the talk is the same one
+                // to T1; a fresh mark after it is the change.
+                let title = self
+                    .talk_titles
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| self.token());
+                let mark = self.token();
+                (
+                    owned(&["retitle", &format!("t{id}"), &format!("{title} {mark}")]),
+                    Subject::RetitleTalk(id, mark),
+                )
+            }
             Op::Block(pick) | Op::Amend(pick) | Op::Report(pick) => {
                 let statuses: &[&str] = match op {
                     Op::Amend(_) => &["queued", "started", "blocked"],
@@ -1907,6 +2252,14 @@ impl<'w> Oracle<'w> {
     /// pick: an id no item has, for a refusal.
     fn target(&self, who: Who, (kind, index): (u8, Index)) -> String {
         match kind {
+            3 => {
+                let ids = self.talk_ids(who, false);
+                if ids.is_empty() {
+                    "t999999".to_owned()
+                } else {
+                    format!("t{}", index.get(&ids))
+                }
+            }
             0 => {
                 let numbers: BTreeSet<u32> = [who.slot(), 2]
                     .into_iter()
@@ -1939,14 +2292,20 @@ impl<'w> Oracle<'w> {
 
     /// What a brief of `place` waits on, as the oracle reads the files
     /// there, written out here rather than taken from the tool: its
-    /// `after:` while that names a brief that is not reported or filed, or
-    /// an item whose file is there.
+    /// `after:` while that names a brief that is not reported or filed, a
+    /// talk in `talks/`, or an item whose file is there.
     fn waits_on(&self, place: usize, brief: &BriefSeen) -> Option<String> {
         let target = after_of(&brief.text)?;
         let waiting = match target.chars().next() {
             Some(prefix @ ('c' | 'b')) => {
                 id_of(prefix, &target).is_some_and(|id| self.read(place).items.contains_key(&id))
             }
+            Some('t') => id_of('t', &target).is_some_and(|(_, id)| {
+                self.read(place)
+                    .talks
+                    .iter()
+                    .any(|talk| talk.id == id && !talk.copy && !talk.done)
+            }),
             _ => target.parse::<u32>().is_ok_and(|number| {
                 self.briefs(place).iter().any(|other| {
                     other.number == number
@@ -1956,6 +2315,18 @@ impl<'w> Oracle<'w> {
             }),
         };
         waiting.then_some(target)
+    }
+
+    /// The ids of the talks of the clone and the remote, open ones only or
+    /// all.
+    fn talk_ids(&self, who: Who, open_only: bool) -> Vec<u32> {
+        let ids: BTreeSet<u32> = [who.slot(), 2]
+            .into_iter()
+            .flat_map(|place| self.read(place).talks)
+            .filter(|talk| !talk.copy && !(open_only && talk.done))
+            .map(|talk| talk.id)
+            .collect();
+        ids.into_iter().collect()
     }
 
     fn open_with(&self, who: Who, statuses: &[&str]) -> Vec<u32> {
@@ -2150,6 +2521,37 @@ impl<'w> Oracle<'w> {
                     .collect::<String>();
                 Some((Change::Write(path, bytes.into_bytes()), effect))
             }
+            Edit::TalkLine(index) => {
+                let open: Vec<&TalkSeen> = snapshot
+                    .talks
+                    .iter()
+                    .filter(|talk| !talk.copy && !talk.done)
+                    .collect();
+                if open.is_empty() {
+                    return None;
+                }
+                let talk = *index.get(&open);
+                let token = self.token();
+                let mut text = String::from_utf8(talk.bytes.clone()).unwrap();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("\n### {TYPED} owner\n\n{token}\n"));
+                let mut effect = Effect::new(Hand::TalkLine);
+                effect.talk_line = Some((token, talk.id));
+                Some((Change::Write(talk.path.clone(), text.into_bytes()), effect))
+            }
+            Edit::DeleteTalk(index) => {
+                let talks: Vec<&TalkSeen> =
+                    snapshot.talks.iter().filter(|talk| !talk.copy).collect();
+                if talks.is_empty() {
+                    return None;
+                }
+                let talk = *index.get(&talks);
+                let mut effect = Effect::new(Hand::TalkDelete);
+                effect.talk_deleted = Some(talk.id);
+                Some((Change::Remove(talk.path.clone()), effect))
+            }
         }
     }
 
@@ -2164,6 +2566,20 @@ impl<'w> Oracle<'w> {
             Hand::Add => self.depth.files_added_by_hand += 1,
             Hand::Misnamed => self.depth.misnamed_by_hand += 1,
             Hand::Brief => {}
+            Hand::TalkLine => self.depth.talk_lines_by_hand += 1,
+            Hand::TalkDelete => self.depth.talks_deleted_by_hand += 1,
+        }
+        if let Some((token, id)) = effect.talk_line {
+            self.talk_speakers.insert(token.clone(), "owner");
+            self.talk_line_of.insert(token.clone(), id);
+            self.talk_lines.push((token, who, id));
+        }
+        if let Some(id) = effect.talk_deleted {
+            self.talk_deletes.push((id, who, self.talk_lines.len()));
+            for excused in &mut self.talk_excused {
+                excused.insert(id);
+            }
+            self.talks_deleted_in_step.insert(id);
         }
         if let Some(token) = effect.added {
             self.places[slot].tokens.insert(token.clone());
@@ -2198,6 +2614,7 @@ impl<'w> Oracle<'w> {
         // places too, before the write they prepare has run.
         self.body_changes.clear();
         self.closed_in_step = Default::default();
+        self.talks_deleted_in_step.clear();
         self.pending_at_step = self.pending.clone();
         self.actor = None;
         match step {
@@ -2392,7 +2809,15 @@ impl<'w> Oracle<'w> {
             | Op::ReleaseAll
             | Op::First(_)
             | Op::After { .. }
-            | Op::Next => return Ok(()),
+            | Op::Next
+            | Op::AddTalk => return Ok(()),
+            // An open talk to write to, made as the owner's words would.
+            Op::Talk(..) | Op::RetitleTalk(_) => {
+                if self.talk_ids(who, true).is_empty() {
+                    self.command(who, &Op::AddTalk, None, false)?;
+                }
+                return Ok(());
+            }
             Op::Group { items, .. } => {
                 for backlog in [false, true] {
                     if items.iter().any(|(b, _)| *b == backlog) {
@@ -2716,6 +3141,22 @@ impl<'w> Oracle<'w> {
                 self.depth.merged += 1;
             } else if line.starts_with("board: conflict: brief ") {
                 self.depth.brief_conflicts += 1;
+            } else if let Some(conflict) = line.strip_prefix("board: conflict: t") {
+                let (digits, said) = conflict.split_once(' ').expect("conflict: t<n> …");
+                let path = said
+                    .strip_prefix(
+                        "changed here and on the remote; the remote version is kept, \
+                         yours is saved as ",
+                    )
+                    .and_then(|path| path.strip_prefix(&format!("{}/", machine.data().display())));
+                let copy = path.and_then(|path| talk_seen(path, machine.file(path)?));
+                prop_assert!(
+                    copy.is_some_and(|copy| copy.copy && copy.id.to_string() == digits),
+                    "a conflict note without a copy of t{} where it says: {:?}",
+                    digits,
+                    run
+                );
+                self.depth.talk_copies += 1;
             } else if let Some(conflict) = line.strip_prefix("board: conflict: ") {
                 let (word, said) = conflict.split_once(' ').expect("conflict: <id> …");
                 let id = word
@@ -2817,6 +3258,8 @@ impl<'w> Oracle<'w> {
                             | Subject::Release(_)
                             | Subject::After(_)
                             | Subject::File(..)
+                            | Subject::Talk(..)
+                            | Subject::RetitleTalk(..)
                     ) || subject.brief_line().is_some(),
                     "{run:?}"
                 );
@@ -2833,7 +3276,10 @@ impl<'w> Oracle<'w> {
                 prop_assert!(
                     matches!(
                         subject,
-                        Subject::Add(..) | Subject::NewBrief(_) | Subject::Next
+                        Subject::Add(..)
+                            | Subject::AddTalk(..)
+                            | Subject::NewBrief(_)
+                            | Subject::Next
                     ),
                     "{run:?}"
                 );
@@ -3267,6 +3713,151 @@ impl<'w> Oracle<'w> {
             Subject::File(number, closes) => {
                 self.judge_file(who, run, pushed, *number, closes)?;
             }
+            Subject::AddTalk(title, words) => {
+                self.judge_add_talk(who, run, (offline, fault), (title, words))?;
+            }
+            Subject::Talk(write, id, token) => {
+                self.judge_talk(who, run, pushed, (*write, *id, token))?;
+            }
+            Subject::RetitleTalk(id, mark) => match run.code {
+                Some(0) => {
+                    prop_assert_eq!(&run.stdout, &format!("retitled t{id}\n"));
+                    // The title it wrote, where it wrote it; a run in the
+                    // window may be retitled again by the step's command
+                    // after it, and a talk deleted meanwhile has none.
+                    if !window && !self.talks_deleted_in_step.contains(id) {
+                        let place = if pushed { 2 } else { slot };
+                        let found: Vec<TalkSeen> = self
+                            .read(place)
+                            .talks
+                            .into_iter()
+                            .filter(|talk| talk.id == *id && !talk.copy)
+                            .collect();
+                        prop_assert!(
+                            matches!(&found[..], [talk] if talk.heading.ends_with(&format!(" {mark}"))),
+                            "retitle t{} wrote no {}: {:?} after {:?}",
+                            id,
+                            mark,
+                            found,
+                            run
+                        );
+                    }
+                    self.depth.talks_retitled += 1;
+                }
+                Some(1) => {
+                    let last = run.stderr.lines().last().unwrap_or_default();
+                    prop_assert!(
+                        last.starts_with(&format!("board: retitle t{id}: ")),
+                        "{:?}",
+                        run
+                    );
+                    self.depth.talks_refused += 1;
+                }
+                Some(_) | None => {}
+            },
+        }
+        Ok(())
+    }
+
+    /// An `add talk` run: the id it printed is on the remote with its title
+    /// and the owner's words; refused or not pushed, neither is anywhere.
+    fn judge_add_talk(
+        &mut self,
+        who: Who,
+        run: &Run,
+        (offline, fault): (bool, Option<&Fault>),
+        (title, words): (&str, &str),
+    ) -> Result<(), TestCaseError> {
+        let on_remote: Vec<u32> = self
+            .read(2)
+            .talks
+            .iter()
+            .filter(|talk| !talk.copy && talk.title == title)
+            .map(|talk| talk.id)
+            .collect();
+        match run.code {
+            Some(0) => {
+                prop_assert!(!offline, "an add talk offline exited 0: {run:?}");
+                let shown: Vec<String> = on_remote.iter().map(|id| format!("t{id}")).collect();
+                prop_assert_eq!(&shown, &vec![run.stdout.trim_end().to_owned()], "{:?}", run);
+                self.depth.talks_added += 1;
+            }
+            None if matches!(fault, Some(Fault::KillAfterPush)) && !on_remote.is_empty() => {}
+            Some(_) | None => {
+                self.talk_never.insert(title.to_owned());
+                self.talk_never.insert(words.to_owned());
+                return Ok(());
+            }
+        }
+        let id = on_remote[0];
+        self.talk_line_of.insert(words.to_owned(), id);
+        self.talk_lines.push((words.to_owned(), who, id));
+        Ok(())
+    }
+
+    /// An `ask`, `amend` or `file` run of a talk: what it printed, and its
+    /// entry in the talk of the place it wrote to; refused, the entry is in
+    /// no talk.
+    fn judge_talk(
+        &mut self,
+        who: Who,
+        run: &Run,
+        pushed: bool,
+        (write, id, token): (TalkWrite, u32, &str),
+    ) -> Result<(), TestCaseError> {
+        match run.code {
+            Some(0) => {
+                let printed = match write {
+                    TalkWrite::Ask => {
+                        self.depth.talks_asked += 1;
+                        format!("asked t{id}\n")
+                    }
+                    TalkWrite::Amend if run.stdout == format!("amended t{id}, resumed\n") => {
+                        self.depth.talks_answered += 1;
+                        run.stdout.clone()
+                    }
+                    TalkWrite::Amend => format!("amended t{id}\n"),
+                    TalkWrite::File => {
+                        self.depth.talks_filed += 1;
+                        format!("filed t{id}\n")
+                    }
+                };
+                prop_assert_eq!(&run.stdout, &printed);
+                // Deleted by hand while the write ran: nothing to look in.
+                if !self.talks_deleted_in_step.contains(&id) {
+                    let place = if pushed { 2 } else { who.slot() };
+                    let found: Vec<TalkSeen> = self
+                        .read(place)
+                        .talks
+                        .into_iter()
+                        .filter(|talk| talk.id == id && !talk.copy)
+                        .collect();
+                    prop_assert!(
+                        matches!(&found[..], [talk]
+                            if talk.entries.iter().any(|(_, text)| text == &[token.to_owned()])
+                                && (write != TalkWrite::File || talk.done)),
+                        "{} {} is not in talk t{}: {:?} after {:?}",
+                        write.word(),
+                        token,
+                        id,
+                        found,
+                        run
+                    );
+                }
+                self.talk_lines.push((token.to_owned(), who, id));
+            }
+            Some(1) => {
+                let last = run.stderr.lines().last().unwrap_or_default();
+                prop_assert!(
+                    last.starts_with(&format!("board: {} t{id}: ", write.word())),
+                    "{:?}",
+                    run
+                );
+                self.talk_never.insert(token.to_owned());
+                self.depth.talks_refused += 1;
+            }
+            // Killed: written or not.
+            Some(_) | None => {}
         }
         Ok(())
     }
@@ -3601,6 +4192,7 @@ impl<'w> Oracle<'w> {
         for (place, snapshot) in snapshots.iter().enumerate() {
             self.check_place(place, snapshot)?;
             self.check_briefs(place, &snapshot.briefs)?;
+            self.check_talks(place, &snapshot.talks)?;
         }
         for snapshot in &snapshots {
             let copies = snapshot.copies.iter().map(|(_, copy)| copy);
@@ -3634,6 +4226,123 @@ impl<'w> Oracle<'w> {
             allowed.extend(more);
         }
         allowed
+    }
+
+    /// T1 to T3 in a place, as far as a step can tell.
+    fn check_talks(&mut self, place: usize, talks: &[TalkSeen]) -> Result<(), TestCaseError> {
+        let name = ["A", "B", "the remote"][place];
+        let mut here = BTreeSet::new();
+        for talk in talks {
+            if talk.copy {
+                prop_assert!(place != 2, "T1: a talk copy is on the remote: {:?}", talk);
+            } else {
+                prop_assert!(
+                    here.insert(talk.id),
+                    "T1: t{} is on two files of {}: {:?}",
+                    talk.id,
+                    name,
+                    talks
+                );
+                prop_assert_eq!(
+                    talk.header_id.clone(),
+                    Some(format!("t{}", talk.id)),
+                    "T1: the file of t{} in {} has another id",
+                    talk.id,
+                    name
+                );
+                let filed_entries = talk.entries.iter().filter(|(by, _)| by == "filed").count();
+                if talk.done {
+                    prop_assert!(
+                        talk.status.as_deref() == Some("filed")
+                            && filed_entries == 1
+                            && talk.entries.last().is_some_and(|(by, _)| by == "filed"),
+                        "T1: t{} in done/ of {} is not filed with its outcome last: {:?}",
+                        talk.id,
+                        name,
+                        talk
+                    );
+                } else {
+                    prop_assert!(
+                        matches!(talk.status.as_deref(), Some("discussing" | "asked"))
+                            && filed_entries == 0,
+                        "T1: open t{} in {} is not discussing or asked: {:?}",
+                        talk.id,
+                        name,
+                        talk
+                    );
+                }
+            }
+            // The title an id carries, in the files and the copies alike.
+            prop_assert!(
+                !self.talk_never.contains(&talk.title),
+                "{} was never added, and is in {}",
+                talk.title,
+                name
+            );
+            match self.talk_titles.get(&talk.id) {
+                Some(title) => {
+                    prop_assert_eq!(title, &talk.title, "T1: t{} carries two titles", talk.id)
+                }
+                None => {
+                    self.talk_titles.insert(talk.id, talk.title.clone());
+                }
+            }
+            // T3: each entry one writer's whole, once.
+            let mut tokens = BTreeSet::new();
+            for (speaker, text) in &talk.entries {
+                let [token] = &text[..] else {
+                    return Err(TestCaseError::fail(format!(
+                        "T3: an entry of t{} in {} is not one writer's whole: {:?}",
+                        talk.id, name, talk
+                    )));
+                };
+                prop_assert!(
+                    tokens.insert(token.clone()),
+                    "T3: {} twice in t{} in {}",
+                    token,
+                    talk.id,
+                    name
+                );
+                prop_assert!(
+                    !self.talk_never.contains(token),
+                    "T3: {} was refused, and is in t{} in {}",
+                    token,
+                    talk.id,
+                    name
+                );
+                prop_assert_eq!(
+                    self.talk_speakers.get(token).copied(),
+                    Some(speaker.as_str()),
+                    "T3: {} in t{} in {} under another speaker",
+                    token,
+                    talk.id,
+                    name
+                );
+                if let Some(of) = self.talk_line_of.get(token) {
+                    prop_assert_eq!(
+                        *of,
+                        talk.id,
+                        "T3: {} written into t{}, and is in t{} in {}",
+                        token,
+                        of,
+                        talk.id,
+                        name
+                    );
+                }
+            }
+        }
+        // T2: a talk leaves a place only by a delete by hand.
+        let gone: Vec<u32> = self.talks_here[place].difference(&here).copied().collect();
+        for id in gone {
+            prop_assert!(
+                self.talk_excused[place].remove(&id),
+                "T2: t{} left {} and was not deleted by hand",
+                id,
+                name
+            );
+        }
+        self.talks_here[place] = here;
+        Ok(())
     }
 
     /// I6, and no brief of a `new brief` that failed.
@@ -4048,6 +4757,47 @@ impl<'w> Oracle<'w> {
                 number
             );
         }
+        // A talk that is everywhere now outlived its deletes: none of them
+        // may excuse its leaving a place later.
+        for excused in &mut self.talk_excused {
+            excused.retain(|id| !self.talks_here.iter().all(|here| here.contains(id)));
+        }
+        // T2: an entry is in its talk on the remote, or in a copy of it the
+        // clone that wrote it saved: unless the talk was deleted by hand and
+        // is gone, or the writer's clone deleted it after the entry, which
+        // went with that file.
+        let has = |talk: &TalkSeen, token: &str| {
+            talk.entries
+                .iter()
+                .any(|(_, text)| text.iter().any(|line| line == token))
+        };
+        for (at, (token, who, id)) in self.talk_lines.iter().enumerate() {
+            let on_remote = remote.talks.iter().any(|talk| talk.id == *id && !talk.copy);
+            let deleted = self.talk_deletes.iter().any(|(of, _, _)| of == id);
+            let went_with_it = self
+                .talk_deletes
+                .iter()
+                .any(|(of, by, before)| of == id && by == who && *before > at);
+            if (deleted && !on_remote) || went_with_it {
+                continue;
+            }
+            let in_talk = remote
+                .talks
+                .iter()
+                .any(|talk| talk.id == *id && !talk.copy && has(talk, token));
+            let in_copy = self
+                .read(who.slot())
+                .talks
+                .iter()
+                .any(|talk| talk.id == *id && talk.copy && has(talk, token));
+            prop_assert!(
+                in_talk || in_copy,
+                "T2: {} written by {:?} into t{} is lost",
+                token,
+                who,
+                id
+            );
+        }
         Ok(())
     }
 }
@@ -4162,6 +4912,15 @@ fn the_traces_get_deep() {
     assert!(depth.files_deleted_by_hand > 0, "{depth:?}");
     assert!(depth.files_added_by_hand > 0, "{depth:?}");
     assert!(depth.misnamed_by_hand > 0, "{depth:?}");
+    assert!(depth.talks_added > 0, "{depth:?}");
+    assert!(depth.talks_asked > 0, "{depth:?}");
+    assert!(depth.talks_answered > 0, "{depth:?}");
+    assert!(depth.talks_filed > 0, "{depth:?}");
+    assert!(depth.talks_retitled > 0, "{depth:?}");
+    assert!(depth.talks_refused > 0, "{depth:?}");
+    assert!(depth.talk_copies > 0, "{depth:?}");
+    assert!(depth.talk_lines_by_hand > 0, "{depth:?}");
+    assert!(depth.talks_deleted_by_hand > 0, "{depth:?}");
     assert!(
         depth.succeeded * 10 >= depth.commands * 6,
         "fewer than 60% of the commands succeeded: {depth:?}"
@@ -4395,26 +5154,26 @@ fn a_body_written_on_both_clones_keeps_the_remote_s_and_copies_the_clone_s() {
         replace,
         lines,
     };
-    // Tokens in the order made: b1 is t1 with body t2 t3, b2 is t4; A's
+    // Tokens in the order made: b1 is k1 with body k2 k3, b2 is k4; A's
     // lines come next, then B's.
     let cases: [(Op, Op, Vec<&str>, Vec<&str>); 3] = [
         (
             amend(false, 2),
             amend(false, 1),
-            vec!["t2", "t3", "t7"],
-            vec!["t2", "t3", "t5", "t6"],
+            vec!["k2", "k3", "k7"],
+            vec!["k2", "k3", "k5", "k6"],
         ),
         (
             amend(true, 2),
             amend(false, 2),
-            vec!["t2", "t3", "t7", "t8"],
-            vec!["t5", "t6"],
+            vec!["k2", "k3", "k7", "k8"],
+            vec!["k5", "k6"],
         ),
         (
             amend(false, 1),
             amend(true, 0),
             vec![],
-            vec!["t2", "t3", "t5"],
+            vec!["k2", "k3", "k5"],
         ),
     ];
     for (a_writes, b_writes, remote, copy) in cases {

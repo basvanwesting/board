@@ -8,15 +8,15 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::after;
-use crate::brief::{
-    BadStatus, Brief, EntryText, NotABacklogId, Stamp, Status, Text, Transition, TransitionError,
-};
+use crate::brief::{BadStatus, Brief, NotABacklogId, Stamp, Status, Transition, TransitionError};
+use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::Oid;
-use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkId};
 use crate::item::{self, Body, Item};
 use crate::list::{FindError, Line};
 use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
+use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
 
 /// The sections a brief needs text in before it is queued: what the worker
 /// works from. Their template is the planner skill's, not the tool's (the
@@ -383,7 +383,8 @@ pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
 /// Makes `id` wait on `target`, or on nothing (`None`); gives what `after`
 /// prints, as `c3 after c9`. Any chore or backlog item; a brief only while
 /// it is draft, parked or queued, as a started brief no longer waits for
-/// anything.
+/// anything; never a talk, which waits on nothing (it is the owner's and the
+/// planner's to keep going, and nothing claims it).
 /// Refused for the item itself and a loop ([`after::refusal`]); a target
 /// that is satisfied already is accepted and holds nothing up.
 pub(crate) fn set_after(
@@ -415,6 +416,12 @@ pub(crate) fn set_after(
                 .find(list.get())
                 .map_err(|why| refused(not_one(list.kind(), list.get(), why)))?;
         }
+        ItemId::Talk(_) => {
+            return Err(refused(
+                "a talk waits on nothing; a brief, a chore or a backlog item may wait on it"
+                    .to_owned(),
+            ));
+        }
     }
     if let Some(target) = target
         && let Some(why) = after::refusal(project, id, target, None)
@@ -431,6 +438,7 @@ pub(crate) fn set_after(
             .item_mut(list_id(id))
             .expect("found above")
             .set_wait(target),
+        ItemId::Talk(_) => unreachable!("refused above"),
     }
     Ok(match target {
         Some(target) => format!("{id} after {target}"),
@@ -443,7 +451,7 @@ fn list_id(id: ItemId) -> ListId {
     match id {
         ItemId::Chore(chore) => ListId::Chore(chore),
         ItemId::Backlog(backlog) => ListId::Backlog(backlog),
-        ItemId::Brief(_) => unreachable!("a list item's id"),
+        ItemId::Brief(_) | ItemId::Talk(_) => unreachable!("a list item's id"),
     }
 }
 
@@ -689,6 +697,125 @@ fn bad_status(bad: &BadStatus) -> String {
     match bad {
         BadStatus::Missing => "it has no `status:` line".to_owned(),
         BadStatus::Unknown(found) => format!("its status `{}` is unknown", found.escape_debug()),
+    }
+}
+
+/// Adds talk `id`: `talks/<id>.md`, discussing, the owner's words its
+/// first entry.
+pub(crate) fn add_talk(
+    project: &mut Project,
+    id: TalkId,
+    title: &Line,
+    words: &EntryText,
+    now: Stamp,
+) {
+    project.create_talk(TalkFile {
+        id,
+        place: TalkPlace::Open,
+        talk: Talk::new(id, now, title, words),
+    });
+}
+
+/// Appends the planner's question to a talk, which then waits on the
+/// owner (`asked`); gives what `ask` prints.
+pub(crate) fn ask(
+    project: &mut Project,
+    id: TalkId,
+    question: &EntryText,
+    now: Stamp,
+) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("ask {id}: {why}"));
+    let file = open_talk(project, id).map_err(refused)?;
+    file.talk.append(Speaker::Planner, now, question);
+    file.transition(TalkTransition::Ask, now)
+        .map_err(|error| refused(talk_not_moved(&error)))?;
+    Ok(format!("asked {id}"))
+}
+
+/// Appends the owner's words to a talk; an asked one resumes, as they are
+/// the answer it waits for. Gives what `amend` prints.
+pub(crate) fn amend_talk(
+    project: &mut Project,
+    id: TalkId,
+    text: &EntryText,
+    now: Stamp,
+) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("amend {id}: {why}"));
+    let file = open_talk(project, id).map_err(refused)?;
+    let resume = file.status() == Ok(TalkStatus::Asked);
+    file.talk.append(Speaker::Owner, now, text);
+    file.transition(TalkTransition::Answer, now)
+        .map_err(|error| refused(talk_not_moved(&error)))?;
+    Ok(if resume {
+        format!("amended {id}, resumed")
+    } else {
+        format!("amended {id}")
+    })
+}
+
+/// Files a talk with what became of it (the briefs it yielded, the backlog
+/// item it was set aside as, or that it was dropped) as its last entry,
+/// and moves it to `talks/done/`. No commit is looked for: a talk is
+/// concluded by the planner, and what it yielded carries the work.
+pub(crate) fn file_talk(
+    project: &mut Project,
+    id: TalkId,
+    outcome: &EntryText,
+    now: Stamp,
+) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("file {id}: {why}"));
+    let file = open_talk(project, id).map_err(refused)?;
+    file.talk.append(Speaker::Filed, now, outcome);
+    file.transition(TalkTransition::File, now)
+        .map_err(|error| refused(talk_not_moved(&error)))?;
+    Ok(format!("filed {id}"))
+}
+
+/// Changes an open talk's title: the talk's title follows the talk, and
+/// its file, named by its id, stays.
+pub(crate) fn retitle_talk(
+    project: &mut Project,
+    id: TalkId,
+    title: &Line,
+) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("retitle {id}: {why}"));
+    open_talk(project, id)
+        .map_err(refused)?
+        .talk
+        .set_title(title);
+    Ok(format!("retitled {id}"))
+}
+
+/// The talk to edit, when it is open (discussing or asked); else why not.
+/// A filed talk is a closed record: nothing is appended to it, and its
+/// title stays. Nothing is changed before it is known to be open.
+fn open_talk(project: &mut Project, id: TalkId) -> Result<&mut TalkFile, String> {
+    let file = project.find_talk(id).map_err(|why| no_talk(id, why))?;
+    match file.status() {
+        Ok(TalkStatus::Discussing | TalkStatus::Asked) => {}
+        Ok(TalkStatus::Filed) => {
+            return Err("it is filed, a closed record; a new talk takes it up again".to_owned());
+        }
+        Err(bad) => return Err(bad_status(&bad)),
+    }
+    project.talk_mut(id).map_err(|why| no_talk(id, why))
+}
+
+/// Why a talk id names no single talk, as every command that takes one
+/// says it.
+pub(crate) fn no_talk(id: TalkId, why: FindError) -> String {
+    match why {
+        FindError::Missing => "no such talk".to_owned(),
+        FindError::Duplicate(files) => {
+            format!("{id} is on {files} files; fix the duplicate first")
+        }
+    }
+}
+
+fn talk_not_moved(error: &TalkMoveError) -> String {
+    match error {
+        TalkMoveError::NotFrom(status) => format!("it is {status}"),
+        TalkMoveError::BadStatus(bad) => bad_status(bad),
     }
 }
 

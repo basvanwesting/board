@@ -89,21 +89,23 @@ fn a_project_without_a_directory_is_an_empty_board() {
     let world = World::new();
     assert_eq!(
         world.a().board(&[]).ok(),
-        "# briefs\n\n# chores\n\n# backlog\n"
+        "# talks\n\n# briefs\n\n# chores\n\n# backlog\n"
     );
     assert_eq!(world.a().board(&["ls", "briefs"]).ok(), "");
     assert_eq!(world.a().board(&["lint"]).ok(), "ok\n");
 }
 
 #[test]
-fn the_plain_board_is_three_headed_blocks() {
+fn the_plain_board_is_four_headed_blocks() {
     let world = World::new();
     let a = world.a();
     fill(&a);
     let board = a.board(&[]).ok();
     assert_eq!(
         board,
-        format!("# briefs\n{BRIEFS}\n# chores\n{CHORE_LINES}\n# backlog\n{BACKLOG_LINES}")
+        format!(
+            "# talks\n\n# briefs\n{BRIEFS}\n# chores\n{CHORE_LINES}\n# backlog\n{BACKLOG_LINES}"
+        )
     );
     assert_eq!(a.board(&["ls"]).ok(), board);
 }
@@ -195,12 +197,12 @@ fn a_status_goes_with_briefs_only() {
     for list in ["chores", "backlog"] {
         assert_eq!(
             a.board(&["ls", list, "--status", "draft"]).failed(2),
-            "board: --status is for briefs; chores and backlog items have no status\n"
+            "board: --status is for briefs and talks; chores and backlog items have no status\n"
         );
     }
     let unknown = a.board(&["ls", "--status", "done"]).failed(2);
     assert!(
-        unknown.starts_with("board: invalid value 'done' for '--status <STATUS>': `done` is not a status (draft, parked, queued, started, blocked, reported, filed, unpushed)"),
+        unknown.starts_with("board: --status: `done` is not a status (draft, parked, queued, started, blocked, reported, filed, unpushed)"),
         "{unknown}"
     );
     let no_kind = a.board(&["ls", "ideas"]).failed(2);
@@ -350,7 +352,7 @@ fn what_is_no_id_is_a_usage_error() {
         let said = a.board(&["show", word]).failed(2);
         assert!(
             said.starts_with(&format!(
-                "board: invalid value '{word}' for '<ID>': `{word}` is not an id like 128, c12 or b41"
+                "board: invalid value '{word}' for '<ID>': `{word}` is not an id like 128, c12, b41 or t7"
             )),
             "{said}"
         );
@@ -406,9 +408,9 @@ proj/briefs/127-search.md: unknown status `strated`; a brief outside briefs/park
 proj/briefs/128-export.md: header id `129` differs from the file name's 128
 proj/briefs/done/129-b.md: duplicate brief number 129, also proj/briefs/129-a.md; give one of the two another number
 proj/briefs/130-bare.md: no `status:` line; a brief outside briefs/parked/ and briefs/done/ is draft, queued, started, blocked or reported
-proj/briefs/notes.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md), so it is not synced
-proj/briefs/sent/126-old.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md), so it is not synced
-proj/chores/notes.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md), so it is not synced
+proj/briefs/notes.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced
+proj/briefs/sent/126-old.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced
+proj/chores/notes.md: not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced
 "
     );
 }
@@ -1185,7 +1187,7 @@ fn a_filed_brief_with_unpushed_commits_is_listed_as_unpushed() {
     assert!(
         a.board(&["ls"])
             .ok()
-            .starts_with("# briefs\n3 reported read-me\n1 unpushed one\n")
+            .starts_with("# talks\n\n# briefs\n3 reported read-me\n1 unpushed one\n")
     );
     // Amended: a new hash, the same trailer.
     a.git(

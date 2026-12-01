@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::after;
-use crate::brief::{EntryText, Stamp, Status, Text};
+use crate::brief::{Stamp, Status};
+use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::{Failure, Git, Oid};
-use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkId};
 use crate::item::{Body, Items, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
@@ -19,6 +20,7 @@ use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
 use crate::sync::{self, Fetched, Note};
+use crate::talk::{TalkFile, TalkStatus};
 
 pub struct Board {
     /// Absolute: a path the board prints is one an agent can open from
@@ -210,6 +212,10 @@ impl Board {
             ItemId::Backlog(backlog) => {
                 item_file(project.list(ListKind::Backlog), backlog.get()).map_err(refused)
             }
+            ItemId::Talk(talk) => project
+                .find_talk(talk)
+                .map(|file| file.talk.to_bytes())
+                .map_err(|why| refused(ops::no_talk(talk, why))),
         }
     }
 
@@ -242,6 +248,59 @@ impl Board {
             let id = tx.alloc_backlog()?;
             ops::add_backlog(&mut tx.project, id, new, now);
             Ok((id, format!("add {id}")))
+        })
+    }
+
+    /// Adds a talk, the owner's words its first entry; gives its new id.
+    /// Refereed, as `add chore` is: the id is good once pushed.
+    pub fn add_talk(&self, title: &Line, words: &Text) -> Result<TalkId, Error> {
+        let words = entry(words, "add talk")?;
+        let now = now()?;
+        self.refereed("add talk", &|tx| {
+            let id = tx.alloc_talk()?;
+            ops::add_talk(&mut tx.project, id, title, &words, now);
+            Ok((id, format!("add {id}")))
+        })
+    }
+
+    /// Appends the planner's question to a talk, which waits on the owner
+    /// then; gives what it did, as `asked t7`.
+    pub fn ask(&self, id: TalkId, question: &Text) -> Result<String, Error> {
+        let question = entry(question, &format!("ask {id}"))?;
+        let now = now()?;
+        self.local_first("ask", &|tx| {
+            let asked = ops::ask(&mut tx.project, id, &question, now)?;
+            Ok((asked.clone(), asked))
+        })
+    }
+
+    /// Appends the owner's words to a talk; an asked one resumes. Gives what
+    /// it did, as `amended t7, resumed`.
+    pub fn amend_talk(&self, id: TalkId, text: &Text) -> Result<String, Error> {
+        let text = entry(text, &format!("amend {id}"))?;
+        let now = now()?;
+        self.local_first("amend", &|tx| {
+            let amended = ops::amend_talk(&mut tx.project, id, &text, now)?;
+            Ok((amended, format!("amended {id}")))
+        })
+    }
+
+    /// Files a talk with what became of it; gives what it did, as `filed
+    /// t7`.
+    pub fn file_talk(&self, id: TalkId, outcome: &Text) -> Result<String, Error> {
+        let outcome = entry(outcome, &format!("file {id}"))?;
+        let now = now()?;
+        self.local_first("file", &|tx| {
+            let filed = ops::file_talk(&mut tx.project, id, &outcome, now)?;
+            Ok((filed.clone(), filed))
+        })
+    }
+
+    /// Changes an open talk's title; gives what it did, as `retitled t7`.
+    pub fn retitle_talk(&self, id: TalkId, title: &Line) -> Result<String, Error> {
+        self.local_first("retitle", &|tx| {
+            let retitled = ops::retitle_talk(&mut tx.project, id, title)?;
+            Ok((retitled.clone(), retitled))
         })
     }
 
@@ -360,10 +419,14 @@ impl Board {
     /// like `done`.
     pub fn after(&self, id: ItemId, target: Option<ItemId>) -> Result<String, Error> {
         self.local_first("after", &|tx| {
+            // What is wrong with the item (a talk, which waits on nothing; a
+            // started brief) is said before what is wrong with its target:
+            // the item is what the command is about. A refusal after the
+            // edit drops it with the write.
+            let said = ops::set_after(&mut tx.project, id, target)?;
             if let Some(target) = target {
                 tx.require_given(&format!("after {id}"), target)?;
             }
-            let said = ops::set_after(&mut tx.project, id, target)?;
             Ok((said.clone(), said))
         })
     }
@@ -683,11 +746,15 @@ pub enum Next {
     Nothing(String),
 }
 
-/// What the board shows of a project: the briefs, the chores and the
-/// backlog by group.
+/// What the board shows of a project: the talks, the briefs, the chores
+/// and the backlog by group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub project: ProjectName,
+    /// The talks in `talks/`, in the order of [`TalkRow::order`].
+    pub talks: Vec<TalkRow>,
+    /// The talks in `talks/done/`, by id from the highest.
+    pub filed_talks: Vec<TalkRow>,
     /// The briefs in `briefs/` and the unpushed ones, in the order of
     /// [`BriefRow::rank`], the queued ones in queue order ([`QueuePlace`]),
     /// then by number.
@@ -830,6 +897,60 @@ impl BriefRow {
     }
 }
 
+/// A talk as `ls` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkRow {
+    pub id: TalkId,
+    /// `None` for a talk whose status is missing or unknown; lint says
+    /// which.
+    pub status: Option<TalkStatus>,
+    /// As the file has it; empty without a title line.
+    pub title: Vec<u8>,
+    /// Since when it waits on the owner (`asked:`), when readable.
+    pub asked: Option<Stamp>,
+}
+
+impl TalkRow {
+    fn of(file: &TalkFile) -> TalkRow {
+        TalkRow {
+            id: file.id,
+            status: file.status().ok(),
+            title: file.talk.title().unwrap_or_default().to_vec(),
+            asked: file.talk.asked(),
+        }
+    }
+
+    /// Where an open talk stands: what waits on the owner first, the
+    /// longest waiting first (an `asked:` that cannot be read last among
+    /// them), then what the planner is on, then what has no usable status;
+    /// by id within each. The owner's main loop is the talks (owner,
+    /// 2026-12-01), and a question waiting longest is the one most likely
+    /// lost.
+    fn order(&self) -> (u8, bool, Option<Stamp>, TalkId) {
+        let rank = match self.status {
+            Some(TalkStatus::Asked) => 0,
+            Some(TalkStatus::Discussing) => 1,
+            None => 2,
+            Some(TalkStatus::Filed) => 3,
+        };
+        let asked = self.asked.filter(|_| rank == 0);
+        (rank, rank == 0 && asked.is_none(), asked, self.id)
+    }
+
+    /// The word in the status column.
+    pub fn status_word(&self) -> &'static str {
+        self.status.map_or("unknown", TalkStatus::as_str)
+    }
+
+    /// The row as `board ls` prints it, without the newline: `t7 asked
+    /// <title>`. Bytes, as a title is shown as its file has it.
+    pub fn ls_line(&self) -> Vec<u8> {
+        let mut line = format!("{} {} ", self.id, self.status_word()).into_bytes();
+        line.extend_from_slice(&self.title);
+        line
+    }
+}
+
 /// A row of a kind's listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListRow {
@@ -913,8 +1034,17 @@ impl Snapshot {
         let arranged = arrange(rows, unpushed, |(row, place)| (row, *place));
         let rows =
             |briefs: Vec<(BriefRow, Place)>| briefs.into_iter().map(|(row, _)| row).collect();
+        let (mut talks, mut filed_talks): (Vec<TalkRow>, Vec<TalkRow>) = project
+            .talks()
+            .iter()
+            .map(TalkRow::of)
+            .partition(|row| row.status != Some(TalkStatus::Filed));
+        talks.sort_by_key(TalkRow::order);
+        filed_talks.sort_by_key(|row| std::cmp::Reverse(row.id));
         Snapshot {
             project: project.name().clone(),
+            talks,
+            filed_talks,
             open: rows(arranged.open),
             parked: rows(arranged.parked),
             filed: rows(arranged.filed),
@@ -938,6 +1068,17 @@ impl Snapshot {
             Some(Shown::Unpushed) => row.unpushed,
             Some(Shown::Status(status)) => !row.unpushed && row.status == Some(status),
         })
+    }
+
+    /// The talks `ls talks` lists: the open ones, or those of one status;
+    /// `filed` is the talks in `talks/done/`, which no other listing shows.
+    pub fn talks(&self, status: Option<TalkStatus>) -> impl Iterator<Item = &TalkRow> {
+        let rows = match status {
+            Some(TalkStatus::Filed) => &self.filed_talks,
+            Some(TalkStatus::Discussing | TalkStatus::Asked) | None => &self.talks,
+        };
+        rows.iter()
+            .filter(move |row| status.is_none_or(|status| row.status == Some(status)))
     }
 
     pub fn list(&self, kind: ListKind) -> &[ListRow] {
@@ -1089,6 +1230,74 @@ mod tests {
         assert_eq!(
             listed(snapshot.briefs(Some(Shown::Status(Status::Queued)))),
             ["2 queued queued"]
+        );
+    }
+
+    fn talk(path: &str, text: &str) -> TalkFile {
+        match BoardPath::parse(&format!("shop/{path}")) {
+            Some(BoardPath::Talk { id, place, .. }) => TalkFile {
+                id,
+                place,
+                talk: crate::talk::Talk::parse(text.as_bytes()),
+            },
+            _ => panic!("{path} is no talk path"),
+        }
+    }
+
+    /// The asked talks first, the longest asked first whatever its id, an
+    /// unreadable `asked:` last among them; then the discussing ones and
+    /// those without a usable status, by id. Filed ones by id from the
+    /// highest, and only with `filed`.
+    #[test]
+    fn open_talks_come_asked_first_longest_waiting_first() {
+        let project = Project {
+            talks: vec![
+                talk("talks/t1.md", "status: discussing\n\n# one\n"),
+                talk(
+                    "talks/t2.md",
+                    "status: asked\nasked: 2026-12-01T10:05:00Z\n\n# two\n",
+                ),
+                talk(
+                    "talks/t3.md",
+                    "status: asked\nasked: 2026-12-01T09:00:00Z\n\n# three\n",
+                ),
+                talk("talks/t4.md", "status: asked\nasked: soon\n\n# four\n"),
+                talk("talks/t5.md", "status: talking\n\n# five\n"),
+                talk("talks/t6.md", "status: discussing\n\n# six\n"),
+                talk("talks/done/t7.md", "status: filed\n\n# seven\n"),
+                talk("talks/done/t9.md", "status: asked\n\n# nine\n"),
+            ],
+            ..Project::empty(shop())
+        };
+        let snapshot = Snapshot::of(&project, &BTreeSet::new());
+        let listed = |status| -> Vec<String> {
+            snapshot
+                .talks(status)
+                .map(|row| String::from_utf8(row.ls_line()).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            listed(None),
+            [
+                "t3 asked three",
+                "t2 asked two",
+                "t4 asked four",
+                "t1 discussing one",
+                "t6 discussing six",
+                "t5 unknown five",
+            ]
+        );
+        assert_eq!(
+            listed(Some(TalkStatus::Asked)),
+            ["t3 asked three", "t2 asked two", "t4 asked four"]
+        );
+        assert_eq!(
+            listed(Some(TalkStatus::Discussing)),
+            ["t1 discussing one", "t6 discussing six"]
+        );
+        assert_eq!(
+            listed(Some(TalkStatus::Filed)),
+            ["t9 filed nine", "t7 filed seven"]
         );
     }
 

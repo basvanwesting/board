@@ -45,7 +45,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::Error;
 use crate::git::{Failure, Git, Oid, TreeEntry};
-use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListKind};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListKind, TalkId};
 use crate::lint::{Finding, lint};
 use crate::list::{Entry, IdsExhausted, parse_line};
 use crate::merge::{LocalCopy, merge_trees};
@@ -153,7 +153,9 @@ impl fmt::Display for Note {
             Note::Conflict { of, copy } => {
                 match of {
                     ItemId::Brief(number) => write!(f, "conflict: brief {number}")?,
-                    ItemId::Chore(_) | ItemId::Backlog(_) => write!(f, "conflict: {of}")?,
+                    ItemId::Chore(_) | ItemId::Backlog(_) | ItemId::Talk(_) => {
+                        write!(f, "conflict: {of}")?;
+                    }
                 }
                 write!(
                     f,
@@ -251,6 +253,28 @@ impl Tx<'_> {
         Ok(BacklogId::new(number).expect("a next id is past 0"))
     }
 
+    /// The next talk id of the project: one past every id among its talk
+    /// files and every one ever added under its `talks/`, as for a chore: a
+    /// talk deleted by hand frees no id, so a `from: t7` never names a new
+    /// talk.
+    pub(crate) fn alloc_talk(&mut self) -> Result<TalkId, Error> {
+        self.require_remote()?;
+        let highest = self
+            .project
+            .talks()
+            .iter()
+            .map(|file| file.id.get())
+            .chain(talk_mark(self.git, &self.base, self.project.name())?)
+            .max()
+            .unwrap_or(0);
+        highest.checked_add(1).and_then(TalkId::new).ok_or_else(|| {
+            Error::Refused(format!(
+                "{}: t{highest} has been used, the highest id there is; no id is left",
+                self.what
+            ))
+        })
+    }
+
     /// The next brief number of the project: one past every number among
     /// its brief files and every one ever added under its `briefs/`.
     pub(crate) fn alloc_brief(&mut self) -> Result<BriefId, Error> {
@@ -294,15 +318,20 @@ impl Tx<'_> {
                     .chain(brief_mark(self.git, &self.base, name)?)
                     .max(),
             ),
+            ItemId::Talk(id) => (
+                id.get(),
+                self.project
+                    .talks()
+                    .iter()
+                    .map(|file| file.id.get())
+                    .chain(talk_mark(self.git, &self.base, name)?)
+                    .max(),
+            ),
             ItemId::Chore(_) | ItemId::Backlog(_) => {
-                let kind = match target {
-                    ItemId::Chore(_) => ListKind::Chores,
-                    _ => ListKind::Backlog,
-                };
-                let number = match target {
-                    ItemId::Chore(id) => id.get(),
-                    ItemId::Backlog(id) => id.get(),
-                    ItemId::Brief(_) => unreachable!("matched above"),
+                let (kind, number) = match target {
+                    ItemId::Chore(id) => (ListKind::Chores, id.get()),
+                    ItemId::Backlog(id) => (ListKind::Backlog, id.get()),
+                    ItemId::Brief(_) | ItemId::Talk(_) => unreachable!("matched above"),
                 };
                 (
                     number,
@@ -404,7 +433,7 @@ fn item_mark(
         .iter()
         .filter_map(|path| match BoardPath::parse(path)? {
             BoardPath::Item { id, .. } if id.kind() == kind => Some(id.get()),
-            BoardPath::Item { .. } | BoardPath::Brief { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Brief { .. } | BoardPath::Talk { .. } => None,
         })
         .max())
 }
@@ -457,7 +486,24 @@ fn brief_mark(git: &Git, commit: &Oid, project: &ProjectName) -> Result<Option<u
         .iter()
         .filter_map(|path| match BoardPath::parse(path)? {
             BoardPath::Brief { name, .. } => Some(name.number().get()),
-            BoardPath::Item { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Talk { .. } => None,
+        })
+        .max())
+}
+
+/// The highest talk id any file ever added under the project's `talks/`
+/// had, in the history of `commit`; `None` when there was none. The rule
+/// of [`item_mark`], for the same reason.
+fn talk_mark(git: &Git, commit: &Oid, project: &ProjectName) -> Result<Option<u32>, Error> {
+    let dir = format!("{project}/talks");
+    let added = git
+        .added_files(commit, &dir)
+        .map_err(|failure| Error::Git(format!("cannot read the history of {dir}: {failure}")))?;
+    Ok(added
+        .iter()
+        .filter_map(|path| match BoardPath::parse(path)? {
+            BoardPath::Talk { id, .. } => Some(id.get()),
+            BoardPath::Item { .. } | BoardPath::Brief { .. } => None,
         })
         .max())
 }

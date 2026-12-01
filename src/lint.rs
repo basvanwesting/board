@@ -2,14 +2,15 @@
 //!
 //! The parsers take anything, so a hand edit never stops the tool. Lint is
 //! where the edits that leave an item unusable come up: an id that names two
-//! things, an item without its group, a brief no command will move.
+//! things, an item without its group, a brief or a talk no command will
+//! move.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::after;
 use crate::brief::BadStatus;
-use crate::id::{BriefId, ItemId, ListId, ListKind};
+use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
 use crate::project::Project;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,18 +26,25 @@ pub struct Finding {
 pub enum Problem {
     /// A brief number that another file of the project carries too.
     DuplicateBrief { number: BriefId, other: String },
+    /// A talk id that another file of the project carries too: one in
+    /// `talks/` and one in `talks/done/`.
+    DuplicateTalk { id: TalkId, other: String },
     /// A brief outside `briefs/parked/` and `briefs/done/` without a status
     /// a command can move on from.
     Status(BadStatus),
+    /// A talk in `talks/` whose status no command can move on from, as
+    /// found; a missing one is a [`Problem::MissingKey`].
+    TalkStatus(String),
     /// The header's `id:` is not the number in the file name. The file name
     /// is the one the tool goes by.
     HeaderId { found: String, name: BriefId },
-    /// An item's header `id:` is not the id of its file name, which is the
-    /// one the tool goes by.
-    ItemHeaderId { found: String, name: ListId },
-    /// An item's file without a key it needs: `id`, `group`, `created`.
+    /// A chore's, backlog item's or talk's header `id:` is not the id of
+    /// its file name, which is the one the tool goes by.
+    ItemHeaderId { found: String, name: ItemId },
+    /// An item's file without a key it needs: `id`, `group`, `created`; a
+    /// talk's: `id`, `status`, `created`.
     MissingKey(&'static str),
-    /// An item's file without its `# ` title line.
+    /// An item's or talk's file without its `# ` title line.
     NoTitle,
     /// An `after:` that is no id, as found: it holds nothing up.
     BadAfter(String),
@@ -46,7 +54,7 @@ pub enum Problem {
     /// is not checked: only a write reads history, and an `after:` to an id
     /// never given has no file, so it holds nothing up.
     Wait(String),
-    /// An `.md` file below `briefs/`, `chores/` or `backlog/` that is not
+    /// An `.md` file below `briefs/`, `chores/`, `backlog/` or `talks/` that is not
     /// named as the board names its files.
     Misnamed,
     /// The local version of a brief or item that lost to the remote's in a
@@ -69,6 +77,15 @@ impl fmt::Display for Problem {
             Problem::DuplicateBrief { number, other } => write!(
                 f,
                 "duplicate brief number {number}, also {other}; give one of the two another number"
+            ),
+            Problem::DuplicateTalk { id, other } => write!(
+                f,
+                "duplicate talk id {id}, also {other}; delete the one that is not the talk"
+            ),
+            Problem::TalkStatus(found) => write!(
+                f,
+                "unknown status `{}`; {OPEN_TALK_STATUSES}",
+                found.escape_debug()
             ),
             Problem::Status(BadStatus::Missing) => {
                 write!(f, "no `status:` line; {OPEN_STATUSES}")
@@ -105,7 +122,7 @@ impl fmt::Display for Problem {
             Problem::Wait(why) => write!(f, "after: {why}"),
             Problem::Misnamed => f.write_str(
                 "not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, \
-                 chores/c<id>.md, backlog/b<id>.md), so it is not synced",
+                 chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced",
             ),
             Problem::LocalCopy(ItemId::Brief(number)) => write!(
                 f,
@@ -122,9 +139,11 @@ impl fmt::Display for Problem {
 const OPEN_STATUSES: &str = "a brief outside briefs/parked/ and briefs/done/ is draft, queued, \
                              started, blocked or reported";
 
+const OPEN_TALK_STATUSES: &str = "a talk outside talks/done/ is discussing or asked";
+
 /// Every finding of the project, in a fixed order: the chores and the
-/// backlog items by id, the briefs by number, the misnamed files, then the
-/// conflict copies.
+/// backlog items by id, the briefs by number, the talks by id, the misnamed
+/// files, then the conflict copies.
 ///
 /// A conflict copy is reported on every lint, and so after every write in its
 /// project, until it is deleted: the merge says so once, and a local version
@@ -139,6 +158,7 @@ pub fn lint(project: &Project) -> Vec<Finding> {
         items(project, kind, &mut findings);
     }
     briefs(project, &mut findings);
+    talks(project, &mut findings);
     findings.extend(project.misnamed.iter().map(|file| Finding {
         file: file.clone(),
         line: None,
@@ -187,7 +207,7 @@ fn items(project: &Project, kind: ListKind, findings: &mut Vec<Finding>) {
         {
             finding(Problem::ItemHeaderId {
                 found: String::from_utf8_lossy(found).into_owned(),
-                name: id,
+                name: ItemId::from(id),
             });
         }
         if item.title().is_none() {
@@ -255,6 +275,49 @@ fn briefs(project: &Project, findings: &mut Vec<Finding>) {
                 found: String::from_utf8_lossy(found).into_owned(),
                 name: number,
             });
+        }
+    }
+}
+
+fn talks(project: &Project, findings: &mut Vec<Finding>) {
+    let mut first_files: BTreeMap<TalkId, String> = BTreeMap::new();
+    for file in project.talks() {
+        let path = file.path(&project.name).to_string();
+        let mut finding = |problem| {
+            findings.push(Finding {
+                file: path.clone(),
+                line: None,
+                problem,
+            });
+        };
+        let first_file = first_files.entry(file.id).or_insert_with(|| path.clone());
+        if *first_file != path {
+            finding(Problem::DuplicateTalk {
+                id: file.id,
+                other: first_file.clone(),
+            });
+        }
+        // A missing status is a missing key, said once; one that is there
+        // and wrong is said below. A talk in `talks/done/` is filed by its
+        // place, but its header still says so, as the tool writes it.
+        for key in ["id", "status", "created"] {
+            if file.talk.get(key).is_none() {
+                finding(Problem::MissingKey(key));
+            }
+        }
+        if let Err(BadStatus::Unknown(found)) = file.status() {
+            finding(Problem::TalkStatus(found));
+        }
+        if let Some(found) = file.talk.get("id")
+            && found != file.id.to_string().as_bytes()
+        {
+            finding(Problem::ItemHeaderId {
+                found: String::from_utf8_lossy(found).into_owned(),
+                name: ItemId::Talk(file.id),
+            });
+        }
+        if file.talk.title().is_none() {
+            finding(Problem::NoTitle);
         }
     }
 }
@@ -381,7 +444,7 @@ mod tests {
             lines(&project),
             [
                 "shop/briefs/notes.md: not named as the board names its files \
-                 (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md), \
+                 (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), \
                  so it is not synced"
             ]
         );
@@ -496,5 +559,136 @@ mod tests {
             ["shop/backlog/b1.md: no `# ` title line after the header"]
         );
         let _ = BacklogId::new(1);
+    }
+
+    // ---- talks ----
+
+    fn with_talks(talks: &[(&str, &str)]) -> Project {
+        let mut project = shop();
+        for (path, text) in talks {
+            match BoardPath::parse(&format!("shop/{path}")) {
+                Some(BoardPath::Talk { id, place, .. }) => {
+                    project.talks.push(crate::talk::TalkFile {
+                        id,
+                        place,
+                        talk: crate::talk::Talk::parse(text.as_bytes()),
+                    });
+                }
+                _ => panic!("{path} is no talk path"),
+            }
+        }
+        project
+    }
+
+    const TALK: &str = "status: discussing\ncreated: x\n\n# T\n\n## Talk\n";
+
+    #[test]
+    fn a_written_talk_has_no_findings_open_or_filed() {
+        let project = with_talks(&[
+            ("talks/t1.md", &format!("id: t1\n{TALK}")),
+            (
+                "talks/t2.md",
+                &format!("id: t2\n{TALK}").replace("discussing", "asked"),
+            ),
+            (
+                "talks/done/t3.md",
+                &format!("id: t3\n{TALK}").replace("discussing", "filed"),
+            ),
+        ]);
+        assert_eq!(lint(&project), []);
+    }
+
+    #[test]
+    fn a_talk_s_header_id_is_its_file_name_s() {
+        let project = with_talks(&[("talks/t1.md", &format!("id: t2\n{TALK}"))]);
+        assert_eq!(
+            lines(&project),
+            ["shop/talks/t1.md: header id `t2` differs from the file name's t1"]
+        );
+    }
+
+    #[test]
+    fn a_talk_needs_its_id_status_and_created() {
+        let project = with_talks(&[("talks/t1.md", "note: kept\n\n# T\n\n## Talk\n")]);
+        assert_eq!(
+            lines(&project),
+            [
+                "shop/talks/t1.md: no `id:` line",
+                "shop/talks/t1.md: no `status:` line",
+                "shop/talks/t1.md: no `created:` line",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_talk_has_a_title_line() {
+        let project = with_talks(&[(
+            "talks/t1.md",
+            "id: t1\nstatus: asked\ncreated: x\n\n## Talk\n# Not before the talk\n",
+        )]);
+        assert_eq!(
+            lines(&project),
+            ["shop/talks/t1.md: no `# ` title line after the header"]
+        );
+    }
+
+    #[test]
+    fn an_open_talk_needs_a_status_a_command_can_move_on_from() {
+        let project = with_talks(&[
+            (
+                "talks/t1.md",
+                &format!("id: t1\n{TALK}").replace("discussing", "queued"),
+            ),
+            (
+                "talks/t2.md",
+                &format!("id: t2\n{TALK}").replace("discussing", "filed"),
+            ),
+            // In `talks/done/` the place decides.
+            (
+                "talks/done/t3.md",
+                &format!("id: t3\n{TALK}").replace("discussing", "asked"),
+            ),
+        ]);
+        assert_eq!(
+            lines(&project),
+            [
+                "shop/talks/t1.md: unknown status `queued`; \
+                 a talk outside talks/done/ is discussing or asked",
+                "shop/talks/t2.md: unknown status `filed`; \
+                 a talk outside talks/done/ is discussing or asked",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_talk_id_is_on_one_file_open_or_filed() {
+        let project = with_talks(&[
+            ("talks/t1.md", &format!("id: t1\n{TALK}")),
+            (
+                "talks/done/t1.md",
+                &format!("id: t1\n{TALK}").replace("discussing", "filed"),
+            ),
+        ]);
+        assert_eq!(
+            lines(&project),
+            [
+                "shop/talks/done/t1.md: duplicate talk id t1, also shop/talks/t1.md; \
+              delete the one that is not the talk"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_misnamed_file_below_talks_is_named() {
+        let project = Project {
+            misnamed: vec!["shop/talks/t07.md".to_owned()],
+            ..shop()
+        };
+        assert_eq!(
+            lines(&project),
+            ["shop/talks/t07.md: not named as the board names its files \
+              (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, \
+              talks/[done/]t<id>.md), so it is not synced"]
+        );
     }
 }

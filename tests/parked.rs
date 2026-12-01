@@ -343,7 +343,7 @@ fn lint_goes_by_the_place_of_a_parked_brief() {
          proj/briefs/done/3-z.md: duplicate brief number 3, also proj/briefs/parked/3-z.md; \
          give one of the two another number\n\
          proj/briefs/parked/notes.md: not named as the board names its files \
-         (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md), so it \
+         (briefs/[parked/|done/]<number>-<slug>.md, chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it \
          is not synced\n"
     );
 }

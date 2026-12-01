@@ -430,14 +430,14 @@ fn ls_ends_a_line_with_what_it_waits_on_until_the_wait_is_over() {
     queued(&a, 1, &["--after", "c1"]);
     assert_eq!(
         a.board(&[]).ok(),
-        "# briefs\n1 queued b  after c1\n\n# chores\n## Default\n\
+        "# talks\n\n# briefs\n1 queued b  after c1\n\n# chores\n## Default\n\
          c1 Deploy. Check: it is up\nc2 Clean  after c1\nc3 Verify. Check: it is up  after c1\n\n\
          # backlog\n## Default\nb1 Search  (from c1)  after c1\n"
     );
     a.board(&["done", "c1"]).ok();
     assert_eq!(
         a.board(&[]).ok(),
-        "# briefs\n1 queued b\n\n# chores\n## Default\nc2 Clean\nc3 Verify. Check: it is up\n\n\
+        "# talks\n\n# briefs\n1 queued b\n\n# chores\n## Default\nc2 Clean\nc3 Verify. Check: it is up\n\n\
          # backlog\n## Default\nb1 Search  (from c1)\n"
     );
 }

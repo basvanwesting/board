@@ -14,7 +14,8 @@
 //!   `briefs/done/`: a brief filed or parked on one side is the same brief
 //!   the other side edited. Rejected: git's rename
 //!   detection, whose modify/delete and rename cases would have to be
-//!   untangled again here.
+//!   untangled again here. A talk is one key under `talks/` and
+//!   `talks/done/` the same way, and follows the brief's rule throughout.
 //! - A chore or backlog item is one key, its file, named by its id. Changed
 //!   on both sides it follows the brief's rule, but for a delete, which wins
 //!   either way round (below). Rejected: a field-by-field merge of an item
@@ -23,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::id::{BriefId, ItemId, ListId};
+use crate::id::{BriefId, ItemId, ListId, TalkId};
 use crate::project::{BoardPath, ProjectName, is_old_list};
 
 /// A tree as path to entry; `B` is what git has for a path (its mode and
@@ -37,6 +38,8 @@ enum Key {
     Item(ProjectName, ListId),
     /// Open, parked or filed, under any slug.
     Brief(ProjectName, BriefId),
+    /// Open or filed: merged as a brief is, a record whose text is kept.
+    Talk(ProjectName, TalkId),
     /// A list file of the storage before item files.
     OldList(String),
     /// Not the board's.
@@ -47,6 +50,7 @@ fn key(path: &str) -> Key {
     match BoardPath::parse(path) {
         Some(BoardPath::Item { project, id }) => Key::Item(project, id),
         Some(BoardPath::Brief { project, name, .. }) => Key::Brief(project, name.number()),
+        Some(BoardPath::Talk { project, id, .. }) => Key::Talk(project, id),
         None if is_old_list(path) => Key::OldList(path.to_owned()),
         None => Key::Other(path.to_owned()),
     }
@@ -145,6 +149,10 @@ pub fn merge_trees<B: Clone + Eq>(base: &Tree<B>, ours: &Tree<B>, theirs: &Tree<
                 }
             }
             Key::Brief(_, number) => merge.copies.extend(copies(ItemId::Brief(*number))),
+            // No "deleted wins" as for an item: a talk is deleted only by
+            // hand, and its text is a record, so the changed side's copy
+            // stays as a brief's does.
+            Key::Talk(_, id) => merge.copies.extend(copies(ItemId::Talk(*id))),
             // Deleted by the remote (a migration) and changed on the clone
             // (a machine on the old binary, offline): the clone's list
             // stays, so the refusal and `migrate`'s fold-in take it up, not
@@ -369,6 +377,8 @@ mod tests {
             "shop/briefs/done/1-a.md",
             "shop/briefs/parked/1-a.md",
             "shop/briefs/2-b.md",
+            "shop/talks/t1.md",
+            "shop/talks/done/t1.md",
             "shop/chores.md",
             "README.md",
         ]);
@@ -403,7 +413,7 @@ mod tests {
                 }
                 let copied = merge.copies.iter().any(|c| key == &self::key(&c.path));
                 let kept = match key {
-                    Key::Brief(..) => true,
+                    Key::Brief(..) | Key::Talk(..) => true,
                     Key::Item(..) => !deleted,
                     Key::OldList(_) | Key::Other(_) => false,
                 };

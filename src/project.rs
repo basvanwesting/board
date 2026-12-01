@@ -13,9 +13,10 @@ use std::str::FromStr;
 use crate::brief::{BadStatus, Brief, Stamp, Status, Transition, TransitionError};
 use crate::error::Error;
 use crate::git::{self, Git, Oid};
-use crate::id::{BriefId, ItemId, ListId, ListKind};
+use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
 use crate::item::{Item, Items};
 use crate::list::FindError;
+use crate::talk::{Talk, TalkFile, TalkPlace};
 
 /// What a command takes from the process it runs in. `main` fills it once;
 /// nothing below reads the environment or the current directory again, so a
@@ -365,10 +366,11 @@ impl std::error::Error for InvalidSlug {}
 /// ```text
 /// <project>/chores/c<id>.md | <project>/backlog/b<id>.md
 /// <project>/briefs/<brief> | <project>/briefs/parked/<brief> | <project>/briefs/done/<brief>
+/// <project>/talks/t<id>.md | <project>/talks/done/t<id>.md
 /// ```
 ///
-/// An item's file is named by its id only (owner, 2026-11-25): a retitle
-/// never renames it.
+/// An item's and a talk's file is named by its id only (owner, 2026-11-25):
+/// a retitle never renames it.
 ///
 /// Anything else in the repo is not the board's: never committed by the tool,
 /// never merged.
@@ -380,6 +382,11 @@ pub enum BoardPath {
         project: ProjectName,
         name: BriefName,
         place: Place,
+    },
+    Talk {
+        project: ProjectName,
+        id: TalkId,
+        place: TalkPlace,
     },
 }
 
@@ -449,6 +456,14 @@ impl BoardPath {
                 });
             }
         }
+        if let Some(talk) = rest.strip_prefix("talks/") {
+            let (place, file_name) = match talk.strip_prefix(TalkPlace::Done.dir()) {
+                Some(file_name) => (TalkPlace::Done, file_name),
+                None => (TalkPlace::Open, talk),
+            };
+            let id = TalkId::parse(file_name.strip_suffix(".md")?.as_bytes())?;
+            return Some(BoardPath::Talk { project, id, place });
+        }
         let brief = rest.strip_prefix("briefs/")?;
         let (place, file_name) = [Place::Done, Place::Parked]
             .into_iter()
@@ -474,12 +489,15 @@ impl BoardPath {
                 ..
             } => ItemId::Backlog(*id),
             BoardPath::Brief { name, .. } => ItemId::Brief(name.number()),
+            BoardPath::Talk { id, .. } => ItemId::Talk(*id),
         }
     }
 
     pub fn project(&self) -> &ProjectName {
         match self {
-            BoardPath::Item { project, .. } | BoardPath::Brief { project, .. } => project,
+            BoardPath::Item { project, .. }
+            | BoardPath::Brief { project, .. }
+            | BoardPath::Talk { project, .. } => project,
         }
     }
 }
@@ -495,6 +513,9 @@ impl fmt::Display for BoardPath {
                 name,
                 place,
             } => write!(f, "{project}/briefs/{}{}", place.dir(), name.as_str()),
+            BoardPath::Talk { project, id, place } => {
+                write!(f, "{project}/talks/{}{id}.md", place.dir())
+            }
         }
     }
 }
@@ -627,7 +648,9 @@ pub struct Project {
     /// By number, an open brief before a parked one before a filed one,
     /// then by file name.
     pub(crate) briefs: Vec<BriefFile>,
-    /// The `.md` files below `briefs/`, `chores/` and `backlog/` that are
+    /// By id, an open talk before a filed one.
+    pub(crate) talks: Vec<TalkFile>,
+    /// The `.md` files below `briefs/`, `chores/`, `backlog/` and `talks/` that are
     /// outside the path grammar, as paths relative to the board-data root.
     /// The tool does not sync them; lint says so.
     pub(crate) misnamed: Vec<String>,
@@ -697,6 +720,7 @@ impl Project {
             chores: Items::new(ListKind::Chores),
             backlog: Items::new(ListKind::Backlog),
             briefs: Vec::new(),
+            talks: Vec::new(),
             misnamed: Vec::new(),
             old_lists: Vec::new(),
             copies: Vec::new(),
@@ -731,6 +755,40 @@ impl Project {
             (Some(file), 0) => Ok(file),
             (Some(_), more) => Err(FindError::Duplicate(more + 1)),
         }
+    }
+
+    pub fn talks(&self) -> &[TalkFile] {
+        &self.talks
+    }
+
+    /// The one talk file with this id, open or filed: an id on two files
+    /// names no talk until one of them is deleted.
+    pub fn find_talk(&self, id: TalkId) -> Result<&TalkFile, FindError> {
+        let mut files = self.talks.iter().filter(|file| file.id == id);
+        match (files.next(), files.count()) {
+            (None, _) => Err(FindError::Missing),
+            (Some(file), 0) => Ok(file),
+            (Some(_), more) => Err(FindError::Duplicate(more + 1)),
+        }
+    }
+
+    /// The one talk with this id, to edit; the edit is committed by the
+    /// write it runs in.
+    pub(crate) fn talk_mut(&mut self, id: TalkId) -> Result<&mut TalkFile, FindError> {
+        let path = self.find_talk(id)?.path(&self.name);
+        self.changed.insert(path);
+        Ok(self
+            .talks
+            .iter_mut()
+            .find(|file| file.id == id)
+            .expect("found above"))
+    }
+
+    /// Adds a talk file; the write it runs in commits it.
+    pub(crate) fn create_talk(&mut self, file: TalkFile) {
+        self.changed.insert(file.path(&self.name));
+        self.talks.push(file);
+        self.talks.sort_by_key(|file| (file.id, file.place));
     }
 
     /// The one brief with this number, to edit; the edit is committed by the
@@ -784,20 +842,27 @@ impl Project {
     }
 
     /// The paths a write commits: every file an edit went through, and
-    /// where each brief among them is now. A brief filed since the load has
-    /// moved to `briefs/done/`: its old path is deleted, the new one
-    /// written. Asked here rather than recorded at the move, so no edit can
-    /// move a brief without its new path in the commit.
+    /// where each brief and talk among them is now. A brief or talk filed
+    /// since the load has moved to `done/`: its old path is deleted, the new
+    /// one written. Asked here rather than recorded at the move, so no edit
+    /// can move a file without its new path in the commit.
     pub(crate) fn changed_paths(&self) -> BTreeSet<BoardPath> {
         let mut paths = self.changed.clone();
         for path in &self.changed {
-            if let BoardPath::Brief { name, .. } = path {
-                paths.extend(
+            match path {
+                BoardPath::Brief { name, .. } => paths.extend(
                     self.briefs
                         .iter()
                         .filter(|file| file.name == *name)
                         .map(|file| file.path(&self.name)),
-                );
+                ),
+                BoardPath::Talk { id, .. } => paths.extend(
+                    self.talks
+                        .iter()
+                        .filter(|file| file.id == *id)
+                        .map(|file| file.path(&self.name)),
+                ),
+                BoardPath::Item { .. } => {}
             }
         }
         paths
@@ -819,7 +884,12 @@ impl Project {
                 .iter()
                 .find(|file| file.name == *name && file.place == *place)
                 .map(|file| file.brief.to_bytes()),
-            BoardPath::Item { .. } | BoardPath::Brief { .. } => None,
+            BoardPath::Talk { project, id, place } if *project == self.name => self
+                .talks
+                .iter()
+                .find(|file| file.id == *id && file.place == *place)
+                .map(|file| file.talk.to_bytes()),
+            BoardPath::Item { .. } | BoardPath::Brief { .. } | BoardPath::Talk { .. } => None,
         }
     }
 
@@ -925,10 +995,15 @@ impl Project {
                 place,
                 brief: Brief::parse(bytes),
             }),
+            BoardPath::Talk { id, place, .. } => self.talks.push(TalkFile {
+                id,
+                place,
+                talk: Talk::parse(bytes),
+            }),
         }
     }
 
-    /// A file below `briefs/`, `chores/` or `backlog/` that the one path
+    /// A file below `briefs/`, `chores/`, `backlog/` or `talks/` that the one path
     /// grammar does not take as the board's: lint names it when it looks
     /// like one, an `.md`.
     fn not_the_boards(&mut self, relative: &str) {
@@ -939,6 +1014,7 @@ impl Project {
 
     fn sorted(mut self) -> Project {
         self.briefs.sort_by(brief_order);
+        self.talks.sort_by_key(|file| (file.id, file.place));
         self.misnamed.sort();
         self.copies.sort();
         self
@@ -975,7 +1051,7 @@ fn copy_of(path: &str) -> Option<ItemId> {
 
 /// The directories of a project the tool reads: what is below them is the
 /// board's when the path grammar says so, else misnamed.
-const DIRS: [&str; 3] = ["briefs", "chores", "backlog"];
+const DIRS: [&str; 4] = ["briefs", "chores", "backlog", "talks"];
 
 /// Collects every file below `root/dir`, as paths relative to `root`. A
 /// directory that is not there has no files.
@@ -1019,12 +1095,12 @@ mod tests {
                 name.slug().to_owned(),
                 place == Place::Done,
             )),
-            BoardPath::Item { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Talk { .. } => None,
         }
     }
 
     #[test]
-    fn the_four_shapes() {
+    fn the_shapes() {
         let shop = ProjectName::parse("shop").unwrap();
         assert_eq!(
             BoardPath::parse("shop/chores/c12.md"),
@@ -1041,6 +1117,18 @@ mod tests {
             })
         );
         assert_eq!(
+            BoardPath::parse("shop/talks/t7.md"),
+            Some(BoardPath::Talk {
+                project: ProjectName::parse("shop").unwrap(),
+                id: "t7".parse().unwrap(),
+                place: TalkPlace::Open,
+            })
+        );
+        assert_eq!(
+            BoardPath::parse("shop/talks/done/t7.md").map(|path| path.item_id()),
+            Some(ItemId::Talk("t7".parse().unwrap()))
+        );
+        assert_eq!(
             brief("tools-shop/briefs/128-some-slug.md"),
             Some(("tools-shop".into(), 128, "some-slug".into(), false))
         );
@@ -1053,6 +1141,16 @@ mod tests {
     #[test]
     fn not_the_boards() {
         for path in [
+            "shop/talks/7.md",
+            "shop/talks/t07.md",
+            "shop/talks/t0.md",
+            "shop/talks/t7",
+            "shop/talks/t7-slug.md",
+            "shop/talks/c7.md",
+            "shop/talks/done/done/t7.md",
+            "shop/talks/parked/t7.md",
+            "shop/talks/t7.md.local",
+            "shop/talk/t7.md",
             "",
             "chores.md",
             "README.md",
@@ -1223,7 +1321,10 @@ mod tests {
         let project = "[A-Za-z0-9][A-Za-z0-9._-]{0,8}";
         let brief = "[0-9]{1,9}-[^/]{1,12}\\.md";
         prop_oneof![
-            (project, "(chores/c|backlog/b)[1-9][0-9]{0,8}\\.md")
+            (
+                project,
+                "(chores/c|backlog/b|talks/t|talks/done/t)[1-9][0-9]{0,8}\\.md"
+            )
                 .prop_map(|(p, f)| format!("{p}/{f}")),
             (project, "(done/|parked/)?", brief).prop_map(|(p, d, b)| format!("{p}/briefs/{d}{b}")),
         ]
@@ -1235,6 +1336,7 @@ mod tests {
         prop_oneof![
             "[a-z0-9.]{1,3}/(chores|backlog|notes)(/[bc]0?[0-9]{0,2})?\\.md/?",
             "[a-z0-9.]{1,3}/briefs/((done|parked)/){0,3}[0-9]{0,3}-?[a-z/]{0,2}\\.md",
+            "[a-z0-9.]{1,3}/talks/(done/){0,2}t?0?[0-9]{0,2}\\.md",
             "([a-z.]{0,3}/){0,2}(chores\\.md|briefs/|done/|[0-9]{0,2}-[a-z]{0,2}(\\.md)?){0,3}",
         ]
     }
@@ -1300,6 +1402,8 @@ mod tests {
                 // Each part is one path segment.
                 let segments = match parsed {
                     BoardPath::Item { .. } => 3,
+                    BoardPath::Talk { place: TalkPlace::Open, .. } => 3,
+                    BoardPath::Talk { place: TalkPlace::Done, .. } => 4,
                     BoardPath::Brief { place: Place::Open, .. } => 3,
                     BoardPath::Brief { place: Place::Parked | Place::Done, .. } => 4,
                 };
