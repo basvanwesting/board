@@ -517,7 +517,8 @@ mod tests {
     }
 
     /// The state after the files are read and a fetch a minute ago found two
-    /// commits to push.
+    /// commits to push, focused on Briefs (`2`): the board most tests here
+    /// look at. The TUI itself starts on Talks.
     fn state(width: u16, height: u16) -> State {
         let now = |at| Event::Tick(Stamp::from_unix(at).unwrap());
         let (state, _) = State::new(data(), width, height, Stamp::from_unix(NOW - 60).unwrap());
@@ -531,6 +532,7 @@ mod tests {
                 }),
             }),
             now(NOW),
+            Event::Key(Key::Char('2')),
         ];
         events
             .into_iter()
@@ -1064,6 +1066,7 @@ mod tests {
             &[(1, "id: b1\ngroup: g\n\n# item\n")],
         );
         let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
+        let state = press(state, "2");
         let press_f = |keys: &str| {
             let state = press(state.clone(), keys);
             state.step(Event::Key(Key::Char('F')))
@@ -1102,6 +1105,7 @@ mod tests {
             &[(1, "id: b1\ngroup: g\n\n# item\n")],
         );
         let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
+        let state = press(state, "2");
         let lines = screen(&state);
         assert!(
             lines[2].starts_with("╭─[2]─Briefs (1) - Parked (1) - Filed"),
@@ -1150,6 +1154,7 @@ mod tests {
             &[],
         );
         let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
+        let state = press(state, "2");
         let rows = rows_of(&screen(&press(state, "]]")), '2');
         let numbers: Vec<&str> = rows
             .iter()
@@ -1285,6 +1290,7 @@ mod tests {
     #[test]
     fn a_count_has_the_style_of_its_tab() {
         let (state, _) = State::new(counted(5), 120, 40, Stamp::from_unix(NOW).unwrap());
+        let state = press(state, "2");
         let parked = cells(&press(state, "]"));
         assert_eq!(
             styles(&parked, "Parked (2)"),
@@ -1622,9 +1628,11 @@ mod tests {
         data
     }
 
+    /// Focused on Briefs, as [`state`].
     fn mouse_state(width: u16, height: u16) -> State {
         let (state, _) = State::new(mouse_data(), width, height, Stamp::from_unix(NOW).unwrap());
-        state.step(Event::Loaded(Box::new(mouse_data()))).0
+        let state = state.step(Event::Loaded(Box::new(mouse_data()))).0;
+        state.step(Event::Key(Key::Char('2'))).0
     }
 
     fn click(state: State, column: u16, row: u16) -> (State, Vec<Command>) {

@@ -479,7 +479,7 @@ impl State {
             width,
             height,
             now,
-            focus: Panel::Briefs,
+            focus: Panel::Talks,
             in_preview: false,
             tabs: Panel::ALL.map(|panel| panel.tabs()[0]),
             cursors: Default::default(),

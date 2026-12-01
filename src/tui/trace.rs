@@ -2138,10 +2138,10 @@ fn shift_tab_walks_the_panels_backwards() {
     assert_eq!(
         focus_along(&[Key::BackTab, Key::BackTab, Key::BackTab, Key::BackTab]),
         [
-            (Panel::Talks, false),
             (Panel::Backlog, false),
             (Panel::Chores, false),
             (Panel::Briefs, false),
+            (Panel::Talks, false),
         ]
     );
 }
@@ -2166,8 +2166,16 @@ fn shift_tab_leaves_the_preview_for_the_previous_panel() {
 fn zero_enters_the_preview_from_each_panel() {
     use Key::Char;
     assert_eq!(
-        focus_along(&[Char('0'), Char('3'), Char('0'), Char('4'), Char('0')]),
+        focus_along(&[
+            Char('2'),
+            Char('0'),
+            Char('3'),
+            Char('0'),
+            Char('4'),
+            Char('0')
+        ]),
         [
+            (Panel::Briefs, false),
             (Panel::Briefs, true),
             (Panel::Chores, false),
             (Panel::Chores, true),
@@ -2199,9 +2207,15 @@ fn zero_needs_an_item_and_does_nothing_in_the_preview() {
             (Panel::Backlog, false),
         ]
     );
+    // Talks, where it starts, is empty here.
     assert_eq!(
-        focus_along(&[Char('0'), Char('0')]),
-        [(Panel::Briefs, true), (Panel::Briefs, true)]
+        focus_along(&[Char('0'), Char('2'), Char('0'), Char('0')]),
+        [
+            (Panel::Talks, false),
+            (Panel::Briefs, false),
+            (Panel::Briefs, true),
+            (Panel::Briefs, true)
+        ]
     );
 }
 
@@ -2217,15 +2231,22 @@ fn zero_typed_into_a_filter_is_filter_text() {
         backlog: Vec::new(),
     };
     let (state, _) = start(&files, 1_000_000).unwrap();
-    let state = [Key::Char('/'), Key::Char('1'), Key::Char('0')]
-        .into_iter()
-        .fold(state, |state, key| state.step(Event::Key(key)).0);
+    // On Briefs, with an item under the cursor, where `0` would enter the
+    // preview if it were not filter text.
+    let state = [
+        Key::Char('2'),
+        Key::Char('/'),
+        Key::Char('1'),
+        Key::Char('0'),
+    ]
+    .into_iter()
+    .fold(state, |state, key| state.step(Event::Key(key)).0);
     assert_eq!(state.filter(Panel::Briefs), Some("10"));
     assert!(!state.in_preview());
 }
 
 /// The yanks each key gives, on a board with brief 1 and two chores: c1,
-/// and c2 without a check.
+/// and c2 without a check; from the Briefs focus (`2`).
 fn yanks_along(keys: &[Key]) -> Vec<Vec<String>> {
     let files = Files {
         talks: Vec::new(),
@@ -2235,7 +2256,8 @@ fn yanks_along(keys: &[Key]) -> Vec<Vec<String>> {
         chores: vec![(0, 1, 0), (0, 2, 2)],
         backlog: Vec::new(),
     };
-    let (mut state, _) = start(&files, 1_000_000).unwrap();
+    let (state, _) = start(&files, 1_000_000).unwrap();
+    let mut state = state.step(Event::Key(Key::Char('2'))).0;
     let mut seen = Vec::new();
     for key in keys {
         let commands;
@@ -2440,4 +2462,29 @@ fn a_waited_edit_follows_its_talk_into_filed() {
         (1, 1),
         "{depth:?}"
     );
+}
+
+/// The TUI opens with the focus on Talks (owner, 2026-12-01: "yes focus
+/// on Talks"), with talks open and without any.
+#[test]
+fn the_focus_starts_on_talks() {
+    let none = Files {
+        talks: Vec::new(),
+        open: vec![(1, Some(Status::Queued), 0)],
+        parked: Vec::new(),
+        filed: Vec::new(),
+        chores: Vec::new(),
+        backlog: Vec::new(),
+    };
+    let some = Files {
+        talks: vec![(7, 1, 30)],
+        ..none.clone()
+    };
+    for files in [&none, &some] {
+        let (state, _) = start(files, 1_000_000).unwrap();
+        assert_eq!((state.focus(), state.in_preview()), (Panel::Talks, false));
+        assert_eq!(state.source(), Source::OpenTalks);
+    }
+    let (state, _) = State::new(Data::empty(shop()), 160, 40, stamp(1_000_000));
+    assert_eq!(state.focus(), Panel::Talks);
 }
