@@ -109,7 +109,7 @@ fn main() {
 
     // d, y: done through the write loop, after b's commit; then the input
     // ends, and the TUI quits once the write is done.
-    tui(&a, "2jdy");
+    tui(&a, "3jdy");
     assert_eq!(
         world.remote_files("proj/chores"),
         [
@@ -131,12 +131,12 @@ fn main() {
 
     // x, then a no, an Esc, a ctrl-c: nothing runs.
     let before = world.remote_main();
-    tui(&a, "3xn3x\x1b3x\x03");
+    tui(&a, "4xn4x\x1b4x\x03");
     assert_eq!(world.remote_main(), before);
 
     // J/K: no keys of the TUI's since items have no order; nothing runs.
     let before = world.remote_main();
-    tui(&a, "2JJKJ");
+    tui(&a, "3JJKJ");
     assert_eq!(world.remote_main(), before);
     assert_eq!(
         a.board(&["ls", "chores"]).ok(),
@@ -146,7 +146,7 @@ fn main() {
     // e: the editor on c1's own file; on return a sync commits what it
     // added. The mouse is captured while the TUI runs and given back
     // around the editor.
-    let raw = tui(&a, "2gge");
+    let raw = tui(&a, "3gge");
     let (on, off) = (mouse(true), mouse(false));
     assert_eq!(raw, [&on[..], &off, &on, &off].concat());
     let args = fs::read_to_string(&editor_args).expect("the editor ran");
@@ -162,7 +162,7 @@ fn main() {
     );
 
     // y, Y: the id and the line, through OSC 52 and the clipboard helper.
-    let raw = tui(&a, "3yY");
+    let raw = tui(&a, "4yY");
     assert_eq!(
         raw,
         [
@@ -214,9 +214,9 @@ fn main() {
     );
     a.board(&["sync"]).ok();
     for (keys, id) in [
-        ("2/Wash\ryy", chore),
-        ("1/yank-me\ryy", open.as_str()),
-        ("1]]/old-one\ryy", "77"),
+        ("3/Wash\ryy", chore),
+        ("2/yank-me\ryy", open.as_str()),
+        ("2]]/old-one\ryy", "77"),
     ] {
         fs::write(&clipboard, "").expect("empty the clipboard");
         tui(&a, keys);
@@ -228,7 +228,7 @@ fn main() {
         );
     }
     fs::write(&clipboard, "").expect("empty the clipboard");
-    tui(&a, "2/Wash\ryy");
+    tui(&a, "3/Wash\ryy");
     let file = text(a.file(&format!("proj/chores/{chore}.md")));
     assert!(file.starts_with(&format!("id: {chore}\n")), "{file}");
     assert_eq!(

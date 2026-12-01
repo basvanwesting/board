@@ -8,29 +8,27 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::layout::{self, inner_height};
-use super::state::{Panel, Row, Source, State};
+use super::state::{Panel, Row, RowStatus, Source, State};
 use crate::board::Shown;
 use crate::brief::Status;
+use crate::talk::TalkStatus;
 
 const HELP: [(&str, &str); 22] = [
     ("j k", "down, up"),
     ("wheel", "down, up, as j k"),
     ("gg G", "first, last"),
     ("ctrl-d ctrl-u", "half a page down, up"),
-    ("1 2 3", "Briefs, Chores, Backlog"),
+    ("1 2 3 4", "Talks, Briefs, Chores, Backlog"),
     ("h l S-Tab Tab", "previous, next panel"),
-    (
-        "click",
-        "focus the pane, select the row or the Briefs tab clicked",
-    ),
-    ("[ ]", "the Briefs tabs: Briefs, Parked, Filed"),
+    ("click", "focus the pane, select the row or the tab clicked"),
+    ("[ ]", "the tabs: Talks, Filed; Briefs, Parked, Filed"),
     ("0 Enter", "into the preview, to scroll; h back"),
     ("/", "filter the panel: Enter keeps it, Esc clears it"),
     ("d", "done: delete the chore, asked first (y/n)"),
     ("x", "drop: delete the backlog item, asked first (y/n)"),
     ("F", "put the queued brief first in the queue"),
     ("Q", "queue the parked brief, asked first (y/n)"),
-    ("e", "edit the brief, or the list at the item, in $EDITOR"),
+    ("e", "edit the talk, the brief or the item in $EDITOR"),
     ("r", "sync: commit hand edits, fetch, push"),
     ("y Y yy", "yank the id, the line, the whole item"),
     (
@@ -82,19 +80,23 @@ pub(super) fn id_style() -> Style {
     Style::new().fg(Color::Cyan)
 }
 
-/// A brief's status, by what it asks of the user: blocked is the worker
-/// idle on a question, unpushed waits for the owner's push, the one row
-/// that asks something of him. Reported asks nothing of him: it waits for
-/// the planner's read, which files it (SPEC.md, TUI).
-fn status_style(shown: Shown) -> Style {
-    match shown {
-        Shown::Status(Status::Blocked) => Style::new().fg(Color::Red),
-        Shown::Status(Status::Started) => Style::new().fg(Color::Green),
-        Shown::Unpushed => Style::new().fg(Color::Yellow),
-        Shown::Status(Status::Draft) => Style::new().add_modifier(Modifier::DIM),
-        Shown::Status(Status::Reported | Status::Queued | Status::Filed | Status::Parked) => {
-            Style::new()
+/// A brief's or a talk's status, by what it asks of the user: blocked is
+/// the worker idle on a question; unpushed waits for the owner's push and
+/// an asked talk for the owner's answer, the rows that ask something of
+/// them, both yellow. Reported asks nothing of the owner: it waits for the
+/// planner's read, which files it (SPEC.md, TUI).
+fn status_style(status: RowStatus) -> Style {
+    match status {
+        RowStatus::Brief(Shown::Status(Status::Blocked)) => Style::new().fg(Color::Red),
+        RowStatus::Brief(Shown::Status(Status::Started)) => Style::new().fg(Color::Green),
+        RowStatus::Brief(Shown::Unpushed) | RowStatus::Talk(TalkStatus::Asked) => {
+            Style::new().fg(Color::Yellow)
         }
+        RowStatus::Brief(Shown::Status(Status::Draft)) => Style::new().add_modifier(Modifier::DIM),
+        RowStatus::Brief(Shown::Status(
+            Status::Reported | Status::Queued | Status::Filed | Status::Parked,
+        ))
+        | RowStatus::Talk(TalkStatus::Discussing | TalkStatus::Filed) => Style::new(),
     }
 }
 
@@ -123,7 +125,7 @@ fn panel_title(state: &State, panel: Panel, focused: bool) -> Line<'static> {
         if at > 0 {
             title.push(Span::styled(layout::TAB_SEPARATOR, plain));
         }
-        let shown = tab.is_none_or(|tab| state.tab() == tab);
+        let shown = tab.is_none_or(|tab| state.source_of(panel) == tab);
         title.push(if shown {
             Span::styled(
                 text,
@@ -143,9 +145,9 @@ fn panel_title(state: &State, panel: Panel, focused: bool) -> Line<'static> {
     Line::from(title)
 }
 
-/// A row's text in spans: its id cyan, and an open brief's status in its
-/// colour. Both are found from what the row knows (its key, its status),
-/// not read off the text; a filed brief's status stays plain.
+/// A row's text in spans: its id cyan, and an open brief's or talk's
+/// status in its colour. Both are found from what the row knows (its key,
+/// its status), not read off the text; a filed one's status stays plain.
 fn row_spans(row: &Row, source: Source) -> Vec<Span<'static>> {
     // What the row still waits on, dim: it says why a brief is not taken,
     // and is not what the eye looks up.
@@ -176,7 +178,9 @@ fn line_spans(row: &Row, source: Source, text: &str) -> Vec<Span<'static>> {
         Span::raw(text[..lead].to_owned()),
         Span::styled(id, id_style()),
     ];
-    if let Some(status) = row.status.filter(|_| source == Source::Open)
+    if let Some(status) = row
+        .status
+        .filter(|_| matches!(source, Source::OpenBriefs | Source::OpenTalks))
         && let Some(after) = rest
             .strip_prefix(' ')
             .and_then(|after| after.strip_prefix(status.as_str()))
@@ -200,9 +204,11 @@ fn draw_panel(frame: &mut Frame, state: &State, panel: Panel, area: Rect) {
     let lines: Vec<Line> = if rows.is_empty() {
         let empty = match (source, state.filter(panel)) {
             (_, Some(filter)) if !filter.is_empty() => "nothing matches",
-            (Source::Open, _) => "no open briefs",
-            (Source::Parked, _) => "no parked briefs",
-            (Source::Filed, _) => "no filed briefs",
+            (Source::OpenTalks, _) => "no open talks",
+            (Source::FiledTalks, _) => "no filed talks",
+            (Source::OpenBriefs, _) => "no open briefs",
+            (Source::ParkedBriefs, _) => "no parked briefs",
+            (Source::FiledBriefs, _) => "no filed briefs",
             (Source::Chores, _) => "no chores",
             (Source::Backlog, _) => "no backlog items",
         };
@@ -356,7 +362,7 @@ fn draw_status(frame: &mut Frame, state: &State, area: Rect) {
         "j/k scroll  h back  ? help "
     } else {
         match state.focus() {
-            Panel::Briefs => "e edit  y yank  / filter  ? help ",
+            Panel::Talks | Panel::Briefs => "e edit  y yank  / filter  ? help ",
             Panel::Chores => "d done  e edit  y yank  ? help ",
             Panel::Backlog => "x drop  e edit  y yank  ? help ",
         }
@@ -408,12 +414,13 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::super::data::{BriefItem, Data, ListLine};
-    use super::super::state::{Action, Command, Event, Key, Mouse, Question, Tab};
+    use super::super::data::{BriefItem, Data, ListLine, TalkItem};
+    use super::super::state::{Action, Command, Event, Key, Mouse, Question};
     use super::*;
-    use crate::board::{BriefRow, ListRow};
+    use crate::board::{BriefRow, ListRow, TalkRow};
     use crate::brief::{Stamp, Status};
     use crate::id::BriefId;
+    use crate::id::TalkId;
     use crate::id::{ChoreId, ListKind};
     use crate::project::ProjectName;
     use crate::sync::{Counts, Fetched};
@@ -442,9 +449,44 @@ mod tests {
         )
     }
 
+    /// A talk: asked `asked` minutes before NOW when given.
+    fn talk(id: u32, status: TalkStatus, title: &str, asked: Option<u64>) -> TalkItem {
+        let row = TalkRow {
+            id: TalkId::new(id).unwrap(),
+            status: Some(status),
+            title: title.as_bytes().to_vec(),
+            asked: asked.map(|minutes| Stamp::from_unix(NOW - minutes * 60).unwrap()),
+        };
+        TalkItem::sample(
+            &ProjectName::parse("shop").unwrap(),
+            row,
+            format!(
+                "id: t{id}\nstatus: {status}\n\n# {title}\n\n## Talk\n\n### x owner\n\nwords\n"
+            )
+            .into_bytes(),
+        )
+    }
+
+    /// [`data`] with talks, in the order `board ls talks` gives.
+    fn with_talks(talks: Vec<TalkItem>) -> Data {
+        let (talks, filed_talks) = crate::board::arrange_talks(talks, |talk| &talk.row);
+        Data {
+            talks,
+            filed_talks,
+            ..data()
+        }
+    }
+
+    /// The state of [`state`] on other data.
+    fn state_of(data: Data, width: u16, height: u16) -> State {
+        state(width, height).step(Event::Loaded(Box::new(data))).0
+    }
+
     fn data() -> Data {
         Data {
             project: ProjectName::parse("shop").unwrap(),
+            talks: Vec::new(),
+            filed_talks: Vec::new(),
             open: vec![
                 brief(
                     128,
@@ -519,20 +561,40 @@ mod tests {
             .collect()
     }
 
+    /// The rows drawn in the box titled `[key]`, without the cursor's
+    /// blank ones.
+    fn rows_of(lines: &[String], key: char) -> Vec<String> {
+        let top = lines
+            .iter()
+            .position(|line| line.starts_with(&format!("╭─[{key}]")))
+            .expect("the box is drawn");
+        lines[top + 1..]
+            .iter()
+            .take_while(|line| !line.starts_with('╰'))
+            .map(|line| line.split('│').nth(1).unwrap().trim_end().to_owned())
+            .filter(|row| !row.trim().is_empty())
+            .collect()
+    }
+
     #[test]
     fn the_board_draws_as_the_spec_shows_it() {
+        let data = with_talks(vec![talk(7, TalkStatus::Asked, "Dark mode", Some(125))]);
         assert_eq!(
-            screen(&state(100, 12)),
+            screen(&state_of(data, 100, 16)),
             [
-                "╭─[1]─Briefs (2) - Parked (0) - Filed───────╮╭─[0]─128 some-slug───────────────────────────────────╮",
-                "│▶128 started   some-slug                42m││id: 128                                              │",
-                "│ 127 reported  other-slug                  ││status: started                                      │",
-                "│                                           ││                                                     │",
-                "╰───────────────────────────────────────────╯│# Title                                              │",
-                "╭─[2]─Chores (1)────────────────────────────╮│## Task                                              │",
-                "│▶c12 Rotate the key. Check: the old one fai││The task.                                            │",
-                "╰───────────────────────────────────────────╯│## Report                                            │",
-                "╭─[3]─Backlog (1)───────────────────────────╮│                                                     │",
+                "╭─[1]─Talks (1) - Filed─────────────────────╮╭─[0]─128 some-slug───────────────────────────────────╮",
+                "│▶t7 asked Dark mode                      2h││id: 128                                              │",
+                "╰───────────────────────────────────────────╯│status: started                                      │",
+                "╭─[2]─Briefs (2) - Parked (0) - Filed───────╮│                                                     │",
+                "│▶128 started   some-slug                42m││# Title                                              │",
+                "│ 127 reported  other-slug                  ││## Task                                              │",
+                "│                                           ││The task.                                            │",
+                "│                                           ││## Report                                            │",
+                "╰───────────────────────────────────────────╯│                                                     │",
+                "╭─[3]─Chores (1)────────────────────────────╮│                                                     │",
+                "│▶c12 Rotate the key. Check: the old one fai││                                                     │",
+                "╰───────────────────────────────────────────╯│                                                     │",
+                "╭─[4]─Backlog (1)───────────────────────────╮│                                                     │",
                 "│▶b41 Cache the prices  (from 126)          ││                                                     │",
                 "╰───────────────────────────────────────────╯╰─────────────────────────────────────────────────────╯",
                 " shop · fetched 1m ago · 2 unsynced · 128 started 42m              e edit  y yank  / filter  ? help",
@@ -540,53 +602,206 @@ mod tests {
         );
     }
 
+    /// The board of the talk tests: two asked talks, the longer asked one
+    /// with the higher id, one discussing with the lowest, two filed.
+    fn talks() -> Data {
+        with_talks(vec![
+            talk(1, TalkStatus::Discussing, "Search", None),
+            talk(2, TalkStatus::Asked, "Export", Some(30)),
+            talk(5, TalkStatus::Asked, "Dark mode", Some(180)),
+            talk(3, TalkStatus::Filed, "Login", None),
+            talk(9, TalkStatus::Filed, "Prices", None),
+        ])
+    }
+
+    #[test]
+    fn talks_come_asked_first_the_longest_asked_first_yellow_with_their_age() {
+        let state = press(state_of(talks(), 100, 24), "1");
+        let lines = screen(&state);
+        let rows = rows_of(&lines, '1');
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(
+            rows[0].starts_with("▶t5 asked Dark mode ") && rows[0].ends_with(" 3h"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[1].starts_with(" t2 asked Export ") && rows[1].ends_with(" 30m"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[2], " t1 discussing Search");
+        let buffer = cells(&state);
+        let (x, y) = find(&buffer, "t5 asked ");
+        assert!((x..x + 2).all(|x| buffer[(x, y)].fg == Color::Cyan));
+        assert!((x + 3..x + 8).all(|x| buffer[(x, y)].fg == Color::Yellow));
+        let (x, y) = find(&buffer, "3h");
+        assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
+        let (x, y) = find(&buffer, "t1 discussing");
+        assert!((x + 3..x + 13).all(|x| buffer[(x, y)].fg == Color::Reset));
+    }
+
+    #[test]
+    fn the_talks_filed_tab_lists_the_highest_id_first() {
+        let lines = screen(&press(state_of(talks(), 100, 24), "1]"));
+        assert_eq!(
+            rows_of(&lines, '1'),
+            ["▶t9 filed Prices", " t3 filed Login"]
+        );
+        let buffer = cells(&press(state_of(talks(), 100, 24), "1]"));
+        assert_eq!(styles(&buffer, "Filed"), all("Filed", (Color::Green, true)));
+        assert_eq!(
+            styles(&buffer, "Talks (3)"),
+            all("Talks (3)", (Color::Reset, false))
+        );
+    }
+
+    #[test]
+    fn a_filter_counts_the_talks_it_matches_of_all() {
+        let filtered = press(state_of(talks(), 120, 30), "1/dark");
+        assert_eq!(titles(&filtered)[0], "Talks (1/3) - Filed");
+        assert_eq!(rows_of(&screen(&filtered), '1').len(), 1);
+    }
+
+    #[test]
+    fn an_empty_talks_pane_keeps_its_title_and_borders() {
+        let lines = screen(&state(100, 14));
+        assert!(
+            lines[0].starts_with("╭─[1]─Talks (0) - Filed──"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].starts_with("╰──"), "{}", lines[1]);
+        assert_eq!(
+            rows_of(&screen(&press(state(100, 14), "1")), '1'),
+            [" no open talks"]
+        );
+        assert_eq!(
+            rows_of(&screen(&press(state(100, 14), "1]")), '1'),
+            [" no filed talks"]
+        );
+    }
+
+    #[test]
+    fn a_talk_s_preview_is_its_file_titled_by_its_id_and_title() {
+        let state = press(state_of(talks(), 100, 24), "1");
+        let lines = screen(&state);
+        assert!(lines[0].contains("╭─[0]─t5 Dark mode──"), "{}", lines[0]);
+        let right: Vec<String> = lines[1..6]
+            .iter()
+            .map(|line| {
+                line.split('│')
+                    .nth(3)
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(right, ["id: t5", "status: asked", "", "# Dark mode", ""]);
+        let buffer = cells(&state);
+        let (x, y) = find(&buffer, "╭─[0]─t5");
+        assert_eq!(buffer[(x + 6, y)].fg, Color::Cyan);
+    }
+
+    #[test]
+    fn help_names_the_four_panes_and_the_tabs_of_both() {
+        let lines = screen(&press(state(100, 30), "?")).join("\n");
+        assert!(
+            lines.contains("1 2 3 4        Talks, Briefs, Chores, Backlog"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("the tabs: Talks, Filed; Briefs, Parked, Filed"),
+            "{lines}"
+        );
+    }
+
+    /// On a talk, open or filed: `e` its file, `y` its id, `Y` its line as
+    /// `ls talks` prints it (no age), `yy` its file; `d`, `x`, `F`, `Q`
+    /// write nothing and ask nothing.
+    #[test]
+    fn a_talk_row_takes_the_reading_keys_and_no_write() {
+        let open = press(state_of(talks(), 100, 24), "1");
+        let filed = press(open.clone(), "]");
+        let step = |state: &State, key: char| state.clone().step(Event::Key(Key::Char(key)));
+        for (state, id, path, line) in [
+            (&open, "t5", "shop/talks/t5.md", "t5 asked Dark mode"),
+            (&filed, "t9", "shop/talks/done/t9.md", "t9 filed Prices"),
+        ] {
+            let (_, edit) = step(state, 'e');
+            assert!(
+                matches!(&edit[..], [Command::Edit { path: at, line: None }] if at.to_string() == path),
+                "{edit:?}"
+            );
+            let (after_y, yank) = step(state, 'y');
+            assert_eq!(yank, [Command::Yank(id.to_owned())]);
+            let (_, whole) = step(&after_y, 'y');
+            let file = match &whole[..] {
+                [Command::Yank(file)] => file.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert!(file.starts_with(&format!("id: {id}\n")), "{file}");
+            assert_eq!(step(state, 'Y').1, [Command::Yank(line.to_owned())]);
+            for (key, note) in [
+                ('d', Some("d is done, for a chore")),
+                ('x', Some("x is drop, for a backlog item")),
+                ('F', None),
+                ('Q', None),
+            ] {
+                let (after, commands) = step(state, key);
+                assert_eq!(commands, Vec::<Command>::new(), "{key}");
+                assert!(after.question().is_none(), "{key}");
+                let said: Vec<&str> = after.messages().iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(said, note.into_iter().collect::<Vec<_>>(), "{key}");
+            }
+        }
+    }
+
     #[test]
     fn a_line_cut_in_its_panel_is_whole_in_the_preview() {
-        let lines = screen(&press(state(80, 12), "2"));
+        let lines = screen(&press(state(80, 14), "3"));
         // The focused panel takes the spare height, so its heading shows.
         assert_eq!(
             lines[1],
-            "│▶128 started   some-slug       42m││c12 Rotate the key. Check: the old one    │"
+            "╰──────────────────────────────────╯│c12 Rotate the key. Check: the old one    │"
         );
         assert_eq!(
             lines[2],
-            "╰──────────────────────────────────╯│fails  (126)                              │"
+            "╭─[2]─Briefs (2) - Parked (0) - Fil╮│fails  (126)                              │"
         );
         assert_eq!(
-            lines[4],
+            lines[6],
             "│ ## deploy                        ││                                          │"
         );
         assert_eq!(
-            lines[5],
+            lines[7],
             "│▶c12 Rotate the key. Check: the ol││                                          │"
         );
     }
 
     #[test]
     fn the_filed_tab_shows_the_filed_briefs() {
-        let lines = screen(&press(state(100, 12), "]]"));
+        let lines = screen(&press(state(100, 14), "]]"));
         assert!(
-            lines[0].starts_with("╭─[1]─Briefs (2) - Parked (0) - Filed──"),
+            lines[2].starts_with("╭─[2]─Briefs (2) - Parked (0) - Filed──"),
             "{}",
-            lines[0]
+            lines[2]
         );
         assert!(lines[0].contains("╭─[0]─100 old──"), "{}", lines[0]);
         assert!(
-            lines[1].starts_with("│▶100 filed     old  "),
+            lines[3].starts_with("│▶100 filed     old  "),
             "{}",
-            lines[1]
+            lines[3]
         );
     }
 
     #[test]
     fn a_filter_shows_in_the_title_and_says_when_nothing_matches() {
-        let lines = screen(&press(state(100, 12), "3/zz"));
+        let lines = screen(&press(state(100, 14), "4/zz"));
         let backlog = lines
             .iter()
-            .position(|line| line.contains("[3]─Backlog"))
+            .position(|line| line.contains("[4]─Backlog"))
             .unwrap();
         assert!(
-            lines[backlog].starts_with("╭─[3]─Backlog (0/1)  /zz▏──"),
+            lines[backlog].starts_with("╭─[4]─Backlog (0/1)  /zz▏──"),
             "{}",
             lines[backlog]
         );
@@ -596,9 +811,9 @@ mod tests {
             lines[backlog + 1]
         );
         assert!(
-            lines[11].ends_with("Enter keep  Esc clear"),
+            lines[13].ends_with("Enter keep  Esc clear"),
             "{}",
-            lines[11]
+            lines[13]
         );
     }
 
@@ -620,7 +835,7 @@ mod tests {
 
     #[test]
     fn the_status_line_says_what_the_fetch_found() {
-        let (state, _) = state(100, 12).step(Event::Fetched(Fetched::Ran {
+        let (state, _) = state(100, 14).step(Event::Fetched(Fetched::Ran {
             fetched: Err("could not resolve host".to_owned()),
             counts: Some(Counts {
                 unpushed: 0,
@@ -628,15 +843,15 @@ mod tests {
             }),
         }));
         assert_eq!(
-            screen(&state)[11],
+            screen(&state)[13],
             " shop · fetched 1m ago · 3 behind · 128 started 42m · fetch failed: could not resolve host"
         );
     }
 
     #[test]
     fn d_asks_on_the_bottom_line_and_the_write_says_there_how_it_went() {
-        let asked = press(state(160, 12), "2d");
-        let line = &screen(&asked)[11];
+        let asked = press(state(160, 14), "3d");
+        let line = &screen(&asked)[13];
         assert!(line.starts_with(" shop · fetched 1m ago"), "{line}");
         assert!(
             line.ends_with(" done c12 Rotate the key. Check: the old one fails  (126)? y/n"),
@@ -645,9 +860,9 @@ mod tests {
         let (running, commands) = asked.step(Event::Key(Key::Char('y')));
         let done = Action::Done(ChoreId::new(12).unwrap());
         assert_eq!(commands, [Command::Run(done.clone())]);
-        assert!(screen(&running)[11].contains(" · done c12… "));
+        assert!(screen(&running)[13].contains(" · done c12… "));
         let (ran, _) = running.step(Event::Ran(done, Err("done c12: no chore c12".to_owned())));
-        let line = &screen(&ran)[11];
+        let line = &screen(&ran)[13];
         assert!(line.contains(" · done c12: no chore c12"), "{line}");
         assert!(!line.contains('…'), "{line}");
     }
@@ -659,9 +874,9 @@ mod tests {
     /// with the next key.
     #[test]
     fn j_and_k_upper_case_do_nothing() {
-        for panel in ["2", "3"] {
+        for panel in ["3", "4"] {
             for (upper, key) in [('J', 'j'), ('K', 'j'), ('J', 'r'), ('K', 'r')] {
-                let start = press(mouse_state(100, 16), panel);
+                let start = press(mouse_state(100, 18), panel);
                 let step = |state: State, key: char| state.step(Event::Key(Key::Char(key)));
                 let (pressed, none) = step(start.clone(), upper);
                 assert_eq!(none, Vec::<Command>::new());
@@ -700,7 +915,9 @@ mod tests {
             }
         }
         let data = Data::of(&project);
-        let (state, _) = State::new(data, 60, 30, Stamp::from_unix(NOW).unwrap());
+        // Tall enough for an unfocused panel's fifth of the column to hold
+        // the five rows.
+        let (state, _) = State::new(data, 60, 40, Stamp::from_unix(NOW).unwrap());
         let lines = screen(&state);
         let panel = |title: &str| -> Vec<String> {
             let top = lines.iter().position(|line| line.contains(title)).unwrap();
@@ -789,12 +1006,11 @@ mod tests {
         let data = from_files(&briefs, &chores, &backlog);
         let (state, _) = State::new(data, 100, 40, Stamp::from_unix(NOW).unwrap());
         let lines = screen(&state);
-        let rows: Vec<&str> = lines
-            .iter()
-            .filter_map(|line| line.split('│').nth(1))
-            .map(str::trim_end)
-            .filter(|row| !row.trim().is_empty())
+        let rows: Vec<String> = ['2', '3', '4']
+            .into_iter()
+            .flat_map(|key| rows_of(&lines, key))
             .collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
         assert_eq!(
             rows[..4],
             [
@@ -858,8 +1074,8 @@ mod tests {
         for (keys, note) in [
             ("", Some("F puts a queued brief first; 2 is started")),
             ("jj", Some("F puts a queued brief first; 1 is draft")),
-            ("2", None),
             ("3", None),
+            ("4", None),
         ] {
             let (after, commands) = press_f(keys);
             assert_eq!(commands, Vec::<Command>::new(), "{keys:?}");
@@ -888,20 +1104,12 @@ mod tests {
         let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
         let lines = screen(&state);
         assert!(
-            lines[0].starts_with("╭─[1]─Briefs (1) - Parked (1) - Filed"),
+            lines[2].starts_with("╭─[2]─Briefs (1) - Parked (1) - Filed"),
             "{}",
-            lines[0]
+            lines[2]
         );
-        let tab = |keys: &str| -> Vec<String> {
-            let lines = screen(&press(state.clone(), keys));
-            lines
-                .iter()
-                .take_while(|line| !line.starts_with("╰"))
-                .skip(1)
-                .map(|line| line.split('│').nth(1).unwrap().trim_end().to_owned())
-                .filter(|row| !row.trim().is_empty())
-                .collect()
-        };
+        let tab =
+            |keys: &str| -> Vec<String> { rows_of(&screen(&press(state.clone(), keys)), '2') };
         assert_eq!(tab(""), ["▶1 queued    open"]);
         assert_eq!(tab("]"), ["▶2 parked    wait"]);
         assert_eq!(tab("]]"), ["▶3 filed     old"]);
@@ -917,7 +1125,7 @@ mod tests {
             let (_, commands) = step(asked.clone(), other);
             assert_eq!(commands, Vec::<Command>::new(), "{other}");
         }
-        for keys in ["", "]]", "2", "3"] {
+        for keys in ["", "]]", "3", "4"] {
             let (after, commands) = step(press(state.clone(), keys), 'Q');
             assert_eq!(commands, Vec::<Command>::new(), "{keys:?}");
             assert!(after.question().is_none(), "{keys:?}");
@@ -942,14 +1150,7 @@ mod tests {
             &[],
         );
         let (state, _) = State::new(data, 100, 20, Stamp::from_unix(NOW).unwrap());
-        let lines = screen(&press(state, "]]"));
-        let rows: Vec<String> = lines
-            .iter()
-            .take_while(|line| !line.starts_with("╰"))
-            .skip(1)
-            .map(|line| line.split('│').nth(1).unwrap().trim_end().to_owned())
-            .filter(|row| !row.trim().is_empty())
-            .collect();
+        let rows = rows_of(&screen(&press(state, "]]")), '2');
         let numbers: Vec<&str> = rows
             .iter()
             .map(|row| {
@@ -1004,11 +1205,11 @@ mod tests {
         data
     }
 
-    /// The titles of the three panels, as drawn: what follows `─[n]─` up
+    /// The titles of the four panels, as drawn: what follows `─[n]─` up
     /// to the border's run of `─`.
-    fn titles(state: &State) -> [String; 3] {
+    fn titles(state: &State) -> [String; 4] {
         let lines = screen(state);
-        ['1', '2', '3'].map(|key| {
+        ['1', '2', '3', '4'].map(|key| {
             let mark = format!("╭─[{key}]─");
             let line = lines.iter().find(|line| line.contains(&mark)).unwrap();
             let after = &line[line.find(&mark).unwrap() + mark.len()..];
@@ -1024,6 +1225,7 @@ mod tests {
         assert_eq!(
             titles(&state),
             [
+                "Talks (0) - Filed",
                 "Briefs (3) - Parked (2) - Filed",
                 "Chores (5)",
                 "Backlog (10)"
@@ -1031,12 +1233,13 @@ mod tests {
         );
         // A reload that takes a chore away.
         let (state, _) = state.step(Event::Loaded(Box::new(counted(4))));
-        assert_eq!(titles(&state)[1], "Chores (4)");
+        assert_eq!(titles(&state)[2], "Chores (4)");
         let empty = Data::empty(ProjectName::parse("shop").unwrap());
         let (state, _) = State::new(empty, 120, 40, Stamp::from_unix(NOW).unwrap());
         assert_eq!(
             titles(&state),
             [
+                "Talks (0) - Filed",
                 "Briefs (0) - Parked (0) - Filed",
                 "Chores (0)",
                 "Backlog (0)"
@@ -1056,10 +1259,11 @@ mod tests {
         };
         let enter = |state: State| state.step(Event::Key(Key::Enter)).0;
         let esc = |state: State| state.step(Event::Key(Key::Esc)).0;
-        let filtered = enter(typed("3/apple"));
+        let filtered = enter(typed("4/apple"));
         assert_eq!(
             titles(&filtered),
             [
+                "Talks (0) - Filed",
                 "Briefs (3) - Parked (2) - Filed",
                 "Chores (5)",
                 "Backlog (3/10)"
@@ -1067,15 +1271,15 @@ mod tests {
         );
         // Briefs: `red` matches two of the three open and one of the two
         // parked, on the Briefs tab and on the Parked tab alike.
-        let briefs = enter(typed("1/red"));
-        assert_eq!(titles(&briefs)[0], "Briefs (2/3) - Parked (1/2) - Filed");
+        let briefs = enter(typed("2/red"));
+        assert_eq!(titles(&briefs)[1], "Briefs (2/3) - Parked (1/2) - Filed");
         let on_parked = briefs.clone().step(Event::Key(Key::Char(']'))).0;
-        assert_eq!(titles(&on_parked)[0], "Briefs (2/3) - Parked (1/2) - Filed");
-        assert_eq!(titles(&esc(briefs))[0], "Briefs (3) - Parked (2) - Filed");
+        assert_eq!(titles(&on_parked)[1], "Briefs (2/3) - Parked (1/2) - Filed");
+        assert_eq!(titles(&esc(briefs))[1], "Briefs (3) - Parked (2) - Filed");
         // `/` alone, and a filter backspaced to empty: no filter.
-        assert_eq!(titles(&typed("3/"))[2], "Backlog (10)");
-        let emptied = typed("3/a").step(Event::Key(Key::Backspace)).0;
-        assert_eq!(titles(&emptied)[2], "Backlog (10)");
+        assert_eq!(titles(&typed("4/"))[3], "Backlog (10)");
+        let emptied = typed("4/a").step(Event::Key(Key::Backspace)).0;
+        assert_eq!(titles(&emptied)[3], "Backlog (10)");
     }
 
     #[test]
@@ -1133,28 +1337,33 @@ mod tests {
 
     #[test]
     fn a_panel_title_names_its_key_in_brackets_then_its_tabs() {
-        let lines = screen(&state(100, 12));
+        let lines = screen(&state(100, 14));
         assert!(
-            lines[0].starts_with("╭─[1]─Briefs (2) - Parked (0) - Filed─────"),
+            lines[0].starts_with("╭─[1]─Talks (0) - Filed─────"),
             "{}",
             lines[0]
         );
         assert!(
-            lines[5].starts_with("╭─[2]─Chores (1)─────"),
+            lines[2].starts_with("╭─[2]─Briefs (2) - Parked (0) - Filed─────"),
             "{}",
-            lines[5]
+            lines[2]
         );
         assert!(
-            lines[8].starts_with("╭─[3]─Backlog (1)─────"),
+            lines[7].starts_with("╭─[3]─Chores (1)─────"),
             "{}",
-            lines[8]
+            lines[7]
+        );
+        assert!(
+            lines[10].starts_with("╭─[4]─Backlog (1)─────"),
+            "{}",
+            lines[10]
         );
         // Briefs has the focus: its key and its tab shown are green, the
         // other tab plain; the other panels' names are bold, not green.
-        let focused = cells(&state(100, 12));
+        let focused = cells(&state(100, 14));
         assert_eq!(
-            styles(&focused, "─[1]─"),
-            all("─[1]─", (Color::Green, false))
+            styles(&focused, "─[2]─"),
+            all("─[2]─", (Color::Green, false))
         );
         assert_eq!(
             styles(&focused, "Briefs (2) - "),
@@ -1169,15 +1378,15 @@ mod tests {
             all("Filed", (Color::Reset, false))
         );
         assert_eq!(
-            styles(&focused, "─[2]─"),
-            all("─[2]─", (Color::Reset, false))
+            styles(&focused, "─[3]─"),
+            all("─[3]─", (Color::Reset, false))
         );
         assert_eq!(
             styles(&focused, "Chores (1)"),
             all("Chores (1)", (Color::Reset, true))
         );
         // The Filed tab shown, and Chores focused.
-        let filed = cells(&press(state(100, 12), "]]2"));
+        let filed = cells(&press(state(100, 14), "]]3"));
         assert_eq!(
             styles(&filed, "Briefs (2) - Parked (0) - Filed"),
             [
@@ -1187,9 +1396,9 @@ mod tests {
             .concat()
         );
         assert_eq!(
-            styles(&filed, "─[2]─Chores (1)"),
+            styles(&filed, "─[3]─Chores (1)"),
             [
-                all("─[2]─", (Color::Green, false)),
+                all("─[3]─", (Color::Green, false)),
                 all("Chores (1)", (Color::Green, true)),
             ]
             .concat()
@@ -1198,7 +1407,7 @@ mod tests {
 
     #[test]
     fn ids_are_cyan_in_every_panel_and_a_heading_has_none() {
-        let buffer = cells(&state(100, 12));
+        let buffer = cells(&state(100, 14));
         for id in ["▶128 ", " 127 ", "▶c12 ", "▶b41 "] {
             let (x, y) = find(&buffer, id);
             let id_cells = (x + 1..x + 4).map(|x| buffer[(x, y)].fg);
@@ -1208,7 +1417,7 @@ mod tests {
         }
         // The focused panel takes the spare height, so its heading shows;
         // and the preview's title has the id too.
-        let buffer = cells(&press(state(100, 12), "2"));
+        let buffer = cells(&press(state(100, 14), "3"));
         assert_eq!(
             styles(&buffer, "## deploy"),
             all("## deploy", (Color::Reset, true))
@@ -1217,7 +1426,7 @@ mod tests {
         assert_eq!(buffer[(x + 6, y)].fg, Color::Cyan);
     }
 
-    /// The preview is `[0]` as the panels are `[1]` `[2]` `[3]`: green with
+    /// The preview is `[0]` as the panels are `[1]` to `[4]`: green with
     /// the keys, plain without, and there with nothing to preview.
     #[test]
     fn the_preview_is_titled_0_like_a_panel() {
@@ -1225,7 +1434,7 @@ mod tests {
             let line = screen(state).remove(0);
             line.chars().skip(45).collect::<String>()
         };
-        let plain = state(100, 12);
+        let plain = state(100, 14);
         assert_eq!(
             right(&plain),
             "╭─[0]─128 some-slug───────────────────────────────────╮"
@@ -1234,14 +1443,14 @@ mod tests {
             styles(&cells(&plain), "─[0]─"),
             all("─[0]─", (Color::Reset, false))
         );
-        let inside = press(state(100, 12), "0");
+        let inside = press(state(100, 14), "0");
         assert_eq!(right(&inside), right(&plain));
         assert_eq!(
             styles(&cells(&inside), "─[0]─"),
             all("─[0]─", (Color::Green, false))
         );
         // A filter that matches nothing: an empty panel, no content.
-        let empty = press(state(100, 12), "/zz");
+        let empty = press(state(100, 14), "/zz");
         assert_eq!(
             right(&empty),
             "╭─[0]─────────────────────────────────────────────────╮"
@@ -1257,10 +1466,10 @@ mod tests {
         briefs
             .open
             .push(brief(131, Status::Queued, "next-up", None, "# Next\n"));
-        let (state, _) = state(100, 16).step(Event::Loaded(Box::new(briefs)));
+        let (state, _) = state(100, 18).step(Event::Loaded(Box::new(briefs)));
         let state = press(state, "jj");
         let rows = |state: &State| -> Vec<String> {
-            screen(state)[1..5]
+            screen(state)[3..7]
                 .iter()
                 .map(|line| {
                     line.chars()
@@ -1297,7 +1506,7 @@ mod tests {
             ]
         );
         let filed = screen(&press(pushed, "]]"));
-        assert!(filed[1].contains("100 filed     old"), "{filed:#?}");
+        assert!(filed[3].contains("100 filed     old"), "{filed:#?}");
     }
 
     #[test]
@@ -1313,7 +1522,7 @@ mod tests {
         briefs
             .open
             .push(brief(130, Status::Draft, "idea", None, "# Idea\n"));
-        let (state, _) = state(100, 16).step(Event::Loaded(Box::new(briefs)));
+        let (state, _) = state(100, 18).step(Event::Loaded(Box::new(briefs)));
         // Brief 100 is filed, with a commit still to push.
         let (state, _) = state.step(Event::Unpushed(Ok([BriefId::new(100)].into())));
         let buffer = cells(&state);
@@ -1322,7 +1531,9 @@ mod tests {
             buffer[(x, y)].fg
         };
         assert_eq!(fg("blocked "), Color::Red);
-        assert_eq!(fg("started "), Color::Green);
+        // On its row: the preview says `status: started` too, plain.
+        let (x, y) = find(&buffer, "128 started ");
+        assert_eq!(buffer[(x + 4, y)].fg, Color::Green);
         // Reported waits for the planner, not the owner; the push is his.
         assert_eq!(fg("reported "), Color::Reset);
         assert_eq!(fg("unpushed "), Color::Yellow);
@@ -1363,7 +1574,7 @@ mod tests {
             let preview = state.preview_content().unwrap();
             preview.text.lines.iter().map(ToString::to_string).collect()
         };
-        let state = press(state, "2");
+        let state = press(state, "3");
         assert_eq!(text(&state), C3.lines().collect::<Vec<_>>());
         let preview = state.preview_content().unwrap();
         let style = |at: usize| preview.text.lines[at].style;
@@ -1440,18 +1651,19 @@ mod tests {
         (panel, false, Some(text.to_owned()))
     }
 
-    // At 100 x 16: the left column is 45 wide, the status line is row 15,
-    // and an unfocused panel is 3 high (a quarter of 15). Briefs focused:
-    // Briefs rows 0-8, Chores 9-11, Backlog 12-14. Backlog focused: Briefs
-    // 0-2, Chores 3-5, Backlog 6-14, its items on rows 7-13. Chores
-    // focused: Chores 3-11, its rows deploy, c12, c13, home, c14 on 4-8.
+    // At 100 x 18: the left column is 45 wide, the status line is row 17,
+    // the empty Talks pane rows 0-1, and an unfocused panel is 3 high (a
+    // fifth of 17). Briefs focused: Briefs rows 2-10, Chores 11-13, Backlog
+    // 14-16. Backlog focused: Briefs 2-4, Chores 5-7, Backlog 8-16, its
+    // items on rows 9-15. Chores focused: Chores 5-13, its rows deploy,
+    // c12, c13, home, c14 on 6-10.
 
     #[test]
     fn a_click_focuses_the_pane_under_it() {
-        let state = mouse_state(100, 16);
+        let state = mouse_state(100, 18);
         assert_eq!(on(&state), on_row(Panel::Briefs, "128 started   some-slug"));
         // Chores' title, on its top border.
-        let state = clicked(state, 10, 9);
+        let state = clicked(state, 10, 11);
         assert_eq!(
             on(&state),
             on_row(
@@ -1460,13 +1672,13 @@ mod tests {
             )
         );
         // Backlog's left border, now rows 12-14 again.
-        let state = clicked(state, 0, 13);
+        let state = clicked(state, 0, 15);
         assert_eq!(on(&state).0, Panel::Backlog);
         // Briefs, from the preview's left: column 44 is Briefs' right border.
-        let state = clicked(state, 44, 1);
+        let state = clicked(state, 44, 3);
         assert_eq!(on(&state).0, Panel::Briefs);
         // The preview, with an item under the cursor: as `0`.
-        let state = clicked(state, 70, 5);
+        let state = clicked(state, 70, 7);
         assert_eq!(
             on(&state),
             (
@@ -1476,28 +1688,28 @@ mod tests {
             )
         );
         // A list pane from the preview leaves it.
-        let state = clicked(state, 3, 2);
+        let state = clicked(state, 3, 4);
         assert!(!on(&state).1);
     }
 
     #[test]
     fn a_click_on_a_row_selects_its_item_and_no_other() {
-        let state = press(mouse_state(100, 16), "3");
+        let state = press(mouse_state(100, 18), "4");
         assert_eq!(on(&state), on_row(Panel::Backlog, "b1 item 1"));
         // Row 11 is the fourth item row, under the heading on row 7: b4.
-        let state = clicked(state, 5, 11);
+        let state = clicked(state, 5, 13);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b4 item 4"));
         // Scrolled to the end: b6 to b12 on rows 7-13.
         let state = press(state, "G");
         assert_eq!(state.offset(state.source()), 6);
-        let state = clicked(state, 5, 7);
+        let state = clicked(state, 5, 9);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b6 item 6"));
-        let state = clicked(state, 5, 13);
+        let state = clicked(state, 5, 15);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b12 item 12"));
         // From another pane: the row clicked in Chores (rows 3-5 now, its
         // one item row 4 shows c12, scrolled to its cursor) is selected
         // there.
-        let state = clicked(state, 5, 4);
+        let state = clicked(state, 5, 6);
         assert_eq!(
             on(&state),
             on_row(
@@ -1506,7 +1718,7 @@ mod tests {
             )
         );
         // Chores focused: c14 is on row 8.
-        let state = clicked(state, 5, 8);
+        let state = clicked(state, 5, 10);
         assert_eq!(
             on(&state),
             on_row(Panel::Chores, "c14 Water the plants. Check: wet soil")
@@ -1515,13 +1727,13 @@ mod tests {
 
     #[test]
     fn a_click_on_a_heading_or_below_the_rows_only_focuses() {
-        let state = press(mouse_state(100, 16), "2j");
+        let state = press(mouse_state(100, 18), "3j");
         assert_eq!(
             on(&state),
             on_row(Panel::Chores, "c13 Renew the cert. Check: it expires later")
         );
-        // `home` on row 7, `deploy` on row 4, nothing on row 9.
-        for row in [7, 4, 9] {
+        // `home` on row 9, `deploy` on row 6, nothing on row 11.
+        for row in [9, 6, 11] {
             let state = clicked(state.clone(), 5, row);
             assert_eq!(
                 on(&state),
@@ -1529,9 +1741,9 @@ mod tests {
             );
         }
         // From Briefs: a heading focuses Chores, the cursor stays.
-        let state = clicked(press(state, "1"), 5, 9);
+        let state = clicked(press(state, "2"), 5, 11);
         assert_eq!(on(&state).0, Panel::Chores);
-        let state = clicked(state, 5, 7);
+        let state = clicked(state, 5, 9);
         assert_eq!(
             on(&state),
             on_row(Panel::Chores, "c13 Renew the cert. Check: it expires later")
@@ -1540,8 +1752,8 @@ mod tests {
 
     #[test]
     fn the_status_line_and_off_the_screen_change_nothing() {
-        let state = press(mouse_state(100, 16), "3j");
-        for (column, row) in [(5, 15), (80, 15), (100, 3), (5, 16), (u16::MAX, u16::MAX)] {
+        let state = press(mouse_state(100, 18), "4j");
+        for (column, row) in [(5, 17), (80, 17), (100, 5), (5, 18), (u16::MAX, u16::MAX)] {
             let after = clicked(state.clone(), column, row);
             assert_eq!(on(&after), on(&state), "{column},{row}");
             assert_eq!(screen(&after), screen(&state), "{column},{row}");
@@ -1551,41 +1763,42 @@ mod tests {
     #[test]
     fn the_preview_takes_a_click_only_with_an_item() {
         // A filter that hides every brief: no item, no preview.
-        let state = press(mouse_state(100, 16), "/zzz");
+        let state = press(mouse_state(100, 18), "/zzz");
         let state = state.step(Event::Key(Key::Enter)).0;
         assert_eq!(state.cursor_row(state.source()), None);
-        let state = clicked(state, 70, 5);
+        let state = clicked(state, 70, 7);
         assert_eq!(on(&state), (Panel::Briefs, false, None));
     }
 
     #[test]
     fn the_hit_follows_the_layout_at_another_size() {
-        // At 80 x 24: left 36 wide, status row 23, unfocused panels 5 high
-        // (a quarter of 23). Briefs focused: Briefs 0-12, Chores 13-17,
-        // Backlog 18-22. Chores shows deploy, c12, c13 on rows 14-16.
-        let state = mouse_state(80, 24);
-        let state = clicked(state, 5, 16);
+        // At 80 x 26: left 36 wide, status row 25, the empty Talks pane rows
+        // 0-1, unfocused panels 5 high (a fifth of 25). Briefs focused:
+        // Briefs 2-14, Chores 15-19, Backlog 20-24. Chores shows deploy, c12,
+        // c13 on rows 16-18.
+        let state = mouse_state(80, 26);
+        let state = clicked(state, 5, 18);
         assert_eq!(
             on(&state),
             on_row(Panel::Chores, "c13 Renew the cert. Check: it expires later")
         );
-        // Chores focused: Briefs 0-3, Chores 4-17, Backlog 18-22; its rows
-        // on 5-9, c14 on row 9; backlog's heading, b1 and b2 on rows 19-21.
-        let state = clicked(state, 5, 9);
+        // Chores focused: Briefs 2-5, Chores 6-19, Backlog 20-24; its rows
+        // on 7-11, c14 on row 11; backlog's heading, b1 and b2 on rows 21-23.
+        let state = clicked(state, 5, 11);
         assert_eq!(
             on(&state),
             on_row(Panel::Chores, "c14 Water the plants. Check: wet soil")
         );
-        let state = clicked(state, 5, 21);
+        let state = clicked(state, 5, 23);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b2 item 2"));
-        // Backlog focused: Briefs 0-3, Chores 4-8, Backlog 9-22; the
-        // heading on 10, b1 on 11.
-        let state = clicked(state, 35, 13);
+        // Backlog focused: Briefs 2-5, Chores 6-10, Backlog 11-24; the
+        // heading on 12, b1 on 13.
+        let state = clicked(state, 35, 15);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b2 item 2"));
-        let state = clicked(state, 1, 11);
+        let state = clicked(state, 1, 13);
         assert_eq!(on(&state), on_row(Panel::Backlog, "b1 item 1"));
         // Column 36 is the preview's border.
-        let state = clicked(state, 36, 12);
+        let state = clicked(state, 36, 14);
         assert_eq!(
             on(&state),
             (Panel::Backlog, true, Some("b1 item 1".to_owned()))
@@ -1596,11 +1809,11 @@ mod tests {
     fn the_mouse_does_nothing_where_a_key_is_waited_for() {
         let waits = [
             // The filter being typed.
-            press(mouse_state(100, 16), "3/item"),
+            press(mouse_state(100, 18), "4/item"),
             // A question.
-            press(mouse_state(100, 16), "3x"),
+            press(mouse_state(100, 18), "4x"),
             // Help.
-            press(mouse_state(100, 16), "3?"),
+            press(mouse_state(100, 18), "4?"),
         ];
         for state in waits {
             for mouse in [
@@ -1628,7 +1841,7 @@ mod tests {
             }
         }
         // A quit waiting for a write.
-        let (state, _) = press(mouse_state(100, 16), "3x").step(Event::Key(Key::Char('y')));
+        let (state, _) = press(mouse_state(100, 18), "4x").step(Event::Key(Key::Char('y')));
         let (state, commands) = state.step(Event::Key(Key::Char('q')));
         assert_eq!(commands, Vec::<Command>::new());
         assert!(state.quitting());
@@ -1642,8 +1855,8 @@ mod tests {
     #[test]
     fn a_click_clears_a_pending_g() {
         // `g`, a click, `g`: no `gg`.
-        let state = press(mouse_state(100, 16), "3Gg");
-        let state = clicked(state, 5, 15);
+        let state = press(mouse_state(100, 18), "4Gg");
+        let state = clicked(state, 5, 17);
         let state = press(state, "g");
         assert_eq!(on(&state), on_row(Panel::Backlog, "b12 item 12"));
     }
@@ -1652,11 +1865,12 @@ mod tests {
     /// off the drawing: `name`, and its count in parentheses when one
     /// follows; cut where the panel's border starts.
     fn label(state: &State, name: &str) -> std::ops::Range<u16> {
-        let line: Vec<char> = screen(state)[0].chars().collect();
+        // The Briefs title's row, below the empty Talks pane's two.
+        let line: Vec<char> = screen(state)[2].chars().collect();
         let name: Vec<char> = name.chars().collect();
         let start = (0..line.len())
             .find(|at| line[*at..].starts_with(&name))
-            .unwrap_or_else(|| panic!("{name:?} in {:?}", screen(state)[0]));
+            .unwrap_or_else(|| panic!("{name:?} in {:?}", screen(state)[2]));
         let mut end = start + name.len();
         if line[end..].starts_with(&[' ', '(']) {
             end += line[end..].iter().position(|c| *c == ')').unwrap() + 1;
@@ -1668,9 +1882,9 @@ mod tests {
 
     /// What the view's tests can see of a state: for a click and the keys
     /// it stands for.
-    fn seen(state: &State) -> (Tab, (Panel, bool, Option<String>), usize, Vec<String>) {
+    fn seen(state: &State) -> (Source, (Panel, bool, Option<String>), usize, Vec<String>) {
         (
-            state.tab(),
+            state.source_of(Panel::Briefs),
             on(state),
             state.offset(state.source()),
             screen(state),
@@ -1681,17 +1895,17 @@ mod tests {
     fn a_click_on_a_briefs_tab_shows_it_as_its_keys_do() {
         // From each pane, the preview included, and from another tab for
         // `Briefs`: first, a middle and last column of the label.
-        for start in ["", "2", "3", "0"] {
+        for start in ["", "3", "4", "0"] {
             for (name, from, keys) in [
-                ("Parked", "", "1]"),
-                ("Filed", "", "1]]"),
-                ("Briefs", "]]", "1[["),
+                ("Parked", "", "2]"),
+                ("Filed", "", "2]]"),
+                ("Briefs", "]]", "2[["),
             ] {
-                let state = press(press(mouse_state(100, 16), from), start);
+                let state = press(press(mouse_state(100, 18), from), start);
                 let columns = label(&state, name);
                 let middle = columns.start + (columns.end - columns.start) / 2;
                 for column in [columns.start, middle, columns.end - 1] {
-                    let click = clicked(state.clone(), column, 0);
+                    let click = clicked(state.clone(), column, 2);
                     let keys = press(state.clone(), keys);
                     assert_eq!(seen(&click), seen(&keys), "{start:?} {name} {column}");
                     assert_eq!(click.focus(), Panel::Briefs);
@@ -1702,8 +1916,8 @@ mod tests {
 
     #[test]
     fn a_click_beside_a_label_only_focuses() {
-        let state = press(press(mouse_state(100, 16), "]"), "3");
-        let title: Vec<char> = screen(&state)[0].chars().collect();
+        let state = press(press(mouse_state(100, 18), "]"), "3");
+        let title: Vec<char> = screen(&state)[2].chars().collect();
         let labels = [
             label(&state, "Briefs"),
             label(&state, "Parked"),
@@ -1716,52 +1930,71 @@ mod tests {
             if labels[0].contains(&column) || labels[2].contains(&column) {
                 continue;
             }
-            let after = clicked(state.clone(), column, 0);
-            assert_eq!(after.tab(), Tab::Parked, "column {column}");
+            let after = clicked(state.clone(), column, 2);
+            assert_eq!(
+                after.source_of(Panel::Briefs),
+                Source::ParkedBriefs,
+                "column {column}"
+            );
             assert_eq!(after.focus(), Panel::Briefs, "column {column}");
         }
         // Just beside each label: the off-by-one columns.
         for columns in &labels {
             for column in [columns.start - 1, columns.end] {
-                assert_eq!(clicked(state.clone(), column, 0).tab(), Tab::Parked);
+                assert_eq!(
+                    clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                    Source::ParkedBriefs
+                );
             }
         }
         // The titles of Chores and Backlog have no tabs: a click focuses.
-        let state = press(mouse_state(100, 16), "]");
-        for (row, panel) in [(9, Panel::Chores), (12, Panel::Backlog)] {
+        let state = press(mouse_state(100, 18), "]");
+        for (row, panel) in [(11, Panel::Chores), (14, Panel::Backlog)] {
             for column in 0..45 {
                 let after = clicked(state.clone(), column, row);
-                assert_eq!((after.tab(), after.focus()), (Tab::Parked, panel));
+                assert_eq!(
+                    (after.source_of(Panel::Briefs), after.focus()),
+                    (Source::ParkedBriefs, panel)
+                );
             }
         }
     }
 
     #[test]
     fn under_a_filter_the_labels_are_as_drawn_and_its_text_is_none() {
-        let state = press(mouse_state(200, 16), "1/some");
+        let state = press(mouse_state(200, 18), "2/some");
         let state = state.step(Event::Key(Key::Enter)).0;
-        let line = screen(&state)[0].clone();
+        let line = screen(&state)[2].clone();
         assert!(
             line.contains("Briefs (1/2) - Parked (0/0) - Filed  /some"),
             "{line}"
         );
-        for (name, tab) in [("Parked", Tab::Parked), ("Filed", Tab::Filed)] {
+        for (name, tab) in [
+            ("Parked", Source::ParkedBriefs),
+            ("Filed", Source::FiledBriefs),
+        ] {
             let columns = label(&state, name);
             for column in columns {
-                assert_eq!(clicked(state.clone(), column, 0).tab(), tab);
+                assert_eq!(
+                    clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                    tab
+                );
             }
         }
         let filed = label(&state, "Filed");
         for column in filed.end..filed.end + 7 {
             assert_eq!(
-                clicked(state.clone(), column, 0).tab(),
-                Tab::Open,
+                clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                Source::OpenBriefs,
                 "{column}"
             );
         }
         let on_filed = press(state.clone(), "]]");
         for column in label(&on_filed, "Briefs") {
-            assert_eq!(clicked(on_filed.clone(), column, 0).tab(), Tab::Open);
+            assert_eq!(
+                clicked(on_filed.clone(), column, 2).source_of(Panel::Briefs),
+                Source::OpenBriefs
+            );
         }
     }
 
@@ -1771,31 +2004,40 @@ mod tests {
         let state = mouse_state(80, 24);
         let cut = label(&state, "Fil");
         assert!(
-            !screen(&state)[0].contains("Filed"),
+            !screen(&state)[2].contains("Filed"),
             "{}",
-            screen(&state)[0]
+            screen(&state)[2]
         );
         for column in cut.clone() {
-            assert_eq!(clicked(state.clone(), column, 0).tab(), Tab::Filed);
+            assert_eq!(
+                clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                Source::FiledBriefs
+            );
         }
-        assert_eq!(clicked(state.clone(), cut.end, 0).tab(), Tab::Open);
+        assert_eq!(
+            clicked(state.clone(), cut.end, 2).source_of(Panel::Briefs),
+            Source::OpenBriefs
+        );
         // A width that cuts inside `Parked (0)`: that label clicks, and no
         // click reaches Filed.
         let (state, width) = (40..80)
             .map(|width| (mouse_state(width, 24), width))
             .find(|(state, _)| {
-                let line = &screen(state)[0];
+                let line = &screen(state)[2];
                 line.contains("- Pa") && !line.contains("Parked (0)")
             })
             .expect("a width that cuts inside Parked");
         let cut = label(&state, "Pa");
         for column in cut.clone() {
-            assert_eq!(clicked(state.clone(), column, 0).tab(), Tab::Parked);
+            assert_eq!(
+                clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                Source::ParkedBriefs
+            );
         }
         for column in cut.end..width {
             assert_eq!(
-                clicked(state.clone(), column, 0).tab(),
-                Tab::Open,
+                clicked(state.clone(), column, 2).source_of(Panel::Briefs),
+                Source::OpenBriefs,
                 "{column}"
             );
         }
@@ -1805,33 +2047,39 @@ mod tests {
     fn a_tab_click_does_nothing_where_a_key_is_waited_for() {
         let parked = |state: &State| label(state, "Parked").start;
         let waits = [
-            press(mouse_state(100, 16), "3/item"),
-            press(mouse_state(100, 16), "3x"),
-            press(mouse_state(100, 16), "3?"),
+            press(mouse_state(100, 18), "4/item"),
+            press(mouse_state(100, 18), "4x"),
+            press(mouse_state(100, 18), "4?"),
         ];
         for state in waits {
-            let column = label(&press(mouse_state(100, 16), "3"), "Parked").start;
-            let (after, commands) = click(state.clone(), column, 0);
+            let column = label(&press(mouse_state(100, 18), "4"), "Parked").start;
+            let (after, commands) = click(state.clone(), column, 2);
             assert_eq!(commands, Vec::<Command>::new());
-            assert_eq!((after.tab(), screen(&after)), (Tab::Open, screen(&state)));
+            assert_eq!(
+                (after.source_of(Panel::Briefs), screen(&after)),
+                (Source::OpenBriefs, screen(&state))
+            );
         }
-        let (state, _) = press(mouse_state(100, 16), "3x").step(Event::Key(Key::Char('y')));
+        let (state, _) = press(mouse_state(100, 18), "4x").step(Event::Key(Key::Char('y')));
         let (state, _) = state.step(Event::Key(Key::Char('q')));
         assert!(state.quitting());
-        let column = parked(&press(mouse_state(100, 16), "3"));
-        let (after, commands) = click(state, column, 0);
-        assert_eq!((after.tab(), commands), (Tab::Open, Vec::new()));
+        let column = parked(&press(mouse_state(100, 18), "4"));
+        let (after, commands) = click(state, column, 2);
+        assert_eq!(
+            (after.source_of(Panel::Briefs), commands),
+            (Source::OpenBriefs, Vec::new())
+        );
     }
 
     #[test]
     fn a_tab_click_clears_a_pending_g() {
         // On Filed, the Briefs tab's cursor on its second row; `g`, a click
         // on `Briefs (n)`, `g`: no `gg`.
-        let state = press(mouse_state(100, 16), "j]]");
+        let state = press(mouse_state(100, 18), "j]]");
         let state = press(state, "g");
-        let state = clicked(state.clone(), label(&state, "Briefs").start, 0);
+        let state = clicked(state.clone(), label(&state, "Briefs").start, 2);
         let state = press(state, "g");
-        assert_eq!(state.tab(), Tab::Open);
+        assert_eq!(state.source_of(Panel::Briefs), Source::OpenBriefs);
         assert_eq!(
             on(&state),
             on_row(Panel::Briefs, "127 reported  other-slug")
@@ -1840,7 +2088,7 @@ mod tests {
 
     #[test]
     fn the_wheel_moves_as_j_and_k() {
-        let state = press(mouse_state(100, 16), "3");
+        let state = press(mouse_state(100, 18), "4");
         let wheel = |state: State, mouse| {
             let (state, commands) = state.step(Event::Mouse(mouse));
             assert_eq!(commands, Vec::<Command>::new());
@@ -1854,5 +2102,24 @@ mod tests {
             on(&wheel(state.clone(), Mouse::WheelDown)),
             on(&press(state, "j"))
         );
+    }
+
+    /// A talk on two files, open and filed (lint reports it): `e` on the
+    /// filed one opens that file, not its namesake in `talks/`.
+    #[test]
+    fn e_on_a_talk_opens_its_own_file_not_its_namesake() {
+        let data = with_talks(vec![
+            talk(3, TalkStatus::Discussing, "Open", None),
+            talk(3, TalkStatus::Filed, "Filed", None),
+        ]);
+        let open = press(state_of(data, 100, 24), "1");
+        let filed = press(open.clone(), "]");
+        for (state, path) in [(open, "shop/talks/t3.md"), (filed, "shop/talks/done/t3.md")] {
+            let (_, commands) = state.step(Event::Key(Key::Char('e')));
+            assert!(
+                matches!(&commands[..], [Command::Edit { path: at, .. }] if at.to_string() == path),
+                "{commands:?}"
+            );
+        }
     }
 }

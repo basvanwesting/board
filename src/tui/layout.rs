@@ -26,8 +26,8 @@ pub(crate) const TAB_SEPARATOR: &str = " - ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Areas {
-    /// Briefs, Chores, Backlog, top to bottom.
-    pub panels: [Rect; 3],
+    /// Talks, Briefs, Chores, Backlog, top to bottom.
+    pub panels: [Rect; 4],
     pub preview: Rect,
     pub status: Rect,
 }
@@ -50,19 +50,21 @@ pub(crate) fn inner_width(area: Rect) -> u16 {
 /// The areas for a screen of `width` x `height`, with `rows` rows shown in
 /// each panel.
 ///
-/// A panel that is not focused gets the height of its rows, up to a quarter
+/// A panel that is not focused gets the height of its rows, up to a fifth
 /// of the column, and the focused one takes what is left: the spare height
-/// goes where the cursor is. Decided here: the quarter, so two unfocused
-/// panels never take more than half the column, and every panel keeps at
-/// least its borders and a row where the screen has them.
-pub(crate) fn areas(width: u16, height: u16, focus: Panel, rows: [usize; 3]) -> Areas {
+/// goes where the cursor is. Decided here: the fifth, so the three
+/// unfocused panels never take more than three fifths and the focused one
+/// keeps two (a quarter left it half with two unfocused panels; with three
+/// it would leave a quarter), and every panel keeps at least its borders and
+/// a row where the screen has them.
+pub(crate) fn areas(width: u16, height: u16, focus: Panel, rows: [usize; 4]) -> Areas {
     let body = height.saturating_sub(1);
     let status = Rect::new(0, body, width, height.min(1));
     let left = u16::try_from(u32::from(width) * LEFT_PERCENT / 100)
         .unwrap_or(LEFT_MAX)
         .min(LEFT_MAX);
     let preview = Rect::new(left, 0, width - left, body);
-    let cap = (body / 4).max(3);
+    let cap = (body / 5).max(3);
     let mut heights = rows.map(|n| u16::try_from(n + 2).unwrap_or(u16::MAX).min(cap));
     let others: u16 = Panel::ALL
         .iter()
@@ -110,17 +112,31 @@ impl Preview {
     }
 }
 
-/// The preview of the row at `at` in the data of `source`: a brief's or an
-/// item's file, as `show` prints it, headings highlighted.
+/// The preview of the row at `at` in the data of `source`: a talk's, a
+/// brief's or an item's file, as `show` prints it, headings highlighted.
 ///
 /// Plain text: no markdown renderer, which is much machinery for a pane
 /// briefs are read in (SPEC.md, TUI).
 pub(crate) fn preview(data: &Data, source: Source, row: &Row) -> Preview {
+    let talk = match source {
+        Source::OpenTalks => data.talks.get(row.at),
+        Source::FiledTalks => data.filed_talks.get(row.at),
+        _ => None,
+    };
+    if let Some(talk) = talk {
+        return Preview {
+            title: Line::from(vec![
+                Span::styled(talk.row.id.to_string(), id_style()),
+                Span::raw(format!(" {}", String::from_utf8_lossy(&talk.row.title))),
+            ]),
+            text: Text::from(file_lines(&talk.text)),
+        };
+    }
     let brief = match source {
-        Source::Open => data.open.get(row.at),
-        Source::Parked => data.parked.get(row.at),
-        Source::Filed => data.filed.get(row.at),
-        Source::Chores | Source::Backlog => None,
+        Source::OpenBriefs => data.open.get(row.at),
+        Source::ParkedBriefs => data.parked.get(row.at),
+        Source::FiledBriefs => data.filed.get(row.at),
+        Source::OpenTalks | Source::FiledTalks | Source::Chores | Source::Backlog => None,
     };
     if let Some(brief) = brief {
         let lines = file_lines(&brief.text);

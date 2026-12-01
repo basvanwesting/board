@@ -11,13 +11,14 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
-use super::data::{BriefItem, Data, ListEntry};
+use super::data::{BriefItem, Data, ListEntry, TalkItem};
 use super::layout::{self, Areas};
 use crate::board::{Shown, waits_suffix};
 use crate::brief::{Stamp, Status};
-use crate::id::{BacklogId, BriefId, ChoreId, ListId, ListKind};
+use crate::id::{BacklogId, BriefId, ChoreId, ListId, ListKind, TalkId};
 use crate::project::BoardPath;
 use crate::sync::{Counts, Fetched};
+use crate::talk::TalkStatus;
 
 /// Seconds between the starts of two background fetches ("about once a
 /// minute", SPEC.md, Sync).
@@ -60,8 +61,9 @@ pub(crate) enum Mouse {
 enum Hit {
     /// A list panel, and the item on the row clicked, if any.
     Panel(Panel, Option<ItemKey>),
-    /// A tab's label in the Briefs panel's title.
-    Tab(Tab),
+    /// A tab's label in a panel's title (Talks, Briefs): the list it
+    /// shows.
+    Tab(Source),
     Preview,
     /// The status line, or off the screen.
     Nothing,
@@ -163,75 +165,120 @@ impl fmt::Display for Action {
     }
 }
 
+/// The panels, top to bottom. Talks on top (owner, 2026-12-01: "my main
+/// work loop is discussing items"), and the jump keys renumbered to follow
+/// ("Yes, renumber"): the keys read top to bottom as the panels do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Panel {
-    Briefs = 0,
-    Chores = 1,
-    Backlog = 2,
+    Talks = 0,
+    Briefs = 1,
+    Chores = 2,
+    Backlog = 3,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 3] = [Panel::Briefs, Panel::Chores, Panel::Backlog];
+    pub const ALL: [Panel; 4] = [Panel::Talks, Panel::Briefs, Panel::Chores, Panel::Backlog];
 
     /// Its jump key, which its title names.
     pub(crate) fn key(self) -> &'static str {
         match self {
-            Panel::Briefs => "1",
-            Panel::Chores => "2",
-            Panel::Backlog => "3",
+            Panel::Talks => "1",
+            Panel::Briefs => "2",
+            Panel::Chores => "3",
+            Panel::Backlog => "4",
         }
     }
 
     fn next(self) -> Panel {
-        Panel::ALL[(self as usize + 1) % 3]
+        Panel::ALL[(self as usize + 1) % Panel::ALL.len()]
     }
 
     fn previous(self) -> Panel {
-        Panel::ALL[(self as usize + 2) % 3]
+        Panel::ALL[(self as usize + Panel::ALL.len() - 1) % Panel::ALL.len()]
+    }
+
+    /// The panel's tabs, in the order of its title, which `[` and `]` step
+    /// through: each the list it shows. One for a panel without tabs.
+    pub(crate) fn tabs(self) -> &'static [Source] {
+        match self {
+            Panel::Talks => &[Source::OpenTalks, Source::FiledTalks],
+            Panel::Briefs => &[
+                Source::OpenBriefs,
+                Source::ParkedBriefs,
+                Source::FiledBriefs,
+            ],
+            Panel::Chores => &[Source::Chores],
+            Panel::Backlog => &[Source::Backlog],
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Open,
-    Parked,
-    Filed,
-}
-
-/// A list of rows with a cursor of its own: each tab of Briefs, Chores,
-/// Backlog.
+/// A list of rows with a cursor of its own: each tab of each panel. A
+/// panel's tab is the list it shows, so the tabs of Talks and of Briefs
+/// are each a state of their own and cannot step each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
-    Open = 0,
-    Parked = 1,
-    Filed = 2,
-    Chores = 3,
-    Backlog = 4,
+    OpenTalks = 0,
+    FiledTalks = 1,
+    OpenBriefs = 2,
+    ParkedBriefs = 3,
+    FiledBriefs = 4,
+    Chores = 5,
+    Backlog = 6,
 }
 
 impl Source {
-    pub const ALL: [Source; 5] = [
-        Source::Open,
-        Source::Parked,
-        Source::Filed,
+    pub const ALL: [Source; 7] = [
+        Source::OpenTalks,
+        Source::FiledTalks,
+        Source::OpenBriefs,
+        Source::ParkedBriefs,
+        Source::FiledBriefs,
         Source::Chores,
         Source::Backlog,
     ];
 
     pub fn panel(self) -> Panel {
         match self {
-            Source::Open | Source::Parked | Source::Filed => Panel::Briefs,
+            Source::OpenTalks | Source::FiledTalks => Panel::Talks,
+            Source::OpenBriefs | Source::ParkedBriefs | Source::FiledBriefs => Panel::Briefs,
             Source::Chores => Panel::Chores,
             Source::Backlog => Panel::Backlog,
         }
     }
 
-    /// The list file the rows are of; `None` for briefs.
+    /// The list file the rows are of; `None` for briefs and talks.
     pub fn list(self) -> Option<ListKind> {
         match self {
-            Source::Open | Source::Parked | Source::Filed => None,
+            Source::OpenTalks
+            | Source::FiledTalks
+            | Source::OpenBriefs
+            | Source::ParkedBriefs
+            | Source::FiledBriefs => None,
             Source::Chores => Some(ListKind::Chores),
             Source::Backlog => Some(ListKind::Backlog),
+        }
+    }
+
+    /// Whether the rows are talks.
+    pub fn talks(self) -> bool {
+        self.panel() == Panel::Talks
+    }
+}
+
+/// What a row's status column says, for its colour: a brief's status (or
+/// `unpushed`), or a talk's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowStatus {
+    Brief(Shown),
+    Talk(TalkStatus),
+}
+
+impl RowStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RowStatus::Brief(shown) => shown.as_str(),
+            RowStatus::Talk(status) => status.as_str(),
         }
     }
 }
@@ -245,11 +292,12 @@ pub(crate) struct Row {
     pub key: Option<ItemKey>,
     /// Where the row is in its list of the data.
     pub at: usize,
-    /// In flight since: a started or blocked brief.
+    /// Since when, drawn as an age: a started or blocked brief in flight,
+    /// an asked talk waiting on the owner.
     pub since: Option<Stamp>,
-    /// What a brief is shown as (its status, or `unpushed`), for its
-    /// colour; `None` for a list row.
-    pub status: Option<Shown>,
+    /// What a brief or talk is shown as, for its colour; `None` for a list
+    /// row.
+    pub status: Option<RowStatus>,
     /// Where in `text` the `  after <id>` of an item that waits starts, drawn
     /// dim; `text.len()` when it waits on nothing. Part of the text, so the
     /// filter and `Y` see the line as `ls` prints it.
@@ -263,6 +311,7 @@ impl Row {
     pub fn id_text(&self, source: Source) -> Option<String> {
         match &self.key.as_ref()?.ident {
             Ident::Brief(number, _) => Some(number.to_string()),
+            Ident::Talk(id) => Some(id.to_string()),
             Ident::Id(_) => self.id_word(source.list()?),
         }
     }
@@ -293,7 +342,7 @@ impl ItemKey {
     pub fn id(&self) -> Option<u32> {
         match self.ident {
             Ident::Id(number) => Some(number),
-            Ident::Brief(..) => None,
+            Ident::Brief(..) | Ident::Talk(_) => None,
         }
     }
 }
@@ -302,6 +351,8 @@ impl ItemKey {
 enum Ident {
     /// Number and slug: the file name.
     Brief(BriefId, String),
+    /// A talk's file is named by its id.
+    Talk(TalkId),
     Id(u32),
 }
 
@@ -385,10 +436,11 @@ pub(crate) struct State {
     /// The preview has the keys, for scrolling; `focus` is the panel it
     /// shows.
     in_preview: bool,
-    tab: Tab,
-    cursors: [Cursor; 5],
-    /// Per panel; the three tabs of Briefs share one.
-    filters: [Option<String>; 3],
+    /// Per panel, the tab it shows: one of [`Panel::tabs`].
+    tabs: [Source; 4],
+    cursors: [Cursor; 7],
+    /// Per panel; the tabs of a panel share one.
+    filters: [Option<String>; 4],
     /// Keys go into the focused panel's filter.
     typing: bool,
     /// `g` was pressed: a second one goes to the top.
@@ -429,7 +481,7 @@ impl State {
             now,
             focus: Panel::Briefs,
             in_preview: false,
-            tab: Tab::Open,
+            tabs: Panel::ALL.map(|panel| panel.tabs()[0]),
             cursors: Default::default(),
             filters: Default::default(),
             typing: false,
@@ -574,9 +626,10 @@ impl State {
             Key::Char('k') | Key::Up => self.go_by(-1),
             Key::Ctrl('d') => self.go_by(half),
             Key::Ctrl('u') => self.go_by(-half),
-            Key::Char('1') => self.focus_on(Panel::Briefs),
-            Key::Char('2') => self.focus_on(Panel::Chores),
-            Key::Char('3') => self.focus_on(Panel::Backlog),
+            Key::Char('1') => self.focus_on(Panel::Talks),
+            Key::Char('2') => self.focus_on(Panel::Briefs),
+            Key::Char('3') => self.focus_on(Panel::Chores),
+            Key::Char('4') => self.focus_on(Panel::Backlog),
             // The preview is to the right of the panels: `h` goes back.
             Key::Char('h') if self.in_preview => self.in_preview = false,
             Key::Char('h') => self.focus_on(self.focus.previous()),
@@ -584,21 +637,11 @@ impl State {
             Key::Char('l') | Key::Tab => self.focus_on(self.focus.next()),
             // Tab backwards, so from the preview too: `h` only leaves it.
             Key::BackTab => self.focus_on(self.focus.previous()),
-            // Three tabs, Briefs, Parked, Filed: `[` and `]` step through
-            // them and stop at the ends.
-            Key::Char('[') if self.focus == Panel::Briefs => {
-                self.tab = match self.tab {
-                    Tab::Open | Tab::Parked => Tab::Open,
-                    Tab::Filed => Tab::Parked,
-                };
-            }
-            Key::Char(']') if self.focus == Panel::Briefs => {
-                self.tab = match self.tab {
-                    Tab::Open => Tab::Parked,
-                    Tab::Parked | Tab::Filed => Tab::Filed,
-                };
-            }
-            // `0` is the preview's number in its title, as `1` `2` `3` are the
+            // The focused panel's tabs (Talks, Filed; Briefs, Parked,
+            // Filed): `[` and `]` step through them and stop at the ends.
+            Key::Char('[') => self.step_tab(-1),
+            Key::Char(']') => self.step_tab(1),
+            // `0` is the preview's number in its title, as `1` to `4` are the
             // panels': the number names a key that is there (SPEC.md, TUI).
             Key::Char('0') | Key::Enter
                 if !self.in_preview && self.cursor(self.source()).key.is_some() =>
@@ -690,8 +733,8 @@ impl State {
             // the panel. Unlike the keys it leaves the preview, as every
             // click on a panel does.
             (Mouse::Click { .. }, Some(Hit::Tab(tab))) => {
-                self.focus_on(Panel::Briefs);
-                self.tab = tab;
+                self.focus_on(tab.panel());
+                self.tabs[tab.panel() as usize] = tab;
             }
             // As `0`: only with an item under the cursor.
             (Mouse::Click { .. }, Some(Hit::Preview)) => {
@@ -749,7 +792,7 @@ impl State {
     /// after the left corner, cut before the right one, so a cut label is
     /// clickable on what is drawn of it and nothing past it. The filter text
     /// after the labels is none.
-    fn tab_at(&self, panel: Panel, area: ratatui::layout::Rect, column: u16) -> Option<Tab> {
+    fn tab_at(&self, panel: Panel, area: ratatui::layout::Rect, column: u16) -> Option<Source> {
         let width = |text: &str| u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
         let end = area.x.saturating_add(area.width.saturating_sub(1));
         let mut x = area
@@ -774,14 +817,22 @@ impl State {
     /// and the tab it shows; `None` for a panel of one tab. The view draws
     /// them and [`State::hit`] measures them, so a click and the drawing
     /// cannot disagree.
-    pub(crate) fn title_tabs(&self, panel: Panel) -> Vec<(String, Option<Tab>)> {
+    pub(crate) fn title_tabs(&self, panel: Panel) -> Vec<(String, Option<Source>)> {
         // A tab, the tab it is when the panel has tabs, and what it counts.
-        type Tabs = [(&'static str, Option<Tab>, Option<Source>)];
+        type Tabs = [(&'static str, Option<Source>, Option<Source>)];
         let tabs: &Tabs = match panel {
+            Panel::Talks => &[
+                ("Talks", Some(Source::OpenTalks), Some(Source::OpenTalks)),
+                ("Filed", Some(Source::FiledTalks), None),
+            ],
             Panel::Briefs => &[
-                ("Briefs", Some(Tab::Open), Some(Source::Open)),
-                ("Parked", Some(Tab::Parked), Some(Source::Parked)),
-                ("Filed", Some(Tab::Filed), None),
+                ("Briefs", Some(Source::OpenBriefs), Some(Source::OpenBriefs)),
+                (
+                    "Parked",
+                    Some(Source::ParkedBriefs),
+                    Some(Source::ParkedBriefs),
+                ),
+                ("Filed", Some(Source::FiledBriefs), None),
             ],
             Panel::Chores => &[("Chores", None, Some(Source::Chores))],
             Panel::Backlog => &[("Backlog", None, Some(Source::Backlog))],
@@ -832,6 +883,15 @@ impl State {
             Key::Char(c) => filter.get_or_insert_with(String::new).push(c),
             Key::Ctrl(_) | Key::Tab | Key::BackTab | Key::Up | Key::Down => {}
         }
+    }
+
+    /// `[` (`by` -1) or `]` (1): the focused panel's next tab that way,
+    /// none past the ends; nothing in a panel of one tab.
+    fn step_tab(&mut self, by: isize) {
+        let tabs = self.focus.tabs();
+        let shown = &mut self.tabs[self.focus as usize];
+        let at = tabs.iter().position(|tab| tab == shown).unwrap_or(0);
+        *shown = tabs[at.saturating_add_signed(by).min(tabs.len() - 1)];
     }
 
     fn focus_on(&mut self, panel: Panel) {
@@ -952,7 +1012,7 @@ impl State {
         let Some((source, row)) = self.cursor_item() else {
             return;
         };
-        if source != Source::Parked {
+        if source != Source::ParkedBriefs {
             return;
         }
         let brief = &self.brief(source, &row).row;
@@ -975,7 +1035,9 @@ impl State {
         let Some((source, row)) = self.cursor_item() else {
             return Vec::new();
         };
-        if source.list().is_some() {
+        // A talk is the planner's to move: `F` does nothing on one, as on a
+        // list item.
+        if source.list().is_some() || source.talks() {
             return Vec::new();
         }
         let brief = &self.brief(source, &row).row;
@@ -1012,10 +1074,7 @@ impl State {
             self.say("nothing to edit here".to_owned(), true);
             return Vec::new();
         };
-        let path = source
-            .list()
-            .is_none()
-            .then(|| self.brief(source, &row).path.clone());
+        let path = self.file_path(source, &row);
         let key = row.key.expect("the cursor is on an item");
         if self.writes.is_empty() {
             return self.edit(source, &key, path.as_ref());
@@ -1037,30 +1096,37 @@ impl State {
         // one in `briefs/done/` (lint reports it), has a key in each tab,
         // renumbered (`nth`) as one moves, and the other file is not the
         // one `e` was pressed on.
-        let sources: &[Source] = match source {
-            Source::Open | Source::Parked | Source::Filed => {
-                &[Source::Open, Source::Parked, Source::Filed]
-            }
-            Source::Chores => &[Source::Chores],
-            Source::Backlog => &[Source::Backlog],
+        // A talk by its file too, and by its id when that file is gone:
+        // filed, it moves to `talks/done/`, a path of its own, and is still
+        // the talk `e` was pressed on. The file first, so a talk on two
+        // files (lint reports it) opens the one `e` was pressed on.
+        let sources = source.panel().tabs();
+        let find = |matches: &dyn Fn(Source, &Row) -> bool| {
+            sources.iter().copied().find_map(|source| {
+                self.rows(source)
+                    .into_iter()
+                    .find(|row| row.key.is_some() && matches(source, row))
+                    .map(|row| (source, row))
+            })
         };
-        let found = sources.iter().copied().find_map(|source| {
-            self.rows(source)
-                .into_iter()
-                .find(|row| match (source.list(), path) {
-                    (None, Some(path)) => {
-                        row.key.is_some() && self.brief(source, row).path == *path
-                    }
-                    _ => row.key.as_ref() == Some(key),
-                })
-                .map(|row| (source, row))
-        });
+        let found = match path {
+            Some(path) => find(&|source, row| self.file_path(source, row).as_ref() == Some(path))
+                .or_else(|| {
+                    let BoardPath::Talk { id, .. } = path else {
+                        return None;
+                    };
+                    find(&|source, row| source.talks() && self.talk(source, row).row.id == *id)
+                }),
+            None => find(&|_, row| row.key.as_ref() == Some(key)),
+        };
         let Some((source, row)) = found else {
             self.say("the item is gone: nothing to edit".to_owned(), true);
             return Vec::new();
         };
         let path = match source.list() {
-            None => self.brief(source, &row).path.clone(),
+            None => self
+                .file_path(source, &row)
+                .expect("a brief's or a talk's row"),
             Some(kind) => {
                 let ListEntry::Item { id, .. } = self.data.list(kind)[row.at].entry else {
                     unreachable!("an item's row");
@@ -1083,10 +1149,36 @@ impl State {
 
     fn brief(&self, source: Source, row: &Row) -> &BriefItem {
         match source {
-            Source::Open => &self.data.open[row.at],
-            Source::Parked => &self.data.parked[row.at],
-            Source::Filed => &self.data.filed[row.at],
-            Source::Chores | Source::Backlog => unreachable!("a brief's row"),
+            Source::OpenBriefs => &self.data.open[row.at],
+            Source::ParkedBriefs => &self.data.parked[row.at],
+            Source::FiledBriefs => &self.data.filed[row.at],
+            Source::OpenTalks | Source::FiledTalks | Source::Chores | Source::Backlog => {
+                unreachable!("a brief's row")
+            }
+        }
+    }
+
+    fn talk(&self, source: Source, row: &Row) -> &TalkItem {
+        match source {
+            Source::OpenTalks => &self.data.talks[row.at],
+            Source::FiledTalks => &self.data.filed_talks[row.at],
+            Source::OpenBriefs
+            | Source::ParkedBriefs
+            | Source::FiledBriefs
+            | Source::Chores
+            | Source::Backlog => unreachable!("a talk's row"),
+        }
+    }
+
+    /// The file of a brief's or a talk's row, which `e` opens and follows
+    /// into another tab; `None` for a list item, found by its id.
+    fn file_path(&self, source: Source, row: &Row) -> Option<BoardPath> {
+        match source {
+            Source::OpenTalks | Source::FiledTalks => Some(self.talk(source, row).path.clone()),
+            Source::OpenBriefs | Source::ParkedBriefs | Source::FiledBriefs => {
+                Some(self.brief(source, row).path.clone())
+            }
+            Source::Chores | Source::Backlog => None,
         }
     }
 
@@ -1112,6 +1204,10 @@ impl State {
             return Vec::new();
         };
         let text = match (source.list(), line) {
+            (None, false) if source.talks() => self.talk(source, &row).row.id.to_string(),
+            (None, true) if source.talks() => {
+                String::from_utf8_lossy(&self.talk(source, &row).row.ls_line()).into_owned()
+            }
             (None, false) => self.brief(source, &row).row.number.to_string(),
             (None, true) => self.brief(source, &row).row.ls_line(),
             (Some(_), true) => row.text.clone(),
@@ -1140,6 +1236,10 @@ impl State {
             return Vec::new();
         };
         let (text, what) = match source.list() {
+            None if source.talks() => {
+                let talk = self.talk(source, &row);
+                (talk.text.clone(), talk.row.id.to_string())
+            }
             None => {
                 let brief = self.brief(source, &row);
                 (brief.text.clone(), brief.row.number.to_string())
@@ -1365,7 +1465,7 @@ impl State {
             .collect()
     }
 
-    fn areas_of(&self, rows: &[Vec<Row>; 5]) -> Areas {
+    fn areas_of(&self, rows: &[Vec<Row>; 7]) -> Areas {
         let shown = Panel::ALL.map(|panel| rows[self.source_of(panel) as usize].len());
         layout::areas(self.width, self.height, self.focus, shown)
     }
@@ -1389,15 +1489,9 @@ impl State {
         &self.cursors[source as usize]
     }
 
-    /// The list a panel shows now.
+    /// The list a panel shows now: its tab.
     pub fn source_of(&self, panel: Panel) -> Source {
-        match (panel, self.tab) {
-            (Panel::Briefs, Tab::Open) => Source::Open,
-            (Panel::Briefs, Tab::Parked) => Source::Parked,
-            (Panel::Briefs, Tab::Filed) => Source::Filed,
-            (Panel::Chores, _) => Source::Chores,
-            (Panel::Backlog, _) => Source::Backlog,
-        }
+        self.tabs[panel as usize]
     }
 
     /// The list of the focused panel: what the preview shows.
@@ -1450,10 +1544,6 @@ impl State {
         self.in_preview
     }
 
-    pub fn tab(&self) -> Tab {
-        self.tab
-    }
-
     pub fn filter(&self, panel: Panel) -> Option<&str> {
         self.filters[panel as usize].as_deref()
     }
@@ -1499,9 +1589,11 @@ fn cursor_row(cursor: &Cursor, rows: &[Row]) -> Option<usize> {
 /// Every row of a list as the data has it, before a filter.
 fn all_rows(data: &Data, source: Source) -> Vec<Row> {
     let mut rows = match source {
-        Source::Open => brief_rows(&data.open),
-        Source::Parked => brief_rows(&data.parked),
-        Source::Filed => brief_rows(&data.filed),
+        Source::OpenTalks => talk_rows(&data.talks),
+        Source::FiledTalks => talk_rows(&data.filed_talks),
+        Source::OpenBriefs => brief_rows(&data.open),
+        Source::ParkedBriefs => brief_rows(&data.parked),
+        Source::FiledBriefs => brief_rows(&data.filed),
         Source::Chores => list_rows(ListKind::Chores, data),
         Source::Backlog => list_rows(ListKind::Backlog, data),
     };
@@ -1544,8 +1636,35 @@ fn brief_rows(briefs: &[BriefItem]) -> Vec<Row> {
                 }),
                 at,
                 since: brief.started.filter(|_| in_flight),
-                status: row.shown(),
+                status: row.shown().map(RowStatus::Brief),
                 dim_from,
+            }
+        })
+        .collect()
+}
+
+/// A talk's row is its line as `board ls talks` prints it (`t7 asked
+/// <title>`); an asked one shows since when it waits on the owner, as a
+/// brief in flight shows its age.
+fn talk_rows(talks: &[TalkItem]) -> Vec<Row> {
+    talks
+        .iter()
+        .enumerate()
+        .map(|(at, talk)| {
+            let text = String::from_utf8_lossy(&talk.row.ls_line()).into_owned();
+            Row {
+                dim_from: text.len(),
+                text,
+                key: Some(ItemKey {
+                    ident: Ident::Talk(talk.row.id),
+                    nth: 0,
+                }),
+                at,
+                since: talk
+                    .row
+                    .asked
+                    .filter(|_| talk.row.status == Some(TalkStatus::Asked)),
+                status: talk.row.status.map(RowStatus::Talk),
             }
         })
         .collect()

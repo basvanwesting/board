@@ -2,15 +2,21 @@
 
 use std::collections::BTreeSet;
 
-use crate::board::{BriefRow, arrange, item_waits};
+use crate::board::{BriefRow, TalkRow, arrange, arrange_talks, item_waits};
 use crate::brief::Stamp;
 use crate::id::{BriefId, ItemId, ListKind};
 use crate::item::Row;
 use crate::project::{BoardPath, BriefFile, Place, Project, ProjectName};
+use crate::talk::TalkFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
     pub project: ProjectName,
+    /// The open talks in the order of `board ls talks`: asked first, the
+    /// longest asked first (`board::arrange_talks`).
+    pub talks: Vec<TalkItem>,
+    /// In `talks/done/`, by id from the highest.
+    pub filed_talks: Vec<TalkItem>,
     /// In the board's order: in flight first (SPEC.md, TUI).
     pub open: Vec<BriefItem>,
     /// In `briefs/parked/`, by number.
@@ -31,6 +37,26 @@ pub struct BriefItem {
     pub started: Option<Stamp>,
     /// The whole file, as the preview shows it.
     pub text: Vec<u8>,
+}
+
+/// A talk with what its row and its preview show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkItem {
+    pub row: TalkRow,
+    /// Where the file is: what `e` opens.
+    pub path: BoardPath,
+    /// The whole file, as the preview shows it.
+    pub text: Vec<u8>,
+}
+
+impl TalkItem {
+    fn of(project: &Project, file: &TalkFile) -> TalkItem {
+        TalkItem {
+            row: TalkRow::of(file),
+            path: file.path(project.name()),
+            text: file.talk.to_bytes(),
+        }
+    }
 }
 
 /// A row `ls` shows of a kind (`board::ListRow`).
@@ -89,8 +115,15 @@ impl Data {
             .iter()
             .map(|file| BriefItem::of(project, file));
         let arranged = arrange(briefs, &BTreeSet::new(), BriefItem::row_place);
+        let talks = project
+            .talks()
+            .iter()
+            .map(|file| TalkItem::of(project, file));
+        let (talks, filed_talks) = arrange_talks(talks, |talk| &talk.row);
         Data {
             project: name.clone(),
+            talks,
+            filed_talks,
             open: arranged.open,
             parked: arranged.parked,
             filed: arranged.filed,
@@ -145,6 +178,26 @@ fn list_lines(project: &Project, kind: ListKind) -> Vec<ListLine> {
 }
 
 /// The data of the state's and the view's tests, without files.
+#[cfg(test)]
+impl TalkItem {
+    /// At its path in `project`, in `talks/done/` when its status says
+    /// filed.
+    pub fn sample(project: &ProjectName, row: TalkRow, text: Vec<u8>) -> TalkItem {
+        TalkItem {
+            path: BoardPath::Talk {
+                project: project.clone(),
+                id: row.id,
+                place: match row.status {
+                    Some(crate::talk::TalkStatus::Filed) => crate::talk::TalkPlace::Done,
+                    _ => crate::talk::TalkPlace::Open,
+                },
+            },
+            row,
+            text,
+        }
+    }
+}
+
 #[cfg(test)]
 impl BriefItem {
     /// At its path in `project`, from its number and slug; filed when its
@@ -205,7 +258,7 @@ impl ListLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{ListRow, Snapshot};
+    use crate::board::{ListRow, Snapshot, TalkRow};
     use crate::item::Item;
 
     #[test]
@@ -244,5 +297,55 @@ mod tests {
                 (1, &b"id: c1\ngroup: home\n\n# one\n\nmore of c1\n"[..]),
             ]
         );
+    }
+
+    /// The talks as `ls talks` lists them, each with its file as stored and
+    /// its path: what the preview, `yy` and `e` take.
+    #[test]
+    fn the_talks_are_ls_s_with_their_files_and_paths() {
+        use crate::project::BoardPath;
+        let mut project = Project::empty(ProjectName::parse("shop").unwrap());
+        for (path, text) in [
+            ("talks/t1.md", "id: t1\nstatus: discussing\n\n# one\n"),
+            (
+                "talks/t2.md",
+                "id: t2\nstatus: asked\nasked: 2026-12-01T10:00:00Z\n\n# two\n",
+            ),
+            ("talks/done/t3.md", "id: t3\nstatus: filed\n\n# three\n"),
+        ] {
+            let Some(BoardPath::Talk { id, place, .. }) = BoardPath::parse(&format!("shop/{path}"))
+            else {
+                panic!("{path} is no talk path");
+            };
+            project.talks.push(crate::talk::TalkFile {
+                id,
+                place,
+                talk: crate::talk::Talk::parse(text.as_bytes()),
+            });
+        }
+        let data = Data::of(&project);
+        let snapshot = Snapshot::of(&project, &BTreeSet::new());
+        let lines = |talks: &[TalkItem]| -> Vec<Vec<u8>> {
+            talks.iter().map(|talk| talk.row.ls_line()).collect()
+        };
+        let want =
+            |rows: &[TalkRow]| -> Vec<Vec<u8>> { rows.iter().map(TalkRow::ls_line).collect() };
+        assert_eq!(lines(&data.talks), want(&snapshot.talks));
+        assert_eq!(lines(&data.filed_talks), want(&snapshot.filed_talks));
+        let files: Vec<(String, Vec<u8>)> = data
+            .talks
+            .iter()
+            .chain(&data.filed_talks)
+            .map(|talk| (talk.path.to_string(), talk.text.clone()))
+            .collect();
+        let stored: Vec<(String, Vec<u8>)> = ["t2", "t1", "t3"]
+            .iter()
+            .map(|id| {
+                let file = project.find_talk(id.parse().unwrap()).unwrap();
+                (file.path(project.name()).to_string(), file.talk.to_bytes())
+            })
+            .collect();
+        assert_eq!(files, stored);
+        assert_eq!(files[2].0, "shop/talks/done/t3.md");
     }
 }

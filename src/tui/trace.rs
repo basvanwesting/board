@@ -40,16 +40,20 @@
 //!   moves as `j`/`k`; either is an unrelated key first (it calls off an
 //!   edit waited for, clears a pending `g` or `y`), and does
 //!   nothing at all while the filter is typed, a question is asked, help
-//!   is open or a quit waits. A click on a tab's label in the Briefs
-//!   title (as drawn, a cut one by what is drawn of it; the filter text is
-//!   none) shows that tab as `1` and `[`/`]` would; anywhere else on a
-//!   panel it changes no tab. Where a click lands comes from the frame
+//!   is open or a quit waits. A click on a tab's label in the Talks or the
+//!   Briefs title (as drawn, a cut one by what is drawn of it; the filter
+//!   text is none) shows that tab as the panel's key and `[`/`]` would, and
+//!   leaves the other panel's tab; anywhere else on a panel it changes no
+//!   tab. Where a click lands comes from the frame
 //!   drawn before it (the panes' boxes found by their `[n]` titles and
 //!   corners, the labels read off the title row), not from the state's own
 //!   hit test;
 //! - T13 `queue --first` is sent only by `F` on the queued brief under
 //!   the cursor, alone; `F` on another brief sends nothing and says why,
-//!   on a list item nothing at all.
+//!   on a list item or a talk nothing at all;
+//! - T14 with a talk under the focused panel's cursor no key or click
+//!   writes or asks: the only write is the sync (`r`), and `e` opens the
+//!   talk's file, `y` yanks its id, `Y` its `ls` line, `yy` its file.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -61,15 +65,18 @@ use proptest::test_runner::{
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
-use super::super::data::{BriefItem, Data, ListEntry, ListLine};
+use super::super::data::{BriefItem, Data, ListEntry, ListLine, TalkItem};
 use super::super::layout::inner_height;
 use super::super::view;
 use super::*;
-use crate::board::{BriefRow, ListRow};
+use crate::board::{BriefRow, ListRow, TalkRow};
 use crate::project::ProjectName;
 
 #[derive(Debug, Clone)]
 struct Files {
+    /// Id, status (0 discussing, 1 asked, 2 filed, 3 unknown), and how
+    /// long ago it was asked, in minutes. An id given twice is one talk.
+    talks: Vec<(u32, u8, u16)>,
     /// Number, status, lines of text past the header.
     open: Vec<(u32, Option<Status>, u8)>,
     /// Number, lines: briefs in `briefs/parked/`.
@@ -109,6 +116,21 @@ enum Step {
     Edited(u8),
     Note,
     InputGone,
+    /// A click on the top border of a panel, where its title and tabs are,
+    /// at this column: on the row the layout puts it now, which moves with
+    /// the panels' heights.
+    TitleClick {
+        panel: Panel,
+        column: u16,
+    },
+    /// A click on a row inside a panel's box, this many rows below its top
+    /// border: aimed as `TitleClick` is, as a random click seldom lands on
+    /// another item than the one under the cursor.
+    RowClick {
+        panel: Panel,
+        line: u16,
+        column: u16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +159,10 @@ fn files() -> impl Strategy<Value = Files> {
         prop::collection::vec((1u32..10, 0u8..10), 0..4),
         prop::collection::vec((0u8..3, 1u32..12, 0u8..3), 0..14),
         prop::collection::vec((0u8..3, 1u32..14, 0u8..2), 0..30),
+        prop::collection::vec((1u32..10, 0u8..4, 0u16..600), 0..8),
     )
-        .prop_map(|(open, parked, filed, chores, backlog)| Files {
+        .prop_map(|(open, parked, filed, chores, backlog, talks)| Files {
+            talks,
             open,
             parked,
             filed,
@@ -161,10 +185,13 @@ fn key() -> impl Strategy<Value = Key> {
         Ctrl('d'),
         Ctrl('u'),
         Char('1'),
+        Char('1'),
         Char('2'),
         Char('2'),
         Char('3'),
         Char('3'),
+        Char('4'),
+        Char('4'),
         Char('h'),
         Char('l'),
         Tab,
@@ -235,13 +262,23 @@ fn step() -> impl Strategy<Value = Step> {
         // Anywhere, off the screen too: the sizes go up to 200 x 50.
         6 => prop_oneof![
             4 => (0u16..220, 0u16..56).prop_map(|(column, row)| Mouse::Click { column, row }),
-            // The Briefs title's row, where its tabs are: a random click
-            // over the screen rarely meets a label.
+            // The Talks title's row, where its tabs are: a random click
+            // over the screen rarely meets a label (`TitleClick` aims at
+            // the Briefs title, which has no fixed row).
             2 => (0u16..120).prop_map(|column| Mouse::Click { column, row: 0 }),
             1 => Just(Mouse::WheelUp),
             1 => Just(Mouse::WheelDown),
         ]
         .prop_map(Step::Mouse),
+        2 => (0usize..4, 1u16..6, 1u16..40).prop_map(|(panel, line, column)| Step::RowClick {
+            panel: Panel::ALL[panel],
+            line,
+            column,
+        }),
+        2 => (any::<bool>(), 0u16..60).prop_map(|(briefs, column)| Step::TitleClick {
+            panel: if briefs { Panel::Briefs } else { Panel::Talks },
+            column,
+        }),
     ]
 }
 
@@ -271,7 +308,14 @@ fn filter_typed() -> impl Strategy<Value = Vec<Step>> {
 fn asked() -> impl Strategy<Value = Vec<Step>> {
     use Key::{Char, Esc};
     (
-        prop::sample::select(vec![('2', 'd'), ('3', 'x'), ('2', 'x'), ('1', 'd')]),
+        prop::sample::select(vec![
+            ('3', 'd'),
+            ('4', 'x'),
+            ('3', 'x'),
+            ('2', 'd'),
+            ('1', 'd'),
+            ('1', 'x'),
+        ]),
         0usize..4,
         prop::sample::select(vec![
             Char('y'),
@@ -300,7 +344,7 @@ fn released() -> impl Strategy<Value = Vec<Step>> {
     )
         .prop_map(|(down, answer)| {
             // From any tab: `[` twice reaches Briefs, `]` then Parked.
-            let mut steps: Vec<Step> = ['1', '[', '[', ']'].map(|c| Step::Key(Char(c))).into();
+            let mut steps: Vec<Step> = ['2', '[', '[', ']'].map(|c| Step::Key(Char(c))).into();
             steps.extend((0..down).map(|_| Step::Key(Char('j'))));
             steps.extend([Step::Key(Char('Q')), Step::Key(answer)]);
             steps
@@ -312,25 +356,77 @@ fn released() -> impl Strategy<Value = Vec<Step>> {
 fn put_first() -> impl Strategy<Value = Vec<Step>> {
     use Key::Char;
     (0usize..5).prop_map(|down| {
-        let mut steps: Vec<Step> = ['1', '[', '['].map(|c| Step::Key(Char(c))).into();
+        let mut steps: Vec<Step> = ['2', '[', '['].map(|c| Step::Key(Char(c))).into();
         steps.extend((0..down).map(|_| Step::Key(Char('j'))));
         steps.push(Step::Key(Char('F')));
         steps
     })
 }
 
-/// A click on the Briefs title of a narrow screen, where its last labels
-/// are cut, from the first tab: random clicks seldom meet a cut label.
+/// A click on the Briefs or the Talks title of a narrow screen, where its
+/// last labels are cut, from the first tab: random clicks seldom meet a
+/// cut label.
 fn cut_tab_click() -> impl Strategy<Value = Vec<Step>> {
-    (60u16..80, 20u16..40, 0u16..40).prop_map(|(width, height, column)| {
+    (60u16..80, 20u16..40, 0u16..40, any::<bool>()).prop_map(|(width, height, column, briefs)| {
+        let panel = if briefs { Panel::Briefs } else { Panel::Talks };
+        let key = panel.key().chars().next().expect("a key");
         vec![
             Step::Resize(width, height),
-            Step::Key(Key::Char('1')),
+            Step::Key(Key::Char(key)),
             Step::Key(Key::Char('[')),
             Step::Key(Key::Char('[')),
-            Step::Mouse(Mouse::Click { column, row: 0 }),
+            Step::TitleClick { panel, column },
         ]
     })
+}
+
+/// The Talks pane, its Filed tab and back, at times with the keys that
+/// write elsewhere (`d`, `x`, `F`, `Q`, an answer) and the ones that act on
+/// a talk (`e`, `y`, `Y`, `yy`): random keys seldom focus Talks and then
+/// press one with a talk under the cursor.
+/// The Briefs pane's Filed tab, and down it: random keys seldom focus
+/// Briefs and then step two tabs on.
+fn filed_briefs() -> impl Strategy<Value = Vec<Step>> {
+    use Key::Char;
+    (0usize..3, any::<bool>()).prop_map(|(down, yank)| {
+        let mut steps: Vec<Step> = ['2', ']', ']'].map(|c| Step::Key(Char(c))).into();
+        steps.extend((0..down).map(|_| Step::Key(Char('j'))));
+        if yank {
+            steps.push(Step::Key(Char('y')));
+        }
+        steps
+    })
+}
+
+fn talked() -> impl Strategy<Value = Vec<Step>> {
+    use Key::Char;
+    (
+        any::<bool>(),
+        0usize..3,
+        prop::collection::vec(
+            prop::sample::select(vec![
+                vec![Char('d'), Char('y')],
+                vec![Char('x'), Char('y')],
+                vec![Char('F')],
+                vec![Char('Q'), Char('y')],
+                vec![Char('e')],
+                vec![Char('y'), Char('y')],
+                vec![Char('Y')],
+                vec![Char('y')],
+                vec![Char('r')],
+            ]),
+            1..3,
+        ),
+    )
+        .prop_map(|(filed, down, presses)| {
+            let mut steps = vec![Step::Key(Char('1')), Step::Key(Char('['))];
+            if filed {
+                steps.push(Step::Key(Char(']')));
+            }
+            steps.extend((0..down).map(|_| Step::Key(Char('j'))));
+            steps.extend(presses.into_iter().flatten().map(Step::Key));
+            steps
+        })
 }
 
 /// `e` while a write is out: the editor waits for its answer and the load
@@ -338,7 +434,7 @@ fn cut_tab_click() -> impl Strategy<Value = Vec<Step>> {
 /// three in that order.
 fn edit_waits() -> impl Strategy<Value = Vec<Step>> {
     (
-        prop::sample::select(vec!['1', '2', '3']),
+        prop::sample::select(vec!['1', '2', '3', '4']),
         0usize..4,
         any::<bool>(),
         Just(Step::LoadSame),
@@ -363,7 +459,7 @@ fn edit_waits() -> impl Strategy<Value = Vec<Step>> {
 fn previewed() -> impl Strategy<Value = Vec<Step>> {
     use Key::{Char, Ctrl, Enter, Esc};
     (
-        prop::sample::select(vec!['1', '2', '3']),
+        prop::sample::select(vec!['1', '2', '3', '4']),
         prop::collection::vec(
             prop::sample::select(vec![Char('j'), Ctrl('d'), Char('G'), Char('k')]),
             0..4,
@@ -385,7 +481,7 @@ fn previewed() -> impl Strategy<Value = Vec<Step>> {
 /// another with nothing between.
 fn yanked_whole() -> impl Strategy<Value = Vec<Step>> {
     use Key::Char;
-    (prop::sample::select(vec!['1', '2', '3']), 0usize..4).prop_map(|(panel, down)| {
+    (prop::sample::select(vec!['1', '2', '3', '4']), 0usize..4).prop_map(|(panel, down)| {
         let mut steps = vec![Step::Key(Char(panel))];
         steps.extend((0..down).map(|_| Step::Key(Char('j'))));
         steps.extend([Step::Key(Char('y')), Step::Key(Char('y'))]);
@@ -404,6 +500,8 @@ fn trace() -> impl Strategy<Value = (Files, Vec<Step>)> {
         1 => edit_waits(),
         1 => previewed(),
         1 => yanked_whole(),
+        2 => talked(),
+        1 => filed_briefs(),
     ];
     (
         files(),
@@ -447,8 +545,33 @@ fn data(files: &Files) -> Data {
             text.into_bytes(),
         )
     };
+    let talks = unique(&files.talks, |(id, _, _)| *id)
+        .into_iter()
+        .map(|(id, status, ago)| {
+            let status = match status {
+                0 => Some(TalkStatus::Discussing),
+                1 => Some(TalkStatus::Asked),
+                2 => Some(TalkStatus::Filed),
+                _ => None,
+            };
+            let row = TalkRow {
+                id: TalkId::new(id).expect("an id past 0"),
+                status,
+                title: format!("talk {id} ü").into_bytes(),
+                asked: (status == Some(TalkStatus::Asked))
+                    .then(|| stamp(1_000_000 - u64::from(ago) * 60)),
+            };
+            let text = format!(
+                "id: t{id}\nstatus: {}\n\n# talk {id} ü\n\n## Talk\n\n### x owner\n\nwords\n",
+                row.status_word()
+            );
+            TalkItem::sample(&shop(), row, text.into_bytes())
+        });
+    let (talks, filed_talks) = crate::board::arrange_talks(talks, |talk| &talk.row);
     Data {
         project: shop(),
+        talks,
+        filed_talks,
         open: files
             .open
             .iter()
@@ -624,6 +747,23 @@ struct Depth {
     first_refused: u32,
     /// A parked brief released by `y` to the question `Q` asked.
     released: u32,
+    /// A state focused on the Talks tab with a talk under the cursor, and
+    /// on its Filed tab with one.
+    on_talk: u32,
+    on_filed_talk: u32,
+    /// A click on a label of the Talks title that showed another tab.
+    talk_tab_clicked: u32,
+    /// A key or click with a talk under the cursor of the focused panel:
+    /// none of them writes.
+    on_talk_no_write: u32,
+    /// `e` on a talk, its file opened; `y`, `Y`, `yy` on one.
+    talk_edits: u32,
+    talk_yanks: u32,
+    /// `d`, `x`, `F` or `Q` pressed with a talk under the cursor: what T14
+    /// is about, apart from the keys that read.
+    write_key_on_talk: u32,
+    /// An edit waited for on a talk, opened on its file once filed.
+    talk_followed: u32,
 }
 
 impl Depth {
@@ -677,7 +817,15 @@ impl Depth {
             upper_jk,
             firsts,
             first_refused,
-            released
+            released,
+            on_talk,
+            on_filed_talk,
+            talk_tab_clicked,
+            on_talk_no_write,
+            talk_edits,
+            talk_yanks,
+            write_key_on_talk,
+            talk_followed
         );
     }
 }
@@ -800,11 +948,23 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
             }
             Step::Note => Event::Note("waiting for lock".to_owned()),
             Step::InputGone => Event::InputGone,
+            Step::TitleClick { panel, column } => Event::Mouse(Mouse::Click {
+                column: *column,
+                row: state.areas().panel(*panel).y,
+            }),
+            Step::RowClick {
+                panel,
+                line,
+                column,
+            } => Event::Mouse(Mouse::Click {
+                column: *column,
+                row: state.areas().panel(*panel).y.saturating_add(*line),
+            }),
         };
         let before = state.clone();
         let (after, commands) = state.step(event.clone());
         if matches!(event, Event::Unpushed(_))
-            && before.items(Source::Open) != after.items(Source::Open)
+            && before.items(Source::OpenBriefs) != after.items(Source::OpenBriefs)
         {
             depth.relabelled += 1;
         }
@@ -837,6 +997,11 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
                 .map(|briefs| briefs.iter().map(|brief| brief.row.ls_line()).collect())
         };
         prop_assert_eq!(tabs(&state.data), tabs(&want));
+        let talks = |data: &Data| -> [Vec<Vec<u8>>; 2] {
+            [&data.talks, &data.filed_talks]
+                .map(|talks| talks.iter().map(|talk| talk.row.ls_line()).collect())
+        };
+        prop_assert_eq!(talks(&state.data), talks(&want));
     }
     Ok(depth)
 }
@@ -891,8 +1056,21 @@ fn check(state: &State, depth: &mut Depth) -> Result<(), TestCaseError> {
         depth.preview_scrolled += 1;
     }
     prop_assert!(!state.in_preview || state.preview.shown.is_some());
-    if state.tab == Tab::Filed && state.cursor(Source::Filed).key.is_some() {
+    if state.source_of(Panel::Briefs) == Source::FiledBriefs
+        && state.cursor(Source::FiledBriefs).key.is_some()
+    {
         depth.filed_tab += 1;
+    }
+    if state.focus == Panel::Talks {
+        match state.source() {
+            Source::OpenTalks if state.cursor(Source::OpenTalks).key.is_some() => {
+                depth.on_talk += 1;
+            }
+            Source::FiledTalks if state.cursor(Source::FiledTalks).key.is_some() => {
+                depth.on_filed_talk += 1;
+            }
+            _ => {}
+        }
     }
     // A question waits alone.
     if state.question.is_some() {
@@ -931,7 +1109,7 @@ fn landing(before: &State, key: Key, at: usize, items: usize) -> usize {
 /// The parts of the state Esc may not touch but the one it is for.
 fn untouched(state: &State) -> impl PartialEq + std::fmt::Debug {
     (
-        (state.focus, state.in_preview, state.tab, state.help),
+        (state.focus, state.in_preview, state.tabs, state.help),
         (state.filters.clone(), state.typing, state.question.clone()),
         (state.width, state.height, state.now),
         (
@@ -958,6 +1136,20 @@ fn cli_id(kind: ListKind, row: &Row) -> Option<u32> {
     match crate::list::parse_line(kind, format!("- {}", row.text).as_bytes()) {
         crate::list::Entry::Item { id, .. } => id,
         _ => None,
+    }
+}
+
+/// The file a brief's or a talk's row is of, read off the data by the row;
+/// `None` for a list item, which the editor finds by its id.
+fn file_of(state: &State, source: Source, row: &Row) -> Option<BoardPath> {
+    let data = &state.data;
+    match source {
+        Source::OpenTalks => Some(data.talks[row.at].path.clone()),
+        Source::FiledTalks => Some(data.filed_talks[row.at].path.clone()),
+        Source::OpenBriefs => Some(data.open[row.at].path.clone()),
+        Source::ParkedBriefs => Some(data.parked[row.at].path.clone()),
+        Source::FiledBriefs => Some(data.filed[row.at].path.clone()),
+        Source::Chores | Source::Backlog => None,
     }
 }
 
@@ -1147,6 +1339,12 @@ fn judge(
             }
             Command::Yank(text) => {
                 prop_assert!(pressed('y') || pressed('Y'), "yank after {event:?}");
+                if before
+                    .cursor_item()
+                    .is_some_and(|(source, _)| source.talks())
+                {
+                    depth.talk_yanks += 1;
+                }
                 // `yy`: the whole item, its file; the trace's stand-in file
                 // is the line, without what it waits on. From the row, not
                 // from the data the state reads, so a stale `row.at` shows.
@@ -1156,6 +1354,9 @@ fn judge(
                 {
                     let want = match source.list() {
                         Some(_) => format!("{}\n", &row.text[..row.dim_from]),
+                        None if source.talks() => {
+                            String::from_utf8_lossy(&before.talk(source, &row).text).into_owned()
+                        }
                         None => {
                             String::from_utf8_lossy(&before.brief(source, &row).text).into_owned()
                         }
@@ -1172,12 +1373,49 @@ fn judge(
                     prop_assert!(row.text.starts_with(&format!("{text} ")), "{:?}", row);
                 } else if pressed('y')
                     && let Some((source, row)) = before.cursor_item()
+                    && source.talks()
+                {
+                    // A talk's id, as the CLI spells it.
+                    prop_assert_eq!(text, &before.talk(source, &row).row.id.to_string());
+                    prop_assert!(row.text.starts_with(&format!("{text} ")), "{:?}", row);
+                } else if pressed('y')
+                    && let Some((source, row)) = before.cursor_item()
                 {
                     // A brief's id: its number.
                     prop_assert_eq!(text, &before.brief(source, &row).row.number.to_string());
+                } else if pressed('Y')
+                    && let Some((source, row)) = before.cursor_item()
+                    && source.talks()
+                {
+                    // Its line as `board ls talks` prints it, without the age.
+                    let line = before.talk(source, &row).row.ls_line();
+                    prop_assert_eq!(text.as_bytes(), line.as_slice());
                 }
                 depth.yanks += 1;
             }
+        }
+    }
+    // No key or click writes a talk: with one under the focused panel's
+    // cursor, the only write is the sync (`r`), and yank, edit and quit
+    // are no writes. A question waiting was asked about another row.
+    if matches!(event, Event::Key(_) | Event::Mouse(_))
+        && before.question.is_none()
+        && before
+            .cursor_item()
+            .is_some_and(|(source, _)| source.talks())
+    {
+        for command in commands {
+            if let Command::Run(action) = command {
+                prop_assert_eq!(action, &Action::Sync, "a write on a talk after {:?}", event);
+            }
+        }
+        prop_assert!(
+            after.question.is_none(),
+            "a question on a talk after {event:?}"
+        );
+        depth.on_talk_no_write += 1;
+        if matches!(key, Some(Key::Char('d' | 'x' | 'F' | 'Q'))) && plain {
+            depth.write_key_on_talk += 1;
         }
     }
     match event {
@@ -1354,7 +1592,7 @@ fn judge(
             // `Q`, on a brief of the Parked tab, by its number.
             Action::Queue(id) => {
                 prop_assert!(pressed('Q'), "asked {question:?} after {event:?}");
-                prop_assert_eq!(source, Source::Parked);
+                prop_assert_eq!(source, Source::ParkedBriefs);
                 prop_assert_eq!(before.brief(source, &row).row.number, id);
             }
             Action::First(_) | Action::Sync => panic!("asked {question:?}"),
@@ -1373,10 +1611,9 @@ fn judge(
         .collect();
     if pressed('F') {
         let under = before.cursor_item();
+        // A brief's row; a talk's, as a list item's, takes no `F`.
         let queued = under.as_ref().and_then(|(source, row)| {
-            source
-                .list()
-                .is_none()
+            (source.list().is_none() && !source.talks())
                 .then(|| before.brief(*source, row).row.clone())
         });
         match queued {
@@ -1446,16 +1683,20 @@ fn judge(
         && after.writes.is_empty()
     {
         let there = match path {
-            // A brief: its file, in either tab (an unpushed one moves to
-            // Filed when pushed), never another file with its number.
-            Some(path) => [Source::Open, Source::Parked, Source::Filed]
-                .into_iter()
-                .any(|source| {
-                    after
-                        .rows(source)
-                        .iter()
-                        .any(|row| row.key.is_some() && after.brief(source, row).path == *path)
-                }),
+            // A brief: its file, in any tab (an unpushed one moves to Filed
+            // when pushed), never another file with its number. A talk: by
+            // its id, as filing moves its file to `talks/done/`.
+            Some(path) => source.panel().tabs().iter().any(|source| {
+                after.rows(*source).iter().any(|row| {
+                    row.key.is_some()
+                        && file_of(after, *source, row).is_some_and(|file| match (path, &file) {
+                            (BoardPath::Talk { id, .. }, BoardPath::Talk { id: other, .. }) => {
+                                id == other
+                            }
+                            _ => *path == file,
+                        })
+                })
+            }),
             None => followed(*source, after, item).is_some_and(|found| {
                 after
                     .rows(*source)
@@ -1477,12 +1718,8 @@ fn judge(
         prop_assert!(pressed('e'), "{:?} kept the wait for {:?}", key, item);
         let (on, row) = before.cursor_item().expect("e on an item");
         prop_assert_eq!((on, row.key.as_ref()), (*source, Some(item)));
-        // The file of the brief it was pressed on.
-        let file = on
-            .list()
-            .is_none()
-            .then(|| before.brief(on, &row).path.clone());
-        prop_assert_eq!(path, &file);
+        // The file of the brief or talk it was pressed on.
+        prop_assert_eq!(path, &file_of(before, on, &row));
     }
     if acts {
         prop_assert!(after.edit_wanted.is_none(), "{event:?} kept the wait");
@@ -1501,10 +1738,7 @@ fn judge(
             );
             let (source, item, file) = if pressed('e') {
                 let (source, row) = before.cursor_item().expect("e on an item");
-                let file = source
-                    .list()
-                    .is_none()
-                    .then(|| before.brief(source, &row).path.clone());
+                let file = file_of(before, source, &row);
                 (source, row.key.expect("an item"), file)
             } else {
                 depth.edits_waited += 1;
@@ -1513,8 +1747,30 @@ fn judge(
             prop_assert_eq!(*line, None);
             match (source.list(), file) {
                 // The file `e` was pressed on.
-                (None, Some(file)) => prop_assert_eq!(path, &file),
-                (None, None) => prop_assert!(false, "a brief's edit without its file"),
+                // The file `e` was pressed on; a talk's where filing moved
+                // it, the one talk of that id there.
+                (None, Some(file)) => {
+                    // Its own file while that is there.
+                    let there = source.panel().tabs().iter().any(|source| {
+                        after.rows(*source).iter().any(|row| {
+                            row.key.is_some()
+                                && file_of(after, *source, row).as_ref() == Some(&file)
+                        })
+                    });
+                    if let (BoardPath::Talk { id, .. }, BoardPath::Talk { id: was, .. }) =
+                        (path, &file)
+                        && !there
+                    {
+                        prop_assert_eq!(id, was);
+                        depth.talk_followed += 1;
+                    } else {
+                        prop_assert_eq!(path, &file);
+                    }
+                    if source.talks() {
+                        depth.talk_edits += 1;
+                    }
+                }
+                (None, None) => prop_assert!(false, "a brief's or talk's edit without its file"),
                 // The item's own file, by the id on its row.
                 (Some(kind), _) => {
                     let row = after
@@ -1541,9 +1797,12 @@ fn judge(
                 // As `1` and the `[`/`]` presses to it, from the same state,
                 // but for the messages: the keys clear a note of an edit
                 // called off with their second press.
-                let mut keys = before.clone().step(Event::Key(Key::Char('1'))).0;
-                while keys.tab != *tab {
-                    let step = if (keys.tab as usize) < (*tab as usize) {
+                let panel = tab.panel();
+                let jump = panel.key().chars().next().expect("a key");
+                let mut keys = before.clone().step(Event::Key(Key::Char(jump))).0;
+                let at = |source: Source| panel.tabs().iter().position(|t| *t == source);
+                while keys.source_of(panel) != *tab {
+                    let step = if at(keys.source_of(panel)) < at(*tab) {
                         ']'
                     } else {
                         '['
@@ -1554,17 +1813,21 @@ fn judge(
                 prop_assert_eq!(untouched(after), untouched(&keys));
                 prop_assert_eq!(&after.cursors, &keys.cursors);
                 prop_assert_eq!(after.preview.scroll, keys.preview.scroll);
-                if before.tab != *tab {
-                    if *cut {
-                        depth.tab_clicked_cut += 1;
-                    } else {
-                        depth.tab_clicked += 1;
+                // Only the clicked panel's tab: the other panel's stays.
+                for other in Panel::ALL.into_iter().filter(|other| *other != panel) {
+                    prop_assert_eq!(after.source_of(other), before.source_of(other));
+                }
+                if before.source_of(panel) != *tab {
+                    match (panel, *cut) {
+                        (Panel::Talks, _) => depth.talk_tab_clicked += 1,
+                        (_, true) => depth.tab_clicked_cut += 1,
+                        (_, false) => depth.tab_clicked += 1,
                     }
                 }
             }
             Drawn::Panel(panel, _) => {
                 prop_assert_eq!((after.focus, after.in_preview), (*panel, false));
-                prop_assert_eq!(after.tab, before.tab);
+                prop_assert_eq!(after.tabs, before.tabs);
                 if *panel != before.focus || before.in_preview {
                     depth.click_focused += 1;
                 }
@@ -1603,9 +1866,10 @@ fn judge(
 enum Drawn {
     /// A list panel's box, and the item on the row clicked inside it.
     Panel(Panel, Option<ItemKey>),
-    /// A tab's label in the Briefs title, and whether it is cut.
+    /// A tab's label in the Talks or the Briefs title, and whether it is
+    /// cut.
     Tab {
-        tab: Tab,
+        tab: Source,
         cut: bool,
     },
     Preview,
@@ -1648,27 +1912,41 @@ fn drawn_hit(state: &State, column: u16, row: u16) -> Drawn {
         }
         None
     };
-    let boxes = ['1', '2', '3', '0'].map(find);
-    // The Briefs title's labels, read off its top border: after `╭─[1]─`,
-    // up to the run of `─` before the corner or to the filter's `  /`,
-    // parted by ` - `; each the whole label or a prefix of it, which a cut
-    // title leaves.
-    if let Some((left, top, right, _)) = boxes[0]
-        && row == top
-        && column > left
-        && column < right
-    {
+    let boxes = ['1', '2', '3', '4', '0'].map(find);
+    // The labels of a title with tabs (Talks, Briefs), read off its top
+    // border: after `╭─[n]─`, up to the run of `─` before the corner or to
+    // the filter's `  /`, parted by ` - `; each the whole label or a prefix
+    // of it, which a cut title leaves.
+    let titled: [(usize, &[(Source, &str)]); 2] = [
+        (
+            0,
+            &[
+                (Source::OpenTalks, "Talks ("),
+                (Source::FiledTalks, "Filed"),
+            ],
+        ),
+        (
+            1,
+            &[
+                (Source::OpenBriefs, "Briefs ("),
+                (Source::ParkedBriefs, "Parked ("),
+                (Source::FiledBriefs, "Filed"),
+            ],
+        ),
+    ];
+    for (at, labels) in titled {
+        let Some((left, top, right, _)) = boxes[at] else {
+            continue;
+        };
+        if row != top || column <= left || column >= right {
+            continue;
+        }
         let cells: Vec<String> = (left + 6..right).map(|x| cell(x, top)).collect();
         let mut text: String = cells.concat();
         if let Some(filter) = text.find("  /") {
             text.truncate(filter);
         }
         let text = text.trim_end_matches('─');
-        let labels = [
-            (Tab::Open, "Briefs ("),
-            (Tab::Parked, "Parked ("),
-            (Tab::Filed, "Filed"),
-        ];
         let mut x = left + 6;
         for (at, part) in text.split(" - ").enumerate() {
             let width = u16::try_from(part.chars().count()).unwrap();
@@ -1711,7 +1989,7 @@ fn drawn_hit(state: &State, column: u16, row: u16) -> Drawn {
             return Drawn::Panel(panel, item);
         }
     }
-    match boxes[3] {
+    match boxes[4] {
         Some(found) if inside(found) => Drawn::Preview,
         _ if boxes.iter().all(Option::is_some) => Drawn::Nothing,
         _ => Drawn::Unknown,
@@ -1814,6 +2092,13 @@ fn the_traces_get_deep() {
         ("firsts", depth.firsts > 0),
         ("first_refused", depth.first_refused > 0),
         ("released", depth.released > 0),
+        ("on_talk", depth.on_talk > 0),
+        ("on_filed_talk", depth.on_filed_talk > 0),
+        ("talk_tab_clicked", depth.talk_tab_clicked > 0),
+        ("on_talk_no_write", depth.on_talk_no_write > 0),
+        ("talk_edits", depth.talk_edits > 0),
+        ("talk_yanks", depth.talk_yanks > 0),
+        ("write_key_on_talk", depth.write_key_on_talk > 0),
     ];
     let missed: Vec<&str> = reached
         .iter()
@@ -1827,6 +2112,7 @@ fn the_traces_get_deep() {
 fn focus_along(keys: &[Key]) -> Vec<(Panel, bool)> {
     focus_along_in(
         &Files {
+            talks: Vec::new(),
             open: vec![(1, None, 1)],
             parked: Vec::new(),
             filed: Vec::new(),
@@ -1850,8 +2136,9 @@ fn focus_along_in(files: &Files, keys: &[Key]) -> Vec<(Panel, bool)> {
 #[test]
 fn shift_tab_walks_the_panels_backwards() {
     assert_eq!(
-        focus_along(&[Key::BackTab, Key::BackTab, Key::BackTab]),
+        focus_along(&[Key::BackTab, Key::BackTab, Key::BackTab, Key::BackTab]),
         [
+            (Panel::Talks, false),
             (Panel::Backlog, false),
             (Panel::Chores, false),
             (Panel::Briefs, false),
@@ -1864,7 +2151,7 @@ fn shift_tab_walks_the_panels_backwards() {
 #[test]
 fn shift_tab_leaves_the_preview_for_the_previous_panel() {
     assert_eq!(
-        focus_along(&[Key::Char('2'), Key::Enter, Key::BackTab]),
+        focus_along(&[Key::Char('3'), Key::Enter, Key::BackTab]),
         [
             (Panel::Chores, false),
             (Panel::Chores, true),
@@ -1879,7 +2166,7 @@ fn shift_tab_leaves_the_preview_for_the_previous_panel() {
 fn zero_enters_the_preview_from_each_panel() {
     use Key::Char;
     assert_eq!(
-        focus_along(&[Char('0'), Char('2'), Char('0'), Char('3'), Char('0')]),
+        focus_along(&[Char('0'), Char('3'), Char('0'), Char('4'), Char('0')]),
         [
             (Panel::Briefs, true),
             (Panel::Chores, false),
@@ -1896,6 +2183,7 @@ fn zero_enters_the_preview_from_each_panel() {
 fn zero_needs_an_item_and_does_nothing_in_the_preview() {
     use Key::Char;
     let files = Files {
+        talks: Vec::new(),
         open: vec![(1, None, 1)],
         parked: Vec::new(),
         filed: Vec::new(),
@@ -1903,7 +2191,7 @@ fn zero_needs_an_item_and_does_nothing_in_the_preview() {
         backlog: Vec::new(),
     };
     assert_eq!(
-        focus_along_in(&files, &[Char('2'), Char('0'), Char('3'), Char('0')]),
+        focus_along_in(&files, &[Char('3'), Char('0'), Char('4'), Char('0')]),
         [
             (Panel::Chores, false),
             (Panel::Chores, false),
@@ -1921,6 +2209,7 @@ fn zero_needs_an_item_and_does_nothing_in_the_preview() {
 #[test]
 fn zero_typed_into_a_filter_is_filter_text() {
     let files = Files {
+        talks: Vec::new(),
         open: vec![(1, None, 1)],
         parked: Vec::new(),
         filed: Vec::new(),
@@ -1939,6 +2228,7 @@ fn zero_typed_into_a_filter_is_filter_text() {
 /// and c2 without a check.
 fn yanks_along(keys: &[Key]) -> Vec<Vec<String>> {
     let files = Files {
+        talks: Vec::new(),
         open: vec![(1, Some(Status::Queued), 0)],
         parked: Vec::new(),
         filed: Vec::new(),
@@ -1991,7 +2281,7 @@ fn yy_yanks_the_whole_item_and_y_still_the_id() {
     // A chore: its id, then what `show` prints.
     assert_eq!(
         yanks_along(&[
-            Char('2'),
+            Char('3'),
             Char('y'),
             Char('y'),
             Char('j'),
@@ -2017,6 +2307,7 @@ fn yy_yanks_the_whole_item_and_y_still_the_id() {
 fn a_waited_edit_of_a_filed_brief_does_not_open_its_namesake() {
     use Key::Char;
     let files = Files {
+        talks: Vec::new(),
         open: vec![(1, Some(Status::Queued), 0)],
         parked: Vec::new(),
         filed: vec![(1, 0)],
@@ -2025,20 +2316,22 @@ fn a_waited_edit_of_a_filed_brief_does_not_open_its_namesake() {
     };
     let key = |c| Step::Key(Char(c));
     let mut steps = vec![
-        key('1'),
+        key('2'),
         key('r'),
         key('e'),
         Step::Wrote(false),
         Step::LoadSame,
         Step::Edited(0),
     ];
-    steps.extend(['2', 'j', '3', 'l', '[', '1', 'r', 'e'].map(key));
+    // `l` from Backlog wraps to Talks, then to Briefs.
+    steps.extend(['3', 'j', '4', 'l', 'l', '[', '2', 'r', 'e'].map(key));
     steps.extend([
         Step::Wrote(false),
         Step::LoadSame,
         Step::Edited(0),
         Step::Wrote(false),
         Step::Load(Files {
+            talks: Vec::new(),
             open: vec![(1, Some(Status::Draft), 0)],
             parked: Vec::new(),
             filed: Vec::new(),
@@ -2058,6 +2351,7 @@ fn a_waited_edit_of_a_filed_brief_does_not_open_its_namesake() {
 fn a_waited_edit_follows_its_brief_s_file_into_the_other_tab() {
     use Key::Char;
     let files = Files {
+        talks: Vec::new(),
         open: vec![(1, Some(Status::Started), 0)],
         parked: Vec::new(),
         filed: vec![(1, 0)],
@@ -2066,7 +2360,7 @@ fn a_waited_edit_follows_its_brief_s_file_into_the_other_tab() {
     };
     let steps = [
         Step::Unpushed(Some(vec![1])),
-        Step::Key(Char('1')),
+        Step::Key(Char('2')),
         Step::Key(Char('j')),
         Step::Key(Char('r')),
         Step::Key(Char('e')),
@@ -2088,6 +2382,7 @@ fn a_waited_edit_follows_its_brief_s_file_into_the_other_tab() {
 #[test]
 fn a_click_below_a_box_cut_to_one_row_is_the_next_box_s() {
     let empty = Files {
+        talks: Vec::new(),
         open: Vec::new(),
         parked: Vec::new(),
         filed: Vec::new(),
@@ -2097,6 +2392,7 @@ fn a_click_below_a_box_cut_to_one_row_is_the_next_box_s() {
     let steps = [
         Step::Resize(20, 8),
         Step::Load(Files {
+            talks: Vec::new(),
             chores: vec![(0, 1, 0)],
             backlog: vec![(0, 1, 0)],
             ..empty.clone()
@@ -2109,4 +2405,39 @@ fn a_click_below_a_box_cut_to_one_row_is_the_next_box_s() {
     };
     // Judged, from Briefs to Chores: not left unknown.
     assert_eq!(depth.click_focused, 1, "{depth:?}");
+}
+
+/// `e` on an open talk while a write is out; the planner files it
+/// meanwhile, so the load after the write has it in `talks/done/`. The
+/// editor opens on that file: the talk `e` was pressed on, by its id.
+#[test]
+fn a_waited_edit_follows_its_talk_into_filed() {
+    use Key::Char;
+    let files = Files {
+        talks: vec![(7, 1, 30)],
+        open: Vec::new(),
+        parked: Vec::new(),
+        filed: Vec::new(),
+        chores: Vec::new(),
+        backlog: Vec::new(),
+    };
+    let steps = [
+        Step::Key(Char('1')),
+        Step::Key(Char('r')),
+        Step::Key(Char('e')),
+        Step::Wrote(true),
+        Step::Load(Files {
+            talks: vec![(7, 2, 0)],
+            ..files.clone()
+        }),
+    ];
+    let depth = match run_trace(&files, &steps) {
+        Ok(depth) => depth,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(
+        (depth.edits_waited, depth.talk_followed),
+        (1, 1),
+        "{depth:?}"
+    );
 }

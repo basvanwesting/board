@@ -911,7 +911,7 @@ pub struct TalkRow {
 }
 
 impl TalkRow {
-    fn of(file: &TalkFile) -> TalkRow {
+    pub(crate) fn of(file: &TalkFile) -> TalkRow {
         TalkRow {
             id: file.id,
             status: file.status().ok(),
@@ -1018,6 +1018,22 @@ pub(crate) fn arrange<T>(
     }
 }
 
+/// Splits the talks into the open ones, in the order of
+/// [`TalkRow::order`], and the filed ones, by id from the highest, as filed
+/// briefs go by number. One order for `ls` and the TUI, which hold a talk as
+/// a row or as an item: `row` gives an item's row.
+pub(crate) fn arrange_talks<T>(
+    talks: impl IntoIterator<Item = T>,
+    row: impl Fn(&T) -> &TalkRow,
+) -> (Vec<T>, Vec<T>) {
+    let (mut open, mut filed): (Vec<T>, Vec<T>) = talks
+        .into_iter()
+        .partition(|talk| row(talk).status != Some(TalkStatus::Filed));
+    open.sort_by_key(|talk| row(talk).order());
+    filed.sort_by_key(|talk| std::cmp::Reverse(row(talk).id));
+    (open, filed)
+}
+
 /// The briefs as [`arrange`] splits them.
 pub(crate) struct Arranged<T> {
     pub(crate) open: Vec<T>,
@@ -1034,13 +1050,8 @@ impl Snapshot {
         let arranged = arrange(rows, unpushed, |(row, place)| (row, *place));
         let rows =
             |briefs: Vec<(BriefRow, Place)>| briefs.into_iter().map(|(row, _)| row).collect();
-        let (mut talks, mut filed_talks): (Vec<TalkRow>, Vec<TalkRow>) = project
-            .talks()
-            .iter()
-            .map(TalkRow::of)
-            .partition(|row| row.status != Some(TalkStatus::Filed));
-        talks.sort_by_key(TalkRow::order);
-        filed_talks.sort_by_key(|row| std::cmp::Reverse(row.id));
+        let (talks, filed_talks) =
+            arrange_talks(project.talks().iter().map(TalkRow::of), |row| row);
         Snapshot {
             project: project.name().clone(),
             talks,
