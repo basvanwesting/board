@@ -306,8 +306,8 @@ pub(crate) struct Row {
 
 impl Row {
     /// The id the row starts with, as the screen spells it (`128`, `c12`):
-    /// from the item's key, so a heading or an item without an id has none,
-    /// whatever its text looks like.
+    /// from the item's key, so a heading has none, whatever its text looks
+    /// like.
     pub fn id_text(&self, source: Source) -> Option<String> {
         match &self.key.as_ref()?.ident {
             Ident::Brief(number, _) => Some(number.to_string()),
@@ -985,23 +985,23 @@ impl State {
             self.say(wrong.to_owned(), true);
             return;
         }
-        let action = row
+        // Cannot fail: the cursor finds its row by key (`cursor_row`), so a
+        // heading, the one row without one, is never under it; and a list
+        // item's id is its file's name, read by `ListKind::parse_id`, which
+        // takes no 0.
+        let id = row
             .key
             .as_ref()
             .and_then(ItemKey::id)
-            .and_then(|id| match kind {
-                ListKind::Chores => ChoreId::new(id).map(Action::Done),
-                ListKind::Backlog => BacklogId::new(id).map(Action::Drop),
-            });
-        match action {
-            Some(action) => {
-                self.question = Some(Question {
-                    action,
-                    text: row.text,
-                });
-            }
-            None => self.no_id(&row),
-        }
+            .expect("a list item's row has an id");
+        let action = match kind {
+            ListKind::Chores => Action::Done(ChoreId::new(id).expect("an item's id is past 0")),
+            ListKind::Backlog => Action::Drop(BacklogId::new(id).expect("an item's id is past 0")),
+        };
+        self.question = Some(Question {
+            action,
+            text: row.text,
+        });
     }
 
     /// `Q`: asks, on the bottom line as `d` and `x` do, whether to queue the
@@ -1051,16 +1051,6 @@ impl State {
         );
         self.say(said, true);
         Vec::new()
-    }
-
-    fn no_id(&mut self, row: &Row) {
-        self.say(
-            format!(
-                "no id yet, so no command can name it ({}); r gives it one",
-                row.text
-            ),
-            true,
-        );
     }
 
     /// `e`: the editor on the item under the cursor, once the writes that
@@ -1211,13 +1201,9 @@ impl State {
             (None, false) => self.brief(source, &row).row.number.to_string(),
             (None, true) => self.brief(source, &row).row.ls_line(),
             (Some(_), true) => row.text.clone(),
-            (Some(kind), false) => match row.id_word(kind) {
-                Some(id) => id,
-                None => {
-                    self.no_id(&row);
-                    return Vec::new();
-                }
-            },
+            // Cannot fail: the cursor finds its row by key (`cursor_row`),
+            // and a list item's row is keyed by its id.
+            (Some(kind), false) => row.id_word(kind).expect("a list item's row has an id"),
         };
         self.say(format!("yanked {text}"), false);
         vec![Command::Yank(text)]
