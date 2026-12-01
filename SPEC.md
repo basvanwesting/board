@@ -173,7 +173,7 @@ Stack: Rust, `clap`, `ratatui` + `crossterm`, a file watcher (`notify`), propert
 ## Not in scope
 
 - A Claude plugin, a web UI, a daemon or a systemd/launchd unit.
-- Sending messages between sessions: the skill does the wake-ups (planner → worker "queue has work", an answer to a block, a decision made while a brief is in flight; worker → planner "blocked" and "reported"), each one line that points at the board.
+- Sending messages between sessions: the skill does the wake-ups (planner → worker "queue has work", an answer to a block, a decision made while a brief is in flight; a nudge to a worker that stalls; worker → planner "blocked", "reported", its answer to that nudge and "working", the last one only renewing the planner's watch for a stall), each one line that points at the board. The planner's wake-up also asks for one notice when the worker next goes idle, which is how a stall is seen while the user is away.
 - Notifications: herdr already shows the worker's state.
 
 ## Open points
