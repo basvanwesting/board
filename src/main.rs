@@ -22,7 +22,9 @@ struct Cli {
     board: Option<String>,
     /// Commit on the board-data clone only, no fetch and no push: for a
     /// sweep of many writes, published by one `board sync` after. Not for
-    /// `add`, `new brief`, `next` and `sync`, which need the remote
+    /// `add`, `new brief`, `next` and `sync`, which need the remote, nor for
+    /// a brief's commands (`queue`, `park`, `block`, `report`, and `amend`,
+    /// `file` and `after` of a brief), whose status another session reads
     #[arg(long, global = true)]
     local: bool,
     #[command(subcommand)]
@@ -508,7 +510,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
 }
 
 /// `--local` where it does not fit, as a usage error: a write that needs
-/// the remote, the one that publishes, and what writes nothing.
+/// the remote, the one that publishes, a brief's hand-off, and what writes
+/// nothing.
 ///
 /// Decided from the command line alone, so it comes before stdin is read
 /// and before the environment, and `mod docs` asks the same of every
@@ -517,8 +520,15 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
 /// holds the two together (a refereed command run with the flag still
 /// allocates nothing: `sync::Offline::Asked`). The TUI is refused with the
 /// plain board: its `d`, `x`, `F` and `Q` write, and a screen whose every
-/// write waits on the clone for a sync is a mode nobody asked for. An
-/// exhaustive match, so a new command is sorted here when it is added.
+/// write waits on the clone for a sync is a mode nobody asked for. A
+/// brief's commands are refused, `amend`, `file` and `after` by the kind
+/// in the ID: the planner and the worker, on another machine too, act on
+/// a brief's status, and one left on the clone shows them the old one (a
+/// `reported` never seen, the brief still `started`). A note on exit was
+/// passed over for that reason: the other session still sees the old
+/// status. So the flag stays a sweep's flag, for chores, backlog items
+/// and talks. An exhaustive match, so a new command is sorted here when it
+/// is added.
 fn refuse_local(cli: &Cli) -> Result<(), Error> {
     if !cli.local {
         return Ok(());
@@ -526,6 +536,12 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
     let needs_remote = |what: &str| {
         Err(Error::Usage(format!(
             "{what} --local: {what} needs the remote (it is pushed or refused), \
+             so run it without --local"
+        )))
+    };
+    let hands_off = |what: &str| {
+        Err(Error::Usage(format!(
+            "{what} --local: another session reads a brief's status, on another machine too, \
              so run it without --local"
         )))
     };
@@ -561,13 +577,25 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
              run it without --local"
                 .to_owned(),
         )),
+        Some(Command::Queue { .. }) => hands_off("queue"),
+        Some(Command::Park { .. }) => hands_off("park"),
+        Some(Command::Block { .. }) => hands_off("block"),
+        Some(Command::Report { .. }) => hands_off("report"),
+        Some(Command::Amend {
+            id: ItemId::Brief(_),
+            ..
+        }) => hands_off("amend"),
+        Some(Command::File {
+            id: ItemId::Brief(_),
+            ..
+        }) => hands_off("file"),
+        Some(Command::After {
+            id: ItemId::Brief(_),
+            ..
+        }) => hands_off("after"),
         Some(
-            Command::Queue { .. }
-            | Command::Park { .. }
-            | Command::Block { .. }
-            | Command::Amend { .. }
+            Command::Amend { .. }
             | Command::Ask { .. }
-            | Command::Report { .. }
             | Command::File { .. }
             | Command::Done { .. }
             | Command::Drop { .. }
@@ -811,6 +839,72 @@ fn list_lines(rows: &[ListRow]) -> Vec<u8> {
         lines.push(b'\n');
     }
     lines
+}
+
+/// Where `refuse_local` draws its line, from the command line as `main`
+/// parses it. Through the binary, `tests/local.rs` shows a refusal changes
+/// nothing; here every line is tried, without a board.
+#[cfg(test)]
+mod local {
+    use clap::Parser;
+
+    use super::{Cli, refuse_local};
+
+    fn refused(line: &str) -> Option<String> {
+        let argv = std::iter::once("board").chain(line.split(' '));
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|error| panic!("{line}: {error}"));
+        refuse_local(&cli).err().map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_brief_s_commands_refuse_the_flag() {
+        for (line, what) in [
+            ("queue 128 --local", "queue"),
+            ("queue 128 --closes b41 --after c9 --local", "queue"),
+            ("queue 128 --first --local", "queue"),
+            ("queue --parked --local", "queue"),
+            ("park 128 --local", "park"),
+            ("block 128 Which? --local", "block"),
+            ("report 128 --local", "report"),
+            ("file 128 --local", "file"),
+            ("file 128 --no-commits --local", "file"),
+            ("amend 128 --local", "amend"),
+            ("after 128 c9 --local", "after"),
+            ("after 128 --none --local", "after"),
+        ] {
+            let error = refused(line).unwrap_or_else(|| panic!("{line} was taken"));
+            assert_eq!(
+                error,
+                format!(
+                    "{what} --local: another session reads a brief's status, on another \
+                     machine too, so run it without --local"
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sweep_s_commands_still_take_it() {
+        for line in [
+            "amend c12 --local",
+            "amend b41 --replace --local",
+            "amend t7 --local",
+            "file t7 dropped --local",
+            "ask t7 --local",
+            "retitle c12 New --local",
+            "retitle t7 New --local",
+            "group c12 b41 --to deploy --local",
+            "after c12 b41 --local",
+            "after b41 128 --local",
+            "after c12 --none --local",
+            "done c12 --local",
+            "drop b41 --local",
+            "migrate --local",
+        ] {
+            assert_eq!(refused(line), None, "{line}");
+        }
+    }
 }
 
 /// SPEC.md: every command the planner skill names must exist as it names it,

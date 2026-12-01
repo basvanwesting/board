@@ -57,13 +57,13 @@ fn a_flagged_write_commits_on_the_clone_and_sync_publishes_it() {
         "retitled c1\n"
     );
     assert_eq!(remote_and_fetched(&world, &a), before);
-    let ran = a.board_with_input(&["amend", "1", "--local"], b"More.\n");
+    let ran = a.board_with_input(&["amend", "c1", "--local"], b"More.\n");
     assert_eq!(
         (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
-        (0, &b"amended 1\n"[..], "")
+        (0, &b"amended c1\n"[..], "")
     );
     assert_eq!(remote_and_fetched(&world, &a), before);
-    assert_eq!(a.log()[..2], ["proj: amended 1", "proj: retitle c1"]);
+    assert_eq!(a.log()[..2], ["proj: amended c1", "proj: retitle c1"]);
     assert_eq!(a.status(), "");
 
     // The sync pushes both, merged with what `b` pushed meanwhile.
@@ -72,7 +72,7 @@ fn a_flagged_write_commits_on_the_clone_and_sync_publishes_it() {
     assert_eq!(ran.stdout, b"synced\n");
     assert_eq!(a.main(), world.remote_main());
     let log = world.remote_log();
-    assert!(log.contains(&"proj: amended 1".to_owned()), "{log:?}");
+    assert!(log.contains(&"proj: amended c1".to_owned()), "{log:?}");
     assert!(log.contains(&"proj: retitle c1".to_owned()), "{log:?}");
     assert!(a.file("proj/backlog/b1.md").is_some(), "b's item came in");
 }
@@ -146,6 +146,15 @@ fn the_flag_is_refused_where_it_does_not_fit() {
         (&["show", "c1", "--local"][..], "show"),
         (&["lint", "--local"][..], "lint"),
         (&["--local"][..], "board"),
+        // A brief's hand-offs: another session reads its status.
+        (&["queue", "1", "--first", "--local"][..], "queue"),
+        (&["queue", "--parked", "--local"][..], "queue"),
+        (&["park", "1", "--local"][..], "park"),
+        (&["block", "1", "Which?", "--local"][..], "block"),
+        (&["report", "1", "--local"][..], "report"),
+        (&["amend", "1", "--local"][..], "amend"),
+        (&["file", "1", "--local"][..], "file"),
+        (&["after", "1", "c1", "--local"][..], "after"),
     ] {
         let stderr = a.board(args).failed(2);
         assert!(
@@ -158,6 +167,14 @@ fn the_flag_is_refused_where_it_does_not_fit() {
     assert!(stderr.contains("needs the remote"), "{stderr}");
     let stderr = a.board(&["sync", "--local"]).failed(2);
     assert!(stderr.contains("publishes"), "{stderr}");
+    let stderr = a.board(&["report", "1", "--local"]).failed(2);
+    assert!(stderr.contains("reads a brief's status"), "{stderr}");
+    let brief = a.file("proj/briefs/1-s.md").expect("brief 1");
+    assert!(
+        String::from_utf8(brief)
+            .unwrap()
+            .contains("status: started")
+    );
 
     // `next` with a brief queued: it stays queued.
     queued(&world.b(), 2, "t");

@@ -313,7 +313,7 @@ enum Step {
     Sync {
         who: Who,
     },
-    /// A local-first command with `--local`: no fetch, no push, its commit
+    /// A command `--local` takes (`local_op`): no fetch, no push, its commit
     /// on the clone for a later sync. No fault: every fault is on a push.
     Local {
         who: Who,
@@ -371,10 +371,12 @@ fn talk_write() -> impl Strategy<Value = TalkWrite> {
     ]
 }
 
-/// An op whose write is local first, the ones `--local` takes: not `add`,
-/// `new brief` or `next`.
+/// An op `--local` takes: a local-first write of a chore, a backlog item
+/// or a talk. Not `add`, `new brief` or `next`, which need the remote, and
+/// not a brief's commands (`queue`, `park`, `block`, `amend`, `report`,
+/// `file`, and `after` of a brief), whose status another session reads.
 fn local_op() -> impl Strategy<Value = Op> {
-    op().prop_filter("a local-first write", |op| {
+    op().prop_filter("a sweep's write", |op| {
         !matches!(
             op,
             Op::AddChore { .. }
@@ -383,6 +385,16 @@ fn local_op() -> impl Strategy<Value = Op> {
                 | Op::AddTalk
                 | Op::NewBrief
                 | Op::Next
+                | Op::Queue { .. }
+                | Op::First(_)
+                | Op::Park { .. }
+                | Op::Release(_)
+                | Op::ReleaseAll
+                | Op::Block(_)
+                | Op::Amend(_)
+                | Op::Report(_)
+                | Op::File { .. }
+                | Op::After { item: (0, _), .. }
         )
     })
 }
