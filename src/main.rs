@@ -1073,9 +1073,13 @@ mod docs {
     #[test]
     fn every_board_command_the_skill_names_parses() {
         let found = invocations(SKILL);
-        // Counted by reading the skill: 26 code spans run `board`, one of
-        // them inside quotes. Fewer found means the reading lost some.
-        assert!(found.len() >= 26, "found only {}: {found:#?}", found.len());
+        // A floor, not a count: the reading found 108 code spans that run
+        // `board` on 2026-12-01 (at c12cf73), one of them inside quotes.
+        // Not the exact count, as the skill is edited often and a removed
+        // command is no defect. Fewer found means the reading lost spans,
+        // or the skill lost many commands: then read it and set the floor
+        // again, a little below.
+        assert!(found.len() >= 100, "found only {}: {found:#?}", found.len());
         let wrong: Vec<String> = failing(SKILL)
             .into_iter()
             .map(|(code, why)| format!("{code}\n{why}"))
@@ -1131,9 +1135,12 @@ mod docs {
     #[test]
     fn every_board_command_the_readme_names_parses() {
         let found = invocations(README);
-        // Counted by reading the README: 44 code spans run `board`, two of
-        // them at the end of a pipe. Fewer found means the reading lost some.
-        assert!(found.len() >= 44, "found only {}: {found:#?}", found.len());
+        // A floor, not a count: the reading found 91 code spans that run
+        // `board` on 2026-12-01 (at c12cf73), two of them at the end of a
+        // pipe. Not the exact count, as a removed command is no defect.
+        // Fewer found means the reading lost spans, or the README lost many
+        // commands: then read it and set the floor again, a little below.
+        assert!(found.len() >= 85, "found only {}: {found:#?}", found.len());
         let wrong: Vec<String> = failing(README)
             .into_iter()
             .map(|(code, why)| format!("{code}\n{why}"))
