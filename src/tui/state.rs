@@ -1568,32 +1568,60 @@ impl State {
         let filtered = self.filters[source.panel() as usize]
             .as_deref()
             .is_some_and(|filter| !filter.is_empty());
-        (shown, filtered.then(|| items(all_rows(&self.data, source))))
+        (shown, filtered.then(|| items(self.listed(source))))
     }
 
-    /// The rows of a list as drawn: all of them, less what the panel's
-    /// filter hides. A heading stays while an item under it does.
+    /// The rows of a list as drawn: those [`State::listed`] gives, less
+    /// what the panel's filter hides. A heading stays while an item under
+    /// it does.
     pub fn rows(&self, source: Source) -> Vec<Row> {
-        let all = all_rows(&self.data, source);
+        let listed = self.listed(source);
         let Some(filter) = self.filters[source.panel() as usize]
             .as_deref()
             .filter(|filter| !filter.is_empty())
         else {
-            return all;
+            return listed;
         };
         let filter = filter.to_lowercase();
-        let matches = |row: &Row| row.text.to_lowercase().contains(&filter);
-        let mut shown = Vec::new();
-        let mut heading = None;
-        for row in all {
-            if row.key.is_none() {
-                heading = Some(row);
-            } else if matches(&row) {
-                shown.extend(heading.take());
-                shown.push(row);
-            }
+        headed(listed, |row| row.text.to_lowercase().contains(&filter))
+    }
+
+    /// The rows of a list as the files have them, less a chore whose done
+    /// and a backlog item whose drop is out on the worker: the row goes at
+    /// the `y`, whatever the worker is busy with (owner, 2026-12-02, talk
+    /// t6: "it should just assume it is removed in the TUI"), and comes back
+    /// when the write answers with an error, the error on the bottom line.
+    ///
+    /// Derived from the writes out, never stored beside them. So at an ok
+    /// answer the item is listed again for the one step until the reload
+    /// the answer gives: as meant, and not drawn, as the runtime runs that
+    /// load before it draws (`run_captured`), and the files it reads no
+    /// longer hold the item. Two traces of that step stay, accepted: a
+    /// reload that fails shows the row again until the next one, as before
+    /// rows were hidden; and `settle` on that step can scroll a list one row
+    /// whose cursor sits on its last drawn row. Keeping it hidden until the
+    /// load would take a second list of hidden items, kept in step with the
+    /// writes: don't.
+    fn listed(&self, source: Source) -> Vec<Row> {
+        let all = all_rows(&self.data, source);
+        let hidden: Vec<u32> = self
+            .writes
+            .iter()
+            .filter_map(|action| match (action, source.list()) {
+                (Action::Done(id), Some(ListKind::Chores)) => Some(id.get()),
+                (Action::Drop(id), Some(ListKind::Backlog)) => Some(id.get()),
+                _ => None,
+            })
+            .collect();
+        if hidden.is_empty() {
+            return all;
         }
-        shown
+        headed(all, |row| {
+            row.key
+                .as_ref()
+                .and_then(ItemKey::id)
+                .is_none_or(|id| !hidden.contains(&id))
+        })
     }
 
     fn items(&self, source: Source) -> Vec<ItemKey> {
@@ -1722,6 +1750,22 @@ impl State {
 fn cursor_row(cursor: &Cursor, rows: &[Row]) -> Option<usize> {
     let key = cursor.key.as_ref()?;
     rows.iter().position(|row| row.key.as_ref() == Some(key))
+}
+
+/// The item rows `keep` keeps, each heading with them while an item under
+/// it is kept.
+fn headed(rows: Vec<Row>, keep: impl Fn(&Row) -> bool) -> Vec<Row> {
+    let mut kept = Vec::new();
+    let mut heading = None;
+    for row in rows {
+        if row.key.is_none() {
+            heading = Some(row);
+        } else if keep(&row) {
+            kept.extend(heading.take());
+            kept.push(row);
+        }
+    }
+    kept
 }
 
 /// Every row of a list as the data has it, before a filter.

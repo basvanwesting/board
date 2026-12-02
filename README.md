@@ -117,7 +117,7 @@ The user runs `board` without a command for the TUI (piped, it prints the board 
 
 - `j`/`k` move, `1` to `4` or Tab focus a panel, `[`/`]` step through its tabs, `0` or Enter scrolls the preview, `/` filters the panel.
 - A click focuses a pane and selects the row clicked, or shows the tab whose label it is on; the wheel moves as `j`/`k`. The TUI captures the mouse for that, so selecting text with the mouse takes the terminal's bypass (Shift-drag in most); `y`, `Y` and `yy` copy.
-- `d` marks a chore done, `x` drops a backlog item (each asks once; the row goes without waiting for the network, unless the TUI is already busy with a fetch, a sync, `F` or `Q`, and one sync follows the last of a bunch), `F` puts a queued brief first, `Q` releases a parked one (asks once), `e` opens the item in `$EDITOR`.
+- `d` marks a chore done, `x` drops a backlog item (each asks once; the row goes at once, before the write has run, and comes back with the error if it fails, and one sync follows the last of a bunch), `F` puts a queued brief first, `Q` releases a parked one (asks once), `e` opens the item in `$EDITOR`.
 - `r` syncs, `?` shows every key, `q` quits. Esc only ever backs out.
 
 The TUI edits no text itself: every action is the CLI command of the same name, so an agent can do whatever the user does.

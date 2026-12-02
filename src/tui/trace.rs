@@ -63,6 +63,11 @@
 //!   after the last of them, with no write out and no question asked; and
 //!   always then. A quit (`q`, ctrl-c, the end of the input) with such a
 //!   sync owed sends it and waits for it (T10);
+//! - T18 a chore whose done, or a backlog item whose drop, is out is in
+//!   none of its panel's rows, filtered or not, nor counted, nor under the
+//!   cursor, and no key or click writes, edits or yanks it; nothing else
+//!   is hidden; a write's error brings it back, the error on the bottom
+//!   line; no heading stands without an item under it;
 //! - T17 what a sync the TUI sent by itself answered as its error, and
 //!   its notes of what was left, are on the bottom line after every step,
 //!   keys and clicks too, until the next sync's answer.
@@ -825,6 +830,11 @@ struct Depth {
     counts_asked: u32,
     /// A note of what a sync sent by itself left, still shown after a key.
     kept_note_through_key: u32,
+    /// A step with an item hidden while another job held the worker: a
+    /// fetch, or a write ahead of its own.
+    hidden_while_busy: u32,
+    /// An error answer that brought a hidden row back.
+    unhidden_by_error: u32,
 }
 
 impl Depth {
@@ -892,7 +902,9 @@ impl Depth {
             self_sync_held,
             kept_through_key,
             counts_asked,
-            kept_note_through_key
+            kept_note_through_key,
+            hidden_while_busy,
+            unhidden_by_error
         );
     }
 }
@@ -2013,6 +2025,8 @@ fn judge(
         }
     }
 
+    hidden(before, event, after, commands, oracle, depth)?;
+
     // T12: the focus goes where the frame drew the click.
     if acts {
         prop_assert!(!after.pending_g && after.pending_y.is_none());
@@ -2080,6 +2094,140 @@ fn judge(
                     (before.focus, before.in_preview)
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the chores (or backlog items) whose done (drop) is in
+/// `writes`.
+fn out_ids(writes: &VecDeque<Action>, kind: ListKind) -> Vec<u32> {
+    writes
+        .iter()
+        .filter_map(|action| match (action, kind) {
+            (Action::Done(id), ListKind::Chores) => Some(id.get()),
+            (Action::Drop(id), ListKind::Backlog) => Some(id.get()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T18, after T10 has brought the oracle's writes up to this step.
+fn hidden(
+    before: &State,
+    event: &Event,
+    after: &State,
+    commands: &[Command],
+    oracle: &Oracle,
+    depth: &mut Depth,
+) -> Result<(), TestCaseError> {
+    let item_id = |row: &Row| row.key.as_ref().and_then(ItemKey::id);
+    let items = |rows: &[Row]| rows.iter().filter(|row| row.key.is_some()).count();
+    for source in Source::ALL {
+        let all = all_rows(&after.data, source);
+        let rows = after.rows(source);
+        // No heading without an item under it.
+        for (at, row) in rows.iter().enumerate() {
+            if row.key.is_none() {
+                prop_assert!(
+                    rows.get(at + 1).is_some_and(|next| next.key.is_some()),
+                    "{source:?}: a heading alone at {at}: {rows:?}"
+                );
+            }
+        }
+        let out = source
+            .list()
+            .map_or_else(Vec::new, |kind| out_ids(&oracle.writes, kind));
+        // Hidden: exactly the items a done or drop out names.
+        let listed: Vec<Option<ItemKey>> = all
+            .iter()
+            .filter(|row| row.key.is_some())
+            .filter(|row| item_id(row).is_none_or(|id| !out.contains(&id)))
+            .map(|row| row.key.clone())
+            .collect();
+        let shown: Vec<Option<ItemKey>> = rows
+            .iter()
+            .filter(|row| row.key.is_some())
+            .map(|row| row.key.clone())
+            .collect();
+        // What the filter shows is among what is listed, in its order.
+        let mut rest = listed.iter();
+        for key in &shown {
+            prop_assert!(
+                rest.any(|listed| listed == key),
+                "{source:?}: {key:?} shown, not listed"
+            );
+        }
+        let filtered = after.filters[source.panel() as usize]
+            .as_deref()
+            .is_some_and(|filter| !filter.is_empty());
+        if !filtered {
+            prop_assert_eq!(&shown, &listed, "{:?}", source);
+        }
+        prop_assert_eq!(
+            after.count(source),
+            (items(&rows), filtered.then_some(listed.len())),
+            "{:?}",
+            source
+        );
+        if let Some(id) = after.cursor(source).key.as_ref().and_then(ItemKey::id) {
+            prop_assert!(!out.contains(&id), "{source:?}: the cursor on hidden {id}");
+        }
+        let busy = oracle.fetch_out
+            || oracle
+                .writes
+                .iter()
+                .skip(1)
+                .any(|action| matches!(action, Action::Done(_) | Action::Drop(_)));
+        if busy
+            && all
+                .iter()
+                .any(|row| item_id(row).is_some_and(|id| out.contains(&id)))
+        {
+            depth.hidden_while_busy += 1;
+        }
+    }
+    // No second write, no edit, no yank of a hidden item.
+    for command in commands {
+        match command {
+            Command::Run(Action::Done(id), _) => {
+                prop_assert!(!out_ids(&before.writes, ListKind::Chores).contains(&id.get()));
+            }
+            Command::Run(Action::Drop(id), _) => {
+                prop_assert!(!out_ids(&before.writes, ListKind::Backlog).contains(&id.get()));
+            }
+            Command::Edit { .. } | Command::Yank(_) => {
+                if let Some((source, row)) = before.cursor_item()
+                    && let Some(kind) = source.list()
+                    && let Some(id) = item_id(&row)
+                {
+                    prop_assert!(!out_ids(&before.writes, kind).contains(&id));
+                }
+            }
+            _ => {}
+        }
+    }
+    // An error brings the item back, with the error on the bottom line.
+    if let Event::Ran(action @ (Action::Done(_) | Action::Drop(_)), Err(why)) = event {
+        let (source, id) = match action {
+            Action::Done(id) => (Source::Chores, id.get()),
+            Action::Drop(id) => (Source::Backlog, id.get()),
+            _ => unreachable!(),
+        };
+        let kind = source.list().expect("a list");
+        let held = all_rows(&after.data, source)
+            .iter()
+            .any(|row| item_id(row) == Some(id));
+        if held && !out_ids(&after.writes, kind).contains(&id) {
+            prop_assert!(
+                after
+                    .listed(source)
+                    .iter()
+                    .any(|row| item_id(row) == Some(id)),
+                "{id} not back after {why}"
+            );
+            prop_assert!(after.messages.iter().any(|m| m.error && &m.text == why));
+            depth.unhidden_by_error += 1;
         }
     }
     Ok(())
@@ -2329,6 +2477,8 @@ fn the_traces_get_deep() {
         ("kept_through_key", depth.kept_through_key > 0),
         ("counts_asked", depth.counts_asked > 0),
         ("kept_note_through_key", depth.kept_note_through_key > 0),
+        ("hidden_while_busy", depth.hidden_while_busy > 0),
+        ("unhidden_by_error", depth.unhidden_by_error > 0),
     ];
     let missed: Vec<&str> = reached
         .iter()

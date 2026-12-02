@@ -899,6 +899,45 @@ mod tests {
         assert!(!line.contains('…'), "{line}");
     }
 
+    /// A done out hides its chore at once, whatever the worker is doing:
+    /// its row, its count in the title, and the heading of a group it was
+    /// alone in. An error answer brings all three back.
+    #[test]
+    fn a_done_out_hides_its_row_its_count_and_a_lone_group_s_heading() {
+        let mut chores = data();
+        chores.chores = ListLine::numbered(
+            ListKind::Chores,
+            vec![
+                ListRow::Group(b"deploy".to_vec()),
+                ListRow::Item(b"c12 Rotate the key".to_vec()),
+                ListRow::Group(b"home".to_vec()),
+                ListRow::Item(b"c13 Water the plants".to_vec()),
+            ],
+        );
+        let shown = press(state_of(chores, 160, 30), "3");
+        let drawn = screen(&shown).join("\n");
+        assert!(
+            drawn.contains("Chores (2)") && drawn.contains("deploy"),
+            "{drawn}"
+        );
+        let (out, commands) = press(shown, "d").step(Event::Key(Key::Char('y')));
+        let done = Action::Done(ChoreId::new(12).unwrap());
+        assert_eq!(commands, [Command::Run(done.clone(), Reach::Clone)]);
+        let drawn = screen(&out).join("\n");
+        assert!(drawn.contains("Chores (1)"), "{drawn}");
+        assert!(drawn.contains("c13 Water the plants"), "{drawn}");
+        assert!(!drawn.contains("c12 Rotate"), "{drawn}");
+        assert!(!drawn.contains("deploy"), "{drawn}");
+        let (back, _) = out.step(Event::Ran(done, Err("done c12: refused".to_owned())));
+        let drawn = screen(&back).join("\n");
+        assert!(
+            drawn.contains("Chores (2)") && drawn.contains("deploy"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("c12 Rotate the key"), "{drawn}");
+        assert!(drawn.contains("done c12: refused"), "{drawn}");
+    }
+
     /// `J` and `K` are gone with the order of chores and backlog items:
     /// pressed before a key that used to end their run (`j`, `r`), they
     /// send nothing, and the screen, its colours too, is what the key alone
