@@ -17,9 +17,9 @@
 //! - T4 every command comes from the event that gives it, Esc gives none,
 //!   navigation none, `J`/`K` none (no key of the TUI's since items lost
 //!   their order), and a file change is one load;
-//! - T5 Esc does one thing (stops a filter being typed, or answers no, or
-//!   closes help, or leaves the preview, or clears the focused panel's
-//!   filter) and nothing else;
+//! - T5 Esc does one thing (stops a filter being typed, or drops `a`'s
+//!   line, or answers no, or closes help, or leaves the preview, or clears
+//!   the focused panel's filter) and nothing else;
 //! - T6 a fetch is asked for only with none out and a minute after the
 //!   last, and always when one is due; the answer of a write that went
 //!   out makes one due;
@@ -40,7 +40,8 @@
 //!   pane drawn under it and selects the item drawn on its row; the wheel
 //!   moves as `j`/`k`; either is an unrelated key first (it calls off an
 //!   edit waited for, clears a pending `g` or `y`), and does
-//!   nothing at all while the filter is typed, a question is asked, help
+//!   nothing at all while the filter or `a`'s line is typed, a question
+//!   is asked, help
 //!   is open or a quit waits. A click on a tab's label in the Talks or the
 //!   Briefs title (as drawn, a cut one by what is drawn of it; the filter
 //!   text is none) shows that tab as the panel's key and `[`/`]` would, and
@@ -53,8 +54,9 @@
 //!   the cursor, alone; `F` on another brief sends nothing and says why,
 //!   on a list item or a talk nothing at all;
 //! - T14 with a talk under the focused panel's cursor no key or click
-//!   writes or asks: the only write is the sync (`r`), and `e` opens the
-//!   talk's file, `y` yanks its id, `Y` its `ls` line, `yy` its file;
+//!   writes that talk or any item, or asks: the writes are the sync (`r`)
+//!   and the add (T19), and `e` opens the talk's file, `y` yanks its id,
+//!   `Y` its `ls` line, `yy` its file;
 //! - T15 a done or a drop is sent to stay on the clone, every other write
 //!   to go out; the answer of one kept on the clone asks for the count,
 //!   and makes no fetch due (T6);
@@ -68,9 +70,18 @@
 //!   cursor, and no key or click writes, edits or yanks it; nothing else
 //!   is hidden; a write's error brings it back, the error on the bottom
 //!   line; no heading stands without an item under it;
+//! - T19 an add is sent only by Enter in `a`'s prompt, alone, with the
+//!   trimmed line, not empty, as a write that goes out; while the prompt
+//!   is typed no other key sends anything or moves a cursor, the focus or
+//!   opens a question; `a` opens it where a key acts as itself (the
+//!   preview too), with the line of the last failed add, empty when none
+//!   is kept; the failed adds' lines are kept, in order, until `a` takes
+//!   them back; the line typed ends only by Esc, Enter or a quit, and a
+//!   key typed into it clears no message;
 //! - T17 what a sync the TUI sent by itself answered as its error, and
 //!   its notes of what was left, are on the bottom line after every step,
-//!   keys and clicks too, until the next sync's answer.
+//!   keys and clicks too, until the next sync's answer (behind `a`'s
+//!   prompt while it is typed).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -252,8 +263,55 @@ fn key() -> impl Strategy<Value = Key> {
         Char('F'),
         Char('Q'),
         Char('Q'),
+        Char('a'),
+        Char(' '),
         Ctrl('c'),
     ])
+}
+
+/// `a`, a line, and Enter or Esc, at times from the preview, at times
+/// twice before any answer, at times with the answers after: random keys
+/// seldom type a line and send it, and an add failed and reopened needs
+/// all of that in order.
+fn added() -> impl Strategy<Value = Vec<Step>> {
+    use Key::{Backspace, Char, Enter, Esc};
+    let line = prop::collection::vec(
+        prop::sample::select(vec![
+            Char('w'),
+            Char('q'),
+            Char('d'),
+            Char('y'),
+            Char('?'),
+            Char(' '),
+            Backspace,
+        ]),
+        0..5,
+    );
+    (
+        any::<bool>(),
+        prop::collection::vec(
+            (line, prop::sample::select(vec![Enter, Enter, Enter, Esc])),
+            1..3,
+        ),
+        prop::collection::vec(any::<bool>(), 0..3),
+        any::<bool>(),
+    )
+        .prop_map(|(preview, lines, answers, again)| {
+            let mut steps = Vec::new();
+            if preview {
+                steps.extend([Step::Key(Char('3')), Step::Key(Key::Enter)]);
+            }
+            for (keys, end) in lines {
+                steps.push(Step::Key(Char('a')));
+                steps.extend(keys.into_iter().map(Step::Key));
+                steps.push(Step::Key(end));
+            }
+            steps.extend(answers.into_iter().map(Step::Wrote));
+            if again {
+                steps.push(Step::Key(Char('a')));
+            }
+            steps
+        })
 }
 
 fn answer() -> impl Strategy<Value = Answer> {
@@ -554,6 +612,7 @@ fn trace() -> impl Strategy<Value = (Files, Vec<Step>)> {
         2 => talked(),
         1 => filed_briefs(),
         2 => burst(),
+        3 => added(),
     ];
     (
         files(),
@@ -835,6 +894,17 @@ struct Depth {
     hidden_while_busy: u32,
     /// An error answer that brought a hidden row back.
     unhidden_by_error: u32,
+    /// Adds sent by Enter in `a`'s prompt.
+    adds: u32,
+    /// `a` opened the prompt with the line of an add that failed.
+    add_reopened: u32,
+    /// An add answered ok, and one answered with an error, while another
+    /// add was out.
+    add_ok_beside_add: u32,
+    add_failed_beside_add: u32,
+    /// An add answered with an error while the prompt was typed.
+    add_failed_while_typing: u32,
+    esc_prompt: u32,
 }
 
 impl Depth {
@@ -904,7 +974,13 @@ impl Depth {
             counts_asked,
             kept_note_through_key,
             hidden_while_busy,
-            unhidden_by_error
+            unhidden_by_error,
+            adds,
+            add_reopened,
+            add_ok_beside_add,
+            add_failed_beside_add,
+            add_failed_while_typing,
+            esc_prompt
         );
     }
 }
@@ -939,6 +1015,11 @@ struct Oracle {
     lefts: u32,
     /// Counts asked for and not answered.
     counts_out: usize,
+    /// The lines of adds answered with an error and not yet reopened, in
+    /// the order answered.
+    failed_adds: Vec<String>,
+    /// The line in `a`'s prompt, as the keys typed it.
+    prompt: Option<String>,
 }
 
 impl Oracle {
@@ -958,6 +1039,8 @@ impl Oracle {
             kept_out: Vec::new(),
             lefts: 0,
             counts_out: 0,
+            failed_adds: Vec::new(),
+            prompt: None,
         }
     }
 }
@@ -1031,6 +1114,19 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
                 }
                 // Each error its own text, so the one kept is told apart.
                 let refused = format!("refused by the test, {}", depth.wrote_failed);
+                if let Action::AddTalk(line) = &action {
+                    let beside = oracle
+                        .writes
+                        .iter()
+                        .any(|out| matches!(out, Action::AddTalk(_)));
+                    if *ok {
+                        depth.add_ok_beside_add += u32::from(beside);
+                    } else {
+                        oracle.failed_adds.push(line.clone());
+                        depth.add_failed_beside_add += u32::from(beside);
+                        depth.add_failed_while_typing += u32::from(state.prompt.is_some());
+                    }
+                }
                 if action == Action::Sync {
                     let own = std::mem::take(&mut oracle.self_sync_out);
                     oracle.kept = if own {
@@ -1270,6 +1366,7 @@ fn untouched(state: &State) -> impl PartialEq + std::fmt::Debug {
     (
         (state.focus, state.in_preview, state.tabs, state.help),
         (state.filters.clone(), state.typing, state.question.clone()),
+        (state.prompt.clone(), state.failed_adds.clone()),
         (state.width, state.height, state.now),
         (
             state.data.clone(),
@@ -1341,7 +1438,11 @@ fn judge(
         _ => None,
     };
     // T12: a mouse event while a key is waited for does nothing at all.
-    let waited = before.quitting || before.typing || before.question.is_some() || before.help;
+    let waited = before.quitting
+        || before.typing
+        || before.prompt.is_some()
+        || before.question.is_some()
+        || before.help;
     let acts = mouse.is_some() && !waited;
     if mouse.is_some() && waited {
         prop_assert!(commands.is_empty(), "{commands:?} after {event:?}");
@@ -1360,12 +1461,14 @@ fn judge(
     };
     let quit_key = matches!(key, Some(Key::Ctrl('c')))
         || (key == Some(Key::Char('q'))
-            && (before.quitting || (!before.typing && before.question.is_none())));
+            && (before.quitting
+                || (!before.typing && before.prompt.is_none() && before.question.is_none())));
     // A key acts as itself: nothing before it takes it.
     let plain = key.is_some()
         && !quit_key
         && !before.quitting
         && !before.typing
+        && before.prompt.is_none()
         && before.question.is_none()
         && !before.help;
     // `yy`, by the keys this trace sent, not by the state's own reading: a
@@ -1503,6 +1606,8 @@ fn judge(
             ) => {}
             // T15, below.
             Command::Count => {}
+            // T19, below.
+            Command::Run(Action::AddTalk(_), _) => {}
             Command::Edit { .. } => {
                 prop_assert!(pressed('e') || matches!(event, Event::Loaded(_)));
             }
@@ -1575,7 +1680,10 @@ fn judge(
     {
         for command in commands {
             if let Command::Run(action, _) = command {
-                prop_assert_eq!(action, &Action::Sync, "a write on a talk after {:?}", event);
+                prop_assert!(
+                    matches!(action, Action::Sync | Action::AddTalk(_)),
+                    "a write on a talk after {event:?}: {action:?}"
+                );
             }
         }
         prop_assert!(
@@ -1658,6 +1766,9 @@ fn judge(
             want.typing = false;
             want.filters[focus] = None;
             depth.esc_typing += 1;
+        } else if before.prompt.is_some() {
+            want.prompt = None;
+            depth.esc_prompt += 1;
         } else if before.question.is_some() {
             want.question = None;
             depth.esc_question += 1;
@@ -1772,7 +1883,7 @@ fn judge(
                 prop_assert_eq!(source, Source::ParkedBriefs);
                 prop_assert_eq!(before.brief(source, &row).row.number, id);
             }
-            Action::First(_) | Action::Sync => panic!("asked {question:?}"),
+            Action::First(_) | Action::Sync | Action::AddTalk(_) => panic!("asked {question:?}"),
         }
         depth.asked += 1;
     }
@@ -1829,7 +1940,9 @@ fn judge(
         if let Command::Run(action, reach) = command {
             let want = match action {
                 Action::Done(_) | Action::Drop(_) => Reach::Clone,
-                Action::First(_) | Action::Queue(_) | Action::Sync => Reach::Remote,
+                Action::First(_) | Action::Queue(_) | Action::Sync | Action::AddTalk(_) => {
+                    Reach::Remote
+                }
             };
             prop_assert_eq!(*reach, want, "{:?}", action);
         }
@@ -2026,6 +2139,7 @@ fn judge(
     }
 
     hidden(before, event, after, commands, oracle, depth)?;
+    prompted(before, key, after, commands, oracle, depth)?;
 
     // T12: the focus goes where the frame drew the click.
     if acts {
@@ -2230,6 +2344,100 @@ fn hidden(
             depth.unhidden_by_error += 1;
         }
     }
+    Ok(())
+}
+
+/// T19: `a`'s prompt and the adds it sends.
+fn prompted(
+    before: &State,
+    key: Option<Key>,
+    after: &State,
+    commands: &[Command],
+    oracle: &mut Oracle,
+    depth: &mut Depth,
+) -> Result<(), TestCaseError> {
+    let adds: Vec<&Action> = commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Run(action @ Action::AddTalk(_), reach) => {
+                assert_eq!(*reach, Reach::Remote);
+                Some(action)
+            }
+            _ => None,
+        })
+        .collect();
+    let typed = before.prompt.as_deref().map(str::trim);
+    let sends =
+        key == Some(Key::Enter) && !before.quitting && typed.is_some_and(|line| !line.is_empty());
+    if sends {
+        let line = typed.expect("typed").to_owned();
+        prop_assert_eq!(
+            commands,
+            [Command::Run(Action::AddTalk(line), Reach::Remote)]
+        );
+        depth.adds += 1;
+    } else {
+        prop_assert!(
+            adds.is_empty(),
+            "{adds:?} after {key:?} on {:?}",
+            before.prompt
+        );
+    }
+    // While the prompt is typed, a key sends nothing else and moves
+    // nothing: ctrl-c quits, as everywhere.
+    if before.prompt.is_some() && !before.quitting && key.is_some_and(|key| key != Key::Ctrl('c')) {
+        prop_assert!(sends || commands.is_empty(), "{commands:?} after {key:?}");
+        prop_assert_eq!(&after.cursors, &before.cursors);
+        prop_assert_eq!(
+            (after.focus, after.in_preview),
+            (before.focus, before.in_preview)
+        );
+        prop_assert!(after.question.is_none() && !after.help && !after.typing);
+    }
+    // `a` opens the prompt where a key acts as itself, the preview too,
+    // with the line kept last; nowhere else.
+    let opens = key == Some(Key::Char('a'))
+        && !before.quitting
+        && !before.typing
+        && before.prompt.is_none()
+        && before.question.is_none()
+        && !before.help;
+    // The line as the keys typed it: only Esc, Enter and a quit end it,
+    // whatever else comes (a reload, an answer, the clock, a click).
+    let quits = key == Some(Key::Ctrl('c'))
+        || (before.prompt.is_none() && key == Some(Key::Char('q')))
+        || (after.quitting && !before.quitting)
+        || commands.contains(&Command::Quit);
+    if opens {
+        let want = oracle.failed_adds.pop().unwrap_or_default();
+        if !want.is_empty() {
+            depth.add_reopened += 1;
+        }
+        oracle.prompt = Some(want);
+    } else if let Some(line) = oracle.prompt.as_mut() {
+        match key {
+            _ if quits => oracle.prompt = None,
+            Some(Key::Esc | Key::Enter) => oracle.prompt = None,
+            Some(Key::Backspace) => {
+                line.pop();
+            }
+            Some(Key::Char(c)) => line.push(c),
+            _ => {}
+        }
+    }
+    prop_assert_eq!(&after.prompt, &oracle.prompt, "after {:?}", key);
+    // Typed into the prompt, a key clears no message: it hides them.
+    if key.is_some()
+        && before.prompt.is_some()
+        && after.prompt.is_some()
+        && before.messages.len() < MESSAGES
+    {
+        for message in &before.messages {
+            prop_assert!(after.messages.contains(message), "{message:?} cleared");
+        }
+    }
+    // No failed line is lost but by Esc or a quit.
+    prop_assert_eq!(&after.failed_adds, &oracle.failed_adds);
     Ok(())
 }
 
@@ -2479,6 +2687,12 @@ fn the_traces_get_deep() {
         ("kept_note_through_key", depth.kept_note_through_key > 0),
         ("hidden_while_busy", depth.hidden_while_busy > 0),
         ("unhidden_by_error", depth.unhidden_by_error > 0),
+        ("adds", depth.adds > 0),
+        ("add_reopened", depth.add_reopened > 0),
+        ("add_ok_beside_add", depth.add_ok_beside_add > 0),
+        ("add_failed_beside_add", depth.add_failed_beside_add > 0),
+        ("add_failed_while_typing", depth.add_failed_while_typing > 0),
+        ("esc_prompt", depth.esc_prompt > 0),
     ];
     let missed: Vec<&str> = reached
         .iter()

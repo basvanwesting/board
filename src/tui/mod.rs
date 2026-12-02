@@ -47,8 +47,10 @@ use ratatui::{DefaultTerminal, Terminal};
 
 use crate::board::Board;
 use crate::brief::Stamp;
+use crate::doc::Text;
 use crate::error::Error;
 use crate::id::{BacklogId, BriefId, ChoreId};
+use crate::list::Line;
 use crate::project::{Project, ProjectName};
 use crate::sync::Note;
 use data::Data;
@@ -244,6 +246,7 @@ pub enum Work {
     First(BriefId),
     Sync,
     Count,
+    AddTalk(String),
 }
 
 /// The worker alone, given the jobs the state sends: each write kept on
@@ -264,6 +267,7 @@ pub fn work_headless(board: Board, jobs: Vec<Work>) -> Vec<Result<String, String
                 Work::Drop(id) => write(Action::Drop(id)),
                 Work::First(id) => write(Action::First(id)),
                 Work::Sync => write(Action::Sync),
+                Work::AddTalk(line) => write(Action::AddTalk(line)),
             };
             match run(job) {
                 Event::Ran(_, result) => result,
@@ -610,10 +614,23 @@ fn worker(board: Board, messages: Sender<Message>) -> impl FnMut(Job) -> Event +
                     },
                 ),
                 Action::Sync => board.sync().map(|()| "synced".to_owned()),
+                Action::AddTalk(line) => add_talk(&board, line),
             };
             Event::Ran(action, result.map_err(|error| error.to_string()))
         }
     }
+}
+
+/// `a`'s add, as `board add talk "<line>"` with the line on stdin runs
+/// it: the line is the title and the first entry. Answered `add t9`, as
+/// the bottom line names the other writes, where the CLI prints the bare
+/// id. What the CLI refuses in either is refused here by the same rules.
+fn add_talk(board: &Board, line: &str) -> Result<String, Error> {
+    let refused = |why: &dyn std::fmt::Display| Error::Usage(format!("add talk: {why}"));
+    let title = Line::new(line).map_err(|why| refused(&why))?;
+    let words = Text::new(line.as_bytes()).map_err(|why| refused(&why))?;
+    let id = board.add_talk(&title, &words, None)?;
+    Ok(format!("add {id}"))
 }
 
 /// What asks git which briefs have unpushed commits: on a thread of its

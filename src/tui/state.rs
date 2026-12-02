@@ -169,6 +169,9 @@ pub(crate) enum Action {
     /// `queue <id>`: `Q` on a parked brief, confirmed.
     Queue(BriefId),
     Sync,
+    /// `add talk "<line>"` with the line as its first entry too: `a`, a
+    /// line typed in its prompt, Enter. Trimmed and not empty.
+    AddTalk(String),
 }
 
 /// Whether a write goes out to the remote, or stays on the clone as
@@ -188,7 +191,10 @@ impl Action {
     pub(crate) fn reach(&self) -> Reach {
         match self {
             Action::Done(_) | Action::Drop(_) => Reach::Clone,
-            Action::First(_) | Action::Queue(_) | Action::Sync => Reach::Remote,
+            // An add hands out an id, which only the remote can.
+            Action::First(_) | Action::Queue(_) | Action::Sync | Action::AddTalk(_) => {
+                Reach::Remote
+            }
         }
     }
 }
@@ -202,6 +208,7 @@ impl fmt::Display for Action {
             Action::First(id) => write!(f, "queue {id} --first"),
             Action::Queue(id) => write!(f, "queue {id}"),
             Action::Sync => f.write_str("sync"),
+            Action::AddTalk(_) => f.write_str("add talk"),
         }
     }
 }
@@ -447,7 +454,9 @@ impl Question {
             Action::Done(_) => "done",
             Action::Drop(_) => "drop",
             Action::Queue(_) => "queue",
-            Action::First(_) | Action::Sync => unreachable!("only d, x and Q ask"),
+            Action::First(_) | Action::Sync | Action::AddTalk(_) => {
+                unreachable!("only d, x and Q ask")
+            }
         };
         format!("{verb} {}? y/n", self.text)
     }
@@ -500,6 +509,14 @@ pub(crate) struct State {
     filters: [Option<String>; 4],
     /// Keys go into the focused panel's filter.
     typing: bool,
+    /// `a`: keys go into this line, the title and first entry of a talk
+    /// to add, typed on the bottom line.
+    prompt: Option<String>,
+    /// The lines of adds answered with an error, in the order answered:
+    /// `a` opens the prompt with the last of them, so a line typed is lost
+    /// only by the owner's Esc or a quit. Not reopened by itself: the keys
+    /// pressed when the answer comes are meant for the lists.
+    failed_adds: Vec<String>,
     /// `g` was pressed: a second one goes to the top.
     pending_g: bool,
     /// A `y` was the last key, on this item: a `y` now yanks the whole of
@@ -548,6 +565,8 @@ impl State {
             cursors: Default::default(),
             filters: Default::default(),
             typing: false,
+            prompt: None,
+            failed_adds: Vec::new(),
             pending_g: false,
             pending_y: None,
             help: false,
@@ -668,8 +687,11 @@ impl State {
                 _ => Vec::new(),
             };
         }
-        // Esc does nothing but its one thing, so the message stays.
-        if key != Key::Esc {
+        // Esc does nothing but its one thing, so the message stays. Nor a
+        // key typed into `a`'s prompt, which hides the messages while it is
+        // typed: one cleared there, an add's error among them, would never
+        // have been read.
+        if key != Key::Esc && self.prompt.is_none() {
             self.clear_messages();
             self.call_off_edit(key == Key::Char('e'));
         }
@@ -678,6 +700,9 @@ impl State {
         if self.typing {
             self.type_filter(key);
             return Vec::new();
+        }
+        if self.prompt.is_some() {
+            return self.type_prompt(key);
         }
         // Asked once: `y` is yes, any other key no, Esc too.
         if let Some(question) = self.question.take() {
@@ -739,6 +764,7 @@ impl State {
             Key::Char('Q') => self.ask_release(),
             Key::Char('e') => commands.extend(self.edit_key()),
             Key::Char('r') => commands.extend(self.run(Action::Sync)),
+            Key::Char('a') => self.prompt = Some(self.failed_adds.pop().unwrap_or_default()),
             // The id at once, as `gg` is read: no timer for a key that can
             // answer now; a `y` as the very next key then takes the whole
             // item instead, and a third starts over.
@@ -780,7 +806,12 @@ impl State {
     /// unrelated key clears (the messages, a `g` or `y` waiting for its
     /// second key, an edit waited for).
     fn mouse(&mut self, mouse: Mouse) -> Vec<Command> {
-        if self.quitting || self.typing || self.question.is_some() || self.help {
+        if self.quitting
+            || self.typing
+            || self.prompt.is_some()
+            || self.question.is_some()
+            || self.help
+        {
             return Vec::new();
         }
         // Where the click is, on the screen as drawn.
@@ -966,6 +997,30 @@ impl State {
         }
     }
 
+    /// A key in `a`'s prompt, as in the filter: a character is text, Enter
+    /// adds the talk, Esc drops the line.
+    fn type_prompt(&mut self, key: Key) -> Vec<Command> {
+        let Some(line) = self.prompt.as_mut() else {
+            return Vec::new();
+        };
+        match key {
+            Key::Esc => self.prompt = None,
+            Key::Enter => {
+                let line = self.prompt.take().unwrap_or_default();
+                let line = line.trim();
+                if !line.is_empty() {
+                    return self.run(Action::AddTalk(line.to_owned()));
+                }
+            }
+            Key::Backspace => {
+                line.pop();
+            }
+            Key::Char(c) => line.push(c),
+            Key::Ctrl(_) | Key::Tab | Key::BackTab | Key::Up | Key::Down => {}
+        }
+        Vec::new()
+    }
+
     /// `[` (`by` -1) or `]` (1): the focused panel's next tab that way,
     /// none past the ends; nothing in a panel of one tab.
     fn step_tab(&mut self, by: isize) {
@@ -1027,6 +1082,7 @@ impl State {
         }
         let mut commands = Vec::new();
         self.question = None;
+        self.prompt = None;
         self.edit_wanted = None;
         if self.owed.is_some() {
             commands.extend(self.run(Action::Sync));
@@ -1047,7 +1103,7 @@ impl State {
         match action {
             Action::Done(_) | Action::Drop(_) => self.owed = Some(self.now),
             Action::Sync => self.owed = None,
-            Action::First(_) | Action::Queue(_) => {}
+            Action::First(_) | Action::Queue(_) | Action::AddTalk(_) => {}
         }
         self.writes.push_back(action.clone());
         let reach = action.reach();
@@ -1397,6 +1453,9 @@ impl State {
         } else {
             Lasts::Key
         };
+        if let (Action::AddTalk(line), Err(_)) = (action, &result) {
+            self.failed_adds.push(line.clone());
+        }
         match result {
             Ok(said) => self.say(said, false),
             Err(why) => self.say_lasting(why, true, error_lasts),
@@ -1712,6 +1771,11 @@ impl State {
 
     pub fn filter(&self, panel: Panel) -> Option<&str> {
         self.filters[panel as usize].as_deref()
+    }
+
+    /// The line of `a`'s prompt, while it is typed.
+    pub fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref()
     }
 
     pub fn typing(&self) -> bool {

@@ -292,6 +292,48 @@ fn main() {
     worker(vec![Work::First(BriefId::new(second))]);
     assert_eq!(world.remote_main(), a.main());
     assert_eq!(world.remote_log()[0], format!("proj: {second} first"));
+
+    // `a`, a line, Enter, the end of the input: the talk is on the remote,
+    // the line its title and its first, the owner's, entry.
+    let talks = world.remote_files("proj/talks");
+    tui(&a, "aWash the windows\r");
+    let added: Vec<String> = world
+        .remote_files("proj/talks")
+        .into_iter()
+        .filter(|file| !talks.contains(file))
+        .collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    let talk = text(world.remote_file(&added[0]));
+    assert!(talk.contains("\nstatus: discussing\n"), "{talk}");
+    assert!(talk.contains("\n# Wash the windows\n"), "{talk}");
+    assert!(talk.ends_with(" owner\n\nWash the windows\n"), "{talk}");
+
+    // The worker, given an add: its answer names the new talk.
+    let [answer] = &board::tui::work_headless(
+        board_of(&a),
+        vec![Work::AddTalk("Clean the gutter".to_owned())],
+    )[..] else {
+        panic!("one answer");
+    };
+    let said = answer.clone().expect("added");
+    let id = said.strip_prefix("add ").expect("add <id>");
+    let talk = text(world.remote_file(&format!("proj/talks/{id}.md")));
+    assert!(talk.contains("\n# Clean the gutter\n"), "{talk}");
+    assert!(talk.ends_with(" owner\n\nClean the gutter\n"), "{talk}");
+
+    // Offline the add is refused and leaves nothing on the clone.
+    a.set_online(false);
+    let main = a.main();
+    let [answer] = &board::tui::work_headless(
+        board_of(&a),
+        vec![Work::AddTalk("Paint the fence".to_owned())],
+    )[..] else {
+        panic!("one answer");
+    };
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(a.main(), main);
+    assert_eq!(a.status(), "");
+    a.set_online(true);
 }
 
 /// The id a write that adds prints.

@@ -13,7 +13,7 @@ use crate::board::Shown;
 use crate::brief::Status;
 use crate::talk::TalkStatus;
 
-const HELP: [(&str, &str); 22] = [
+const HELP: [(&str, &str); 23] = [
     ("j k", "down, up"),
     ("wheel", "down, up, as j k"),
     ("gg G", "first, last"),
@@ -30,10 +30,11 @@ const HELP: [(&str, &str); 22] = [
     ("Q", "queue the parked brief, asked first (y/n)"),
     ("e", "edit the talk, the brief or the item in $EDITOR"),
     ("r", "sync: commit hand edits, fetch, push"),
+    ("a", "add a talk: a line, Enter; Esc drops it"),
     ("y Y yy", "yank the id, the line, the whole item"),
     (
         "Esc",
-        "leave the preview, close help, answer no, clear the filter",
+        "leave the preview, close help, answer no, clear the filter, drop the talk typed",
     ),
     ("?", "help"),
     ("q", "quit, once the writes are done; q again: now"),
@@ -274,6 +275,10 @@ pub(crate) fn age(seconds: u64) -> String {
 }
 
 fn draw_status(frame: &mut Frame, state: &State, area: Rect) {
+    if let Some(line) = state.prompt() {
+        draw_prompt(frame, line, area);
+        return;
+    }
     let now = state.now().unix();
     let sync = state.sync();
     let dot = || Span::raw(" · ");
@@ -386,6 +391,38 @@ fn draw_status(frame: &mut Frame, state: &State, area: Rect) {
         Paragraph::new(hints.style(Style::new().add_modifier(Modifier::DIM))),
         hints_area,
     );
+}
+
+/// `a`'s prompt, in place of the whole bottom line while it is typed: the
+/// filter is typed in its panel's title, and there is no room there for a
+/// talk's title. A line wider than the screen shows its end, so what is
+/// being typed stays in sight.
+fn draw_prompt(frame: &mut Frame, line: &str, area: Rect) {
+    let label = " talk: ";
+    let hints = "  Enter add  Esc drop ";
+    let room = usize::from(area.width).saturating_sub(label.len() + 1);
+    // By the cells drawn, not the chars: a wide char takes two.
+    let mut shown = line;
+    while Span::raw(shown).width() > room {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    let mut spans = vec![
+        Span::styled(
+            label,
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(shown.to_owned()),
+        Span::raw("▏"),
+    ];
+    if Line::from(spans.clone()).width() + hints.len() <= usize::from(area.width) {
+        spans.push(Span::styled(
+            hints,
+            Style::new().add_modifier(Modifier::DIM),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_help(frame: &mut Frame, body: Rect) {
@@ -897,6 +934,35 @@ mod tests {
         let line = &screen(&ran)[13];
         assert!(line.contains(" · done c12: no chore c12"), "{line}");
         assert!(!line.contains('…'), "{line}");
+    }
+
+    /// `a`'s prompt takes the bottom line with what is typed; on a narrow
+    /// screen a longer line shows its end and the mark. Help lists `a`.
+    #[test]
+    fn the_add_prompt_is_drawn_on_the_bottom_line() {
+        let typed = press(state(160, 14), "aWash the windows");
+        let line = &screen(&typed)[13];
+        assert!(line.starts_with(" talk: Wash the windows▏"), "{line}");
+        assert!(line.contains("Enter add  Esc drop"), "{line}");
+        let long = "a".to_owned() + &"x".repeat(50) + "the end";
+        let narrow = press(state(40, 14), &long);
+        let line = &screen(&narrow)[13];
+        assert!(line.starts_with(" talk: x"), "{line}");
+        assert!(line.trim_end().ends_with("the end▏"), "{line}");
+        let wide = press(state(40, 14), &("a".to_owned() + &"字".repeat(30) + "end"));
+        let line = &screen(&wide)[13];
+        assert!(line.trim_end().ends_with("end▏"), "{line}");
+        let fixed = press(state(160, 14), "aWash thexx");
+        let fixed = fixed.step(Event::Key(Key::Backspace)).0;
+        let fixed = fixed.step(Event::Key(Key::Backspace)).0;
+        let line = &screen(&press(fixed, " windows"))[13];
+        assert!(line.starts_with(" talk: Wash the windows▏"), "{line}");
+        let help = screen(&press(state(160, 40), "?")).join("\n");
+        assert!(help.contains(" a "), "{help}");
+        assert!(
+            help.contains("add a talk: a line, Enter; Esc drops it"),
+            "{help}"
+        );
     }
 
     /// A done out hides its chore at once, whatever the worker is doing:
