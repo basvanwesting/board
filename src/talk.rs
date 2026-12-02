@@ -9,6 +9,7 @@
 //!
 //! id: t7
 //! status: asked
+//! from: 128                           optional: the brief or backlog item asked about
 //! created: 2026-12-01T10:17:41Z
 //! asked: 2026-12-01T10:20:00Z         since when it waits on the owner
 //! filed: …                            once filed
@@ -36,13 +37,20 @@
 //! backlog item (owner, 2026-12-01: "I'm fine with retiring the talk itself
 //! into new briefs"). Filed, it stays a closed record in `talks/done/`, as
 //! a brief does ("I would just use filed, exactly like briefs").
+//!
+//! A talk starts from the owner's words, or, with `from:`, from the
+//! planner's question about a brief's report or a backlog item (owner,
+//! 2026-12-02: a question asked only in the conversation "is typically how
+//! we loose things"). Then the question is its first entry and it starts
+//! asked. No third author: the report or the item stays the record of what
+//! is asked about, and `from:` points at it.
 
 use std::fmt;
 use std::str::FromStr;
 
 use crate::brief::{BadStatus, Stamp};
 use crate::doc::{BodyLine, Doc, EntryText};
-use crate::id::TalkId;
+use crate::id::{TalkFrom, TalkId};
 use crate::list::Line;
 use crate::project::{BoardPath, ProjectName};
 use crate::raw;
@@ -159,7 +167,7 @@ impl TalkTransition {
 pub enum Speaker {
     /// `add talk` and `amend`.
     Owner,
-    /// `ask`.
+    /// `ask`, and `add talk --from`.
     Planner,
     /// `file`: what became of the talk, the last entry.
     Filed,
@@ -185,18 +193,40 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// A new talk's file: `id`, `status: discussing`, `created`, the title,
-    /// and `## Talk` with the owner's words as its first entry.
-    pub(crate) fn new(id: TalkId, created: Stamp, title: &Line, words: &EntryText) -> Talk {
+    /// A new talk's file: `id`, its status, `created`, the title, and
+    /// `## Talk` with `words` as its first entry. Without `from`, the
+    /// owner's words, `discussing`. With it, the planner's question about
+    /// that brief or backlog item: `from:`, and `asked` with `asked:` at
+    /// creation, as a move to asked stamps it, so its wait counts from then.
+    pub(crate) fn new(
+        id: TalkId,
+        created: Stamp,
+        title: &Line,
+        words: &EntryText,
+        from: Option<TalkFrom>,
+    ) -> Talk {
+        let (status, speaker, from, asked) = match from {
+            None => (
+                TalkStatus::Discussing,
+                Speaker::Owner,
+                String::new(),
+                String::new(),
+            ),
+            Some(from) => (
+                TalkStatus::Asked,
+                Speaker::Planner,
+                format!("from: {from}\n"),
+                format!("asked: {created}\n"),
+            ),
+        };
         let mut doc = Doc::parse(
             format!(
-                "id: {id}\nstatus: {}\ncreated: {created}\n\n# {}\n\n## {TALK}\n",
-                TalkStatus::Discussing,
+                "id: {id}\nstatus: {status}\n{from}created: {created}\n{asked}\n# {}\n\n## {TALK}\n",
                 title.as_str()
             )
             .as_bytes(),
         );
-        doc.append_entry(TALK, created, Some(Speaker::Owner.as_str()), words);
+        doc.append_entry(TALK, created, Some(speaker.as_str()), words);
         Talk { doc }
     }
 
@@ -223,6 +253,12 @@ impl Talk {
             .ok()
             .and_then(|word| word.parse().ok())
             .ok_or_else(|| BadStatus::Unknown(String::from_utf8_lossy(value).into_owned()))
+    }
+
+    /// The brief or backlog item the talk asks about, `from:` as written;
+    /// `None` without one, or empty.
+    pub fn from(&self) -> Option<&[u8]> {
+        self.get("from").filter(|from| !from.is_empty())
     }
 
     /// Since when the talk waits on the owner: `asked:`, when readable.
@@ -491,6 +527,7 @@ mod tests {
             stamp("2026-12-01T10:00:00Z"),
             &title,
             &entry("I want dark mode."),
+            None,
         ));
         let mut expected = "id: t7\nstatus: discussing\ncreated: 2026-12-01T10:00:00Z\n\n\
                             # Dark mode\n\n## Talk\n\n\

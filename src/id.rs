@@ -318,6 +318,45 @@ impl FromStr for ListId {
     }
 }
 
+/// What a talk opened by the planner's question comes from (`add talk
+/// --from`): a brief, whose report holds the finding or deviation asked
+/// about, or a backlog item. Not a chore, the user's own action, nor a
+/// talk, which takes a question by `ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TalkFrom {
+    Brief(BriefId),
+    Backlog(BacklogId),
+}
+
+impl From<TalkFrom> for ItemId {
+    fn from(id: TalkFrom) -> ItemId {
+        match id {
+            TalkFrom::Brief(id) => ItemId::Brief(id),
+            TalkFrom::Backlog(id) => ItemId::Backlog(id),
+        }
+    }
+}
+
+impl fmt::Display for TalkFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ItemId::from(*self).fmt(f)
+    }
+}
+
+impl FromStr for TalkFrom {
+    type Err = InvalidId;
+
+    fn from_str(s: &str) -> Result<TalkFrom, InvalidId> {
+        match s.parse() {
+            Ok(ItemId::Brief(id)) => Ok(TalkFrom::Brief(id)),
+            Ok(ItemId::Backlog(id)) => Ok(TalkFrom::Backlog(id)),
+            Ok(ItemId::Chore(_) | ItemId::Talk(_)) | Err(_) => {
+                Err(InvalidId::new(s, Wanted::TalkFrom))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wanted {
     Brief,
@@ -326,6 +365,7 @@ enum Wanted {
     Talk,
     ListItem,
     Item,
+    TalkFrom,
 }
 
 /// A word that is not the id a command asked for.
@@ -353,6 +393,7 @@ impl fmt::Display for InvalidId {
             Wanted::Talk => "a talk id like t7",
             Wanted::ListItem => "a chore or backlog id like c12 or b41",
             Wanted::Item => "an id like 128, c12, b41 or t7",
+            Wanted::TalkFrom => "a brief number or a backlog id like 128 or b41",
         };
         write!(f, "`{}` is not {wanted}", self.word)
     }
@@ -443,6 +484,26 @@ mod tests {
         );
         for not_one in ["", "12", "c0", "c012", "x1"] {
             assert!(not_one.parse::<ListId>().is_err(), "{not_one}");
+        }
+    }
+
+    #[test]
+    fn a_talk_comes_from_a_brief_or_a_backlog_item() {
+        assert_eq!("128".parse(), Ok(TalkFrom::Brief(BriefId(128))));
+        assert_eq!("b41".parse(), Ok(TalkFrom::Backlog(BacklogId(41))));
+        assert_eq!(
+            ("128".parse::<TalkFrom>().unwrap().to_string()),
+            "128".to_owned()
+        );
+        assert_eq!(
+            ("b41".parse::<TalkFrom>().unwrap().to_string()),
+            "b41".to_owned()
+        );
+        for not_one in ["c12", "t7", "", "b0", "x"] {
+            assert_eq!(
+                not_one.parse::<TalkFrom>().unwrap_err().to_string(),
+                format!("`{not_one}` is not a brief number or a backlog id like 128 or b41")
+            );
         }
     }
 

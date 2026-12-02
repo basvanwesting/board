@@ -456,6 +456,7 @@ mod tests {
             status: Some(status),
             title: title.as_bytes().to_vec(),
             asked: asked.map(|minutes| Stamp::from_unix(NOW - minutes * 60).unwrap()),
+            from: None,
         };
         TalkItem::sample(
             &ProjectName::parse("shop").unwrap(),
@@ -639,6 +640,35 @@ mod tests {
         assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
         let (x, y) = find(&buffer, "t1 discussing");
         assert!((x + 3..x + 13).all(|x| buffer[(x, y)].fg == Color::Reset));
+    }
+
+    /// A talk opened by the planner's question shows what it asks about,
+    /// on both tabs, as a backlog item shows where it came from.
+    #[test]
+    fn a_talk_shows_what_it_comes_from() {
+        let from = |mut item: TalkItem, from: &str| {
+            item.row.from = Some(from.as_bytes().to_vec());
+            item
+        };
+        let data = with_talks(vec![
+            from(
+                talk(4, TalkStatus::Asked, "Keep the clock", Some(10)),
+                "126",
+            ),
+            talk(5, TalkStatus::Discussing, "Search", None),
+            from(talk(6, TalkStatus::Filed, "Cache", None), "b41"),
+        ]);
+        let open = rows_of(&screen(&press(state_of(data.clone(), 100, 24), "1")), '1');
+        assert!(
+            open[0].starts_with("▶t4 asked Keep the clock  (from 126) ")
+                && open[0].ends_with(" 10m"),
+            "{open:?}"
+        );
+        assert_eq!(open[1], " t5 discussing Search");
+        assert_eq!(
+            rows_of(&screen(&press(state_of(data, 100, 24), "1]")), '1'),
+            ["▶t6 filed Cache  (from b41)"]
+        );
     }
 
     #[test]

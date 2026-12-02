@@ -560,6 +560,7 @@ fn data(files: &Files) -> Data {
                 title: format!("talk {id} ü").into_bytes(),
                 asked: (status == Some(TalkStatus::Asked))
                     .then(|| stamp(1_000_000 - u64::from(ago) * 60)),
+                from: None,
             };
             let text = format!(
                 "id: t{id}\nstatus: {}\n\n# talk {id} ü\n\n## Talk\n\n### x owner\n\nwords\n",

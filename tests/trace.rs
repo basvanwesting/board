@@ -197,8 +197,10 @@ enum Op {
         pick: Index,
         trailer: bool,
     },
-    /// `add talk`: a title token, and a token as the owner's words.
-    AddTalk,
+    /// `add talk`: a title token, and a token as the owner's words; or,
+    /// with `--from` a brief (false) or a backlog item (true) of the clone
+    /// or the remote, picked when the step runs, as the planner's question.
+    AddTalk(Option<(bool, Index)>),
     /// `ask`, `amend` or `file` of an open talk of the clone or the remote,
     /// picked when the step runs: a token as the entry's text.
     Talk(TalkWrite, Index),
@@ -357,7 +359,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => any::<Index>().prop_map(Op::Report),
         2 => (any::<Index>(), prop::bool::weighted(0.8))
             .prop_map(|(pick, trailer)| Op::File { pick, trailer }),
-        1 => Just(Op::AddTalk),
+        1 => prop::option::of((any::<bool>(), any::<Index>())).prop_map(Op::AddTalk),
         2 => (talk_write(), any::<Index>()).prop_map(|(write, pick)| Op::Talk(write, pick)),
         1 => any::<Index>().prop_map(Op::RetitleTalk),
     ]
@@ -382,7 +384,7 @@ fn local_op() -> impl Strategy<Value = Op> {
             Op::AddChore { .. }
                 | Op::AddBacklog
                 | Op::AddWithBody { .. }
-                | Op::AddTalk
+                | Op::AddTalk(_)
                 | Op::NewBrief
                 | Op::Next
                 | Op::Queue { .. }
@@ -703,49 +705,56 @@ fn parked_through() -> impl Strategy<Value = Vec<Step>> {
 /// times filed or deleted by hand. Left to chance, two clones seldom write
 /// one talk between syncs, and a talk is seldom asked, answered and filed.
 fn talked() -> impl Strategy<Value = Vec<Step>> {
-    (who(), any::<Index>(), any::<bool>(), 0..3u8).prop_map(|(who, pick, by_hand, end)| {
-        let other = who.other();
-        let cmd = |who, op| Step::Cmd {
-            who,
-            op,
-            fault: None,
-        };
-        let mut steps = vec![
-            cmd(who, Op::AddTalk),
-            Step::Sync { who: other },
-            Step::Net {
-                who: other,
-                online: false,
-            },
-        ];
-        steps.push(if by_hand {
-            Step::HandEdit {
-                who: other,
-                edit: Edit::TalkLine(pick),
-            }
-        } else {
-            cmd(other, Op::Talk(TalkWrite::Amend, pick))
-        });
-        steps.extend([
-            cmd(who, Op::Talk(TalkWrite::Ask, pick)),
-            Step::Net {
-                who: other,
-                online: true,
-            },
-            Step::Sync { who: other },
-            cmd(other, Op::Talk(TalkWrite::Ask, pick)),
-            cmd(who, Op::Talk(TalkWrite::Amend, pick)),
-        ]);
-        match end {
-            0 => steps.push(cmd(who, Op::Talk(TalkWrite::File, pick))),
-            1 => steps.push(Step::HandEdit {
+    (
+        who(),
+        any::<Index>(),
+        any::<bool>(),
+        0..3u8,
+        prop::option::of((any::<bool>(), any::<Index>())),
+    )
+        .prop_map(|(who, pick, by_hand, end, from)| {
+            let other = who.other();
+            let cmd = |who, op| Step::Cmd {
                 who,
-                edit: Edit::DeleteTalk(pick),
-            }),
-            _ => {}
-        }
-        steps
-    })
+                op,
+                fault: None,
+            };
+            let mut steps = vec![
+                cmd(who, Op::AddTalk(from)),
+                Step::Sync { who: other },
+                Step::Net {
+                    who: other,
+                    online: false,
+                },
+            ];
+            steps.push(if by_hand {
+                Step::HandEdit {
+                    who: other,
+                    edit: Edit::TalkLine(pick),
+                }
+            } else {
+                cmd(other, Op::Talk(TalkWrite::Amend, pick))
+            });
+            steps.extend([
+                cmd(who, Op::Talk(TalkWrite::Ask, pick)),
+                Step::Net {
+                    who: other,
+                    online: true,
+                },
+                Step::Sync { who: other },
+                cmd(other, Op::Talk(TalkWrite::Ask, pick)),
+                cmd(who, Op::Talk(TalkWrite::Amend, pick)),
+            ]);
+            match end {
+                0 => steps.push(cmd(who, Op::Talk(TalkWrite::File, pick))),
+                1 => steps.push(Step::HandEdit {
+                    who,
+                    edit: Edit::DeleteTalk(pick),
+                }),
+                _ => {}
+            }
+            steps
+        })
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
@@ -1164,8 +1173,9 @@ enum Subject {
     /// The brief, and the backlog ids its `closes:` named when the step
     /// began.
     File(u32, Vec<Id>),
-    /// `add talk`: the title token, and the token of the owner's words.
-    AddTalk(String, String),
+    /// `add talk`: the title token, the token of its first entry, and
+    /// whether it came `--from` a brief or item (the planner's question).
+    AddTalk(String, String, bool),
     /// `ask`, `amend` or `file` of talk `n`, with the token of its entry.
     Talk(TalkWrite, u32, String),
     /// `retitle` of talk `n`, and the mark its new title ends with.
@@ -1256,7 +1266,7 @@ impl Subject {
     fn input(&self) -> Option<String> {
         match self {
             Subject::Amend(_, token) | Subject::Report(_, token) => Some(format!("body {token}\n")),
-            Subject::AddTalk(_, token)
+            Subject::AddTalk(_, token, _)
             | Subject::Talk(TalkWrite::Ask | TalkWrite::Amend, _, token) => {
                 Some(format!("{token}\n"))
             }
@@ -1441,6 +1451,8 @@ struct Depth {
     files_added_by_hand: u32,
     misnamed_by_hand: u32,
     talks_added: u32,
+    /// `add talk --from`: the planner's question as the first entry.
+    talks_added_from: u32,
     /// `ask` that left a talk asked.
     talks_asked: u32,
     /// `amend` that resumed an asked talk.
@@ -1513,6 +1525,7 @@ impl Depth {
         self.files_added_by_hand += other.files_added_by_hand;
         self.misnamed_by_hand += other.misnamed_by_hand;
         self.talks_added += other.talks_added;
+        self.talks_added_from += other.talks_added_from;
         self.talks_asked += other.talks_asked;
         self.talks_answered += other.talks_answered;
         self.talks_filed += other.talks_filed;
@@ -2155,13 +2168,20 @@ impl<'w> Oracle<'w> {
                 (args, Subject::File(number, self.closes_of(who, number)))
             }
             Op::Next => (owned(&["next"]), Subject::Next),
-            Op::AddTalk => {
+            Op::AddTalk(from) => {
                 let (title, words) = (self.token(), self.token());
-                self.talk_speakers.insert(words.clone(), "owner");
-                (
-                    owned(&["add", "talk", &title]),
-                    Subject::AddTalk(title, words),
-                )
+                let mut args = owned(&["add", "talk", &title]);
+                // With `--from`, the words are the planner's question.
+                let speaker = match from {
+                    None => "owner",
+                    Some((backlog, index)) => {
+                        let kind = if *backlog { 2 } else { 0 };
+                        args.extend(["--from".to_owned(), self.target(who, (kind, *index))]);
+                        "planner"
+                    }
+                };
+                self.talk_speakers.insert(words.clone(), speaker);
+                (args, Subject::AddTalk(title, words, from.is_some()))
             }
             Op::Talk(write, pick) => {
                 let ids = self.talk_ids(who, true);
@@ -2822,11 +2842,11 @@ impl<'w> Oracle<'w> {
             | Op::First(_)
             | Op::After { .. }
             | Op::Next
-            | Op::AddTalk => return Ok(()),
+            | Op::AddTalk(_) => return Ok(()),
             // An open talk to write to, made as the owner's words would.
             Op::Talk(..) | Op::RetitleTalk(_) => {
                 if self.talk_ids(who, true).is_empty() {
-                    self.command(who, &Op::AddTalk, None, false)?;
+                    self.command(who, &Op::AddTalk(None), None, false)?;
                 }
                 return Ok(());
             }
@@ -3725,8 +3745,8 @@ impl<'w> Oracle<'w> {
             Subject::File(number, closes) => {
                 self.judge_file(who, run, pushed, *number, closes)?;
             }
-            Subject::AddTalk(title, words) => {
-                self.judge_add_talk(who, run, (offline, fault), (title, words))?;
+            Subject::AddTalk(title, words, from) => {
+                self.judge_add_talk(who, run, (offline, fault), (title, words, *from))?;
             }
             Subject::Talk(write, id, token) => {
                 self.judge_talk(who, run, pushed, (*write, *id, token))?;
@@ -3778,7 +3798,7 @@ impl<'w> Oracle<'w> {
         who: Who,
         run: &Run,
         (offline, fault): (bool, Option<&Fault>),
-        (title, words): (&str, &str),
+        (title, words, from): (&str, &str, bool),
     ) -> Result<(), TestCaseError> {
         let on_remote: Vec<u32> = self
             .read(2)
@@ -3793,6 +3813,9 @@ impl<'w> Oracle<'w> {
                 let shown: Vec<String> = on_remote.iter().map(|id| format!("t{id}")).collect();
                 prop_assert_eq!(&shown, &vec![run.stdout.trim_end().to_owned()], "{:?}", run);
                 self.depth.talks_added += 1;
+                if from {
+                    self.depth.talks_added_from += 1;
+                }
             }
             None if matches!(fault, Some(Fault::KillAfterPush)) && !on_remote.is_empty() => {}
             Some(_) | None => {
@@ -4925,6 +4948,7 @@ fn the_traces_get_deep() {
     assert!(depth.files_added_by_hand > 0, "{depth:?}");
     assert!(depth.misnamed_by_hand > 0, "{depth:?}");
     assert!(depth.talks_added > 0, "{depth:?}");
+    assert!(depth.talks_added_from > 0, "{depth:?}");
     assert!(depth.talks_asked > 0, "{depth:?}");
     assert!(depth.talks_answered > 0, "{depth:?}");
     assert!(depth.talks_filed > 0, "{depth:?}");

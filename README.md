@@ -16,7 +16,7 @@ Three parties:
 
 Four kinds of item, one board per project:
 
-- **Talks** (`t7`): a feature under discussion between the user and the planner, before it is a brief: the user's words and the planner's questions with their answers, each an entry the tool heads with its time and who spoke. A talk waits on you while it is `asked`, so a question is not lost in the planner's transcript. It never becomes a brief: it ends filed in `talks/done/`, with what became of it (the briefs it yielded, the backlog item it was set aside as, or that it was dropped).
+- **Talks** (`t7`): a feature under discussion between the user and the planner, before it is a brief: the user's words and the planner's questions with their answers, each an entry the tool heads with its time and who spoke. A talk waits on you while it is `asked`, so a question is not lost in the planner's transcript. The planner also opens one with its question about a brief's report or a backlog item, for the same reason: a question only in the conversation gets lost. It never becomes a brief: it ends filed in `talks/done/`, with what became of it (the briefs it yielded, the backlog item it was set aside as, or that it was dropped).
 - **Briefs** (`126`): one markdown file per piece of work: the planner's design, then the worker's questions and report. Numbered per project. Written by the planner, moved along by both; it ends filed.
 - **Chores** (`c12`): an action of the user's that a brief leaves behind (a deploy, an edit on production, something to judge by eye). A file of its own with a title, a group, and when the title does not show how to see it is done, a check: a chore expires unannounced, and the check is how to see it did. It ends deleted, by the user or the planner.
 - **Backlog** (`b41`): an unrefined item for later, a file of its own with a title and a group. Added on the user's word or from a worker's out-of-scope findings; it ends deleted, closed by the brief that resolves it or dropped.
@@ -53,11 +53,11 @@ discussing → filed
 
 | Status | Meaning | Who moves it there | Command |
 |---|---|---|---|
-| `discussing` | The planner is on it: just added, or answered. | you, through the planner | `board add talk "<text>"`, `board amend <id>` |
-| `asked` | The planner asked you a question and waits for your answer; `asked:` says since when. | planner | `board ask <id>` |
+| `discussing` | The planner is on it: just added with your words, or answered. | you, through the planner | `board add talk "<text>"`, `board amend <id>` |
+| `asked` | The planner asked you a question and waits for your answer; `asked:` says since when. Also a talk opened by the planner's question about a brief or a backlog item, asked from the start. | planner | `board ask <id>`, `board add talk "<text>" --from <id>` |
 | `filed` | Concluded; the file moves to `talks/done/`, a closed record. | planner | `board file <id> "<text>"` |
 
-`board add talk "<text>"` reads your words from stdin and prints the new ID; `board ask <id>` and `board amend <id>` read the question and the answer from stdin, so a question carries its options over several lines. `board ls talks` lists the open talks, the asked ones first, the longest waiting first; `board ls talks --status filed` the filed ones, the highest ID first, as filed briefs go by number. A talk set aside for later is a backlog item made from it (`board add backlog "<text>" --from <id>`), and then filed as set aside. A brief can wait on a talk (`board queue <id> --after <id>`) until the talk is filed; a talk waits on nothing.
+`board add talk "<text>"` reads your words from stdin and prints the new ID; `board add talk "<text>" --from <id>`, with a brief's or a backlog item's ID, reads the planner's question about it instead, and the talk starts `asked`, its line ending with `  (from 128)` as a backlog item's does; `board ask <id>` and `board amend <id>` read the question and the answer from stdin, so a question carries its options over several lines. `board ls talks` lists the open talks, the asked ones first, the longest waiting first; `board ls talks --status filed` the filed ones, the highest ID first, as filed briefs go by number. A talk set aside for later is a backlog item made from it (`board add backlog "<text>" --from <id>`), and then filed as set aside. A brief can wait on a talk (`board queue <id> --after <id>`) until the talk is filed; a talk waits on nothing.
 
 ## Install and setup
 
@@ -84,7 +84,7 @@ board-data/
 
 ## Usage
 
-The planner runs `board add talk "<text>"` with your words, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The worker runs `board next`, `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
+The planner runs `board add talk "<text>"` with your words, `board add talk "<text>" --from <id>` with its question about a brief's report or a backlog item, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The worker runs `board next`, `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
 
 A session in `~/Work/shop`, from a backlog item to a filed brief:
 

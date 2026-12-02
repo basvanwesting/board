@@ -27,7 +27,7 @@ pub use board::{
 pub use brief::{BadStatus, Brief, NotABacklogId, Stamp, Status, Transition, TransitionError};
 pub use doc::{EmptyText, EntryText, Section, SplitsSection, Text};
 pub use error::{Error, Exit};
-pub use id::{BacklogId, BriefId, ChoreId, InvalidId, ItemId, ListId, ListKind, TalkId};
+pub use id::{BacklogId, BriefId, ChoreId, InvalidId, ItemId, ListId, ListKind, TalkFrom, TalkId};
 pub use item::{Body, DEFAULT_GROUP, Item, Items, Listed, Row};
 pub use lint::{Finding, Problem, lint};
 pub use list::{Entry, FindError, IdsExhausted, Line};

@@ -10,7 +10,7 @@ use crate::brief::{Stamp, Status};
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::{Failure, Git, Oid};
-use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkId};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom, TalkId};
 use crate::item::{Body, Items, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
@@ -251,14 +251,21 @@ impl Board {
         })
     }
 
-    /// Adds a talk, the owner's words its first entry; gives its new id.
-    /// Refereed, as `add chore` is: the id is good once pushed.
-    pub fn add_talk(&self, title: &Line, words: &Text) -> Result<TalkId, Error> {
+    /// Adds a talk, the owner's words its first entry, or, `from` a brief
+    /// or backlog item, the planner's question about it; gives its new id.
+    /// Refereed, as `add chore` is: the id is good once pushed. What `from`
+    /// names is not looked up, as for `add backlog --from`.
+    pub fn add_talk(
+        &self,
+        title: &Line,
+        words: &Text,
+        from: Option<TalkFrom>,
+    ) -> Result<TalkId, Error> {
         let words = entry(words, "add talk")?;
         let now = now()?;
         self.refereed("add talk", &|tx| {
             let id = tx.alloc_talk()?;
-            ops::add_talk(&mut tx.project, id, title, &words, now);
+            ops::add_talk(&mut tx.project, id, title, &words, from, now);
             Ok((id, format!("add {id}")))
         })
     }
@@ -908,6 +915,8 @@ pub struct TalkRow {
     pub title: Vec<u8>,
     /// Since when it waits on the owner (`asked:`), when readable.
     pub asked: Option<Stamp>,
+    /// The brief or backlog item it asks about (`from:`), as written.
+    pub from: Option<Vec<u8>>,
 }
 
 impl TalkRow {
@@ -917,6 +926,7 @@ impl TalkRow {
             status: file.status().ok(),
             title: file.talk.title().unwrap_or_default().to_vec(),
             asked: file.talk.asked(),
+            from: file.talk.from().map(<[u8]>::to_vec),
         }
     }
 
@@ -943,10 +953,16 @@ impl TalkRow {
     }
 
     /// The row as `board ls` prints it, without the newline: `t7 asked
-    /// <title>`. Bytes, as a title is shown as its file has it.
+    /// <title>`, and `  (from 128)` as on a backlog item's line. Bytes, as
+    /// a title is shown as its file has it.
     pub fn ls_line(&self) -> Vec<u8> {
         let mut line = format!("{} {} ", self.id, self.status_word()).into_bytes();
         line.extend_from_slice(&self.title);
+        if let Some(from) = &self.from {
+            line.extend_from_slice(b"  (from ");
+            line.extend_from_slice(from);
+            line.push(b')');
+        }
         line
     }
 }

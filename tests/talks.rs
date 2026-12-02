@@ -125,6 +125,101 @@ fn a_talk_walks_from_the_owner_s_words_to_filed() {
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
 }
 
+/// A talk opened by the planner's question about a brief's report or a
+/// backlog item: `from:`, asked from its creation, and the question its
+/// one entry, the planner's. (Without `--from`, the walk above: the
+/// owner's words, discussing.)
+#[test]
+fn a_talk_from_a_brief_or_an_item_starts_with_the_planner_s_question() {
+    let world = World::new();
+    let a = world.a();
+    for (title, from, id) in [("Keep the clock", "126", "t1"), ("Cache", "b41", "t2")] {
+        assert_eq!(
+            with_input(
+                &a,
+                &["add", "talk", title, "--from", from],
+                "> The frame counts again.\n\nKeep it?\n"
+            ),
+            format!("{id}\n")
+        );
+        let file = talk_file(&world, &a, &format!("{id}.md"));
+        assert_eq!(
+            mask(&file),
+            format!(
+                "id: {id}\nstatus: asked\nfrom: {from}\ncreated: <time>\nasked: <time>\n\n\
+                 # {title}\n\n## Talk\n\n\
+                 ### <time> planner\n\n> The frame counts again.\n\nKeep it?\n"
+            )
+        );
+        // Asked at its creation: its wait counts from then.
+        let stamp = |key: &str| {
+            file.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(stamp("asked: "), stamp("created: "));
+    }
+    assert_eq!(
+        a.board(&["ls", "talks", "--status", "asked"]).ok(),
+        "t1 asked Keep the clock  (from 126)\nt2 asked Cache  (from b41)\n"
+    );
+    assert!(
+        a.board(&["ls"])
+            .ok()
+            .starts_with("# talks\nt1 asked Keep the clock  (from 126)\n")
+    );
+
+    // The owner's answer resumes it; `from:` stays through every command.
+    assert_eq!(
+        with_input(&a, &["amend", "t1"], "Keep it.\n"),
+        "amended t1, resumed\n"
+    );
+    assert_eq!(
+        a.board(&["retitle", "t1", "Keep the frame's clock"]).ok(),
+        "retitled t1\n"
+    );
+    assert_eq!(with_input(&a, &["ask", "t1"], "Also b?\n"), "asked t1\n");
+    assert_eq!(a.board(&["file", "t1", "kept as built"]).ok(), "filed t1\n");
+    assert_eq!(
+        mask(&talk_file(&world, &a, "done/t1.md")),
+        "id: t1\nstatus: filed\nfrom: 126\ncreated: <time>\nasked: <time>\nfiled: <time>\n\n\
+         # Keep the frame's clock\n\n## Talk\n\n\
+         ### <time> planner\n\n> The frame counts again.\n\nKeep it?\n\n\
+         ### <time> owner\n\nKeep it.\n\n\
+         ### <time> planner\n\nAlso b?\n\n\
+         ### <time> filed\n\nkept as built\n"
+    );
+    assert_eq!(
+        a.board(&["ls", "talks", "--status", "filed"]).ok(),
+        "t1 filed Keep the frame's clock  (from 126)\n"
+    );
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+}
+
+/// A chore is the user's own action and a talk takes a question by `ask`:
+/// `--from` names neither, refused before stdin is read or anything written.
+#[test]
+fn a_talk_does_not_come_from_a_chore_or_a_talk() {
+    let world = World::new();
+    let a = world.a();
+    let before = world.remote_main();
+    for from in ["c12", "t7"] {
+        let ran = a.board_with_input(&["add", "talk", "x", "--from", from], b"Q?\n");
+        assert_eq!(ran.code, 2, "{ran:?}");
+        assert!(
+            ran.stderr.contains(&format!(
+                "`{from}` is not a brief number or a backlog id like 128 or b41"
+            )),
+            "{}",
+            ran.stderr
+        );
+        assert_eq!(world.remote_main(), before);
+        assert_eq!(world.remote_blobs("proj/talks"), []);
+        assert_eq!(a.file("proj/talks/t1.md"), None);
+    }
+}
+
 /// The clone's and the remote's talk files and the remote's tip, to show
 /// a refusal changed nothing.
 fn state(world: &World, machine: &Machine) -> (Vec<(String, Vec<u8>)>, String, String) {

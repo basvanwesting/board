@@ -12,7 +12,7 @@ use crate::brief::{BadStatus, Brief, NotABacklogId, Stamp, Status, Transition, T
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::Oid;
-use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkId};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom, TalkId};
 use crate::item::{self, Body, Item};
 use crate::list::{FindError, Line};
 use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
@@ -700,19 +700,21 @@ fn bad_status(bad: &BadStatus) -> String {
     }
 }
 
-/// Adds talk `id`: `talks/<id>.md`, discussing, the owner's words its
-/// first entry.
+/// Adds talk `id`: `talks/<id>.md`, discussing with the owner's words its
+/// first entry, or, `from` a brief or backlog item, asked with the
+/// planner's question about it ([`Talk::new`]).
 pub(crate) fn add_talk(
     project: &mut Project,
     id: TalkId,
     title: &Line,
     words: &EntryText,
+    from: Option<TalkFrom>,
     now: Stamp,
 ) {
     project.create_talk(TalkFile {
         id,
         place: TalkPlace::Open,
-        talk: Talk::new(id, now, title, words),
+        talk: Talk::new(id, now, title, words, from),
     });
 }
 

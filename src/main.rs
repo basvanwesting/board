@@ -7,7 +7,7 @@ use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
     EmptyText, Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore,
-    Next, Queueing, Shown, Slug, Snapshot, TalkId, TalkRow, Text,
+    Next, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
 };
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
@@ -237,7 +237,14 @@ enum AddItem {
     },
     /// A feature under discussion: stdin is the owner's words, its first
     /// entry; the title follows the talk (`retitle`)
-    Talk { text: Line },
+    Talk {
+        text: Line,
+        /// The brief or backlog item it asks about, like 128 or b41: stdin
+        /// is then the planner's question, quoting what it asks about, and
+        /// the talk starts asked
+        #[arg(long, value_name = "ID")]
+        from: Option<TalkFrom>,
+    },
     /// An item for later, in a group
     Backlog {
         text: Line,
@@ -405,8 +412,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             body: stdin_body(body, "add chore")?,
         }),
         Some(Command::Add {
-            item: AddItem::Talk { text },
-        }) => Run::AddTalk(text, stdin_text("add talk")?),
+            item: AddItem::Talk { text, from },
+        }) => Run::AddTalk(text, stdin_text("add talk")?, from),
         Some(Command::Add {
             item:
                 AddItem::Backlog {
@@ -478,7 +485,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
         Run::FileTalk(id, outcome) => line(board.file_talk(id, &outcome)?),
-        Run::AddTalk(title, words) => line(board.add_talk(&title, &words)?.to_string()),
+        Run::AddTalk(title, words, from) => line(board.add_talk(&title, &words, from)?.to_string()),
         Run::Ask(id, question) => line(board.ask(id, &question)?),
         Run::AmendTalk(id, text) => line(board.amend_talk(id, &text)?),
         Run::RetitleTalk(id, title) => line(board.retitle_talk(id, &title)?),
@@ -627,7 +634,7 @@ enum Run {
     File(BriefId, CommitCheck),
     FileTalk(TalkId, Text),
     AddChore(NewChore),
-    AddTalk(Line, Text),
+    AddTalk(Line, Text, Option<TalkFrom>),
     AddBacklog(NewBacklog),
     Done(Vec<ChoreId>),
     Drop(Vec<BacklogId>),
@@ -1130,6 +1137,24 @@ mod docs {
         }
         let text = format!("{SKILL}\n```sh\n$ board sycn\n```\n");
         assert_eq!(failing_code(&text), ["board sycn"]);
+    }
+
+    /// The check above parses what a text names and asks for no command
+    /// to be named. The form a planner needs to put a report's question on
+    /// the board is asked for here, in both texts.
+    const TALK_FROM: &str = "board add talk \"<text>\" --from <id>";
+
+    fn names_talk_from(text: &str) -> bool {
+        invocations(text).iter().any(|code| code == TALK_FROM)
+    }
+
+    #[test]
+    fn the_skill_and_the_readme_name_a_talk_from_a_report() {
+        assert!(names_talk_from(SKILL), "the skill names no `{TALK_FROM}`");
+        assert!(names_talk_from(README), "the README names no `{TALK_FROM}`");
+        let without = SKILL.replace(&format!("`{TALK_FROM}`"), "`board add talk \"<text>\"`");
+        assert!(without != SKILL);
+        assert!(!names_talk_from(&without));
     }
 
     #[test]
