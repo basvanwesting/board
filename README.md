@@ -53,7 +53,7 @@ discussing → filed
 
 | Status | Meaning | Who moves it there | Command |
 |---|---|---|---|
-| `discussing` | The planner is on it: just added with your words, or answered. | you, through the planner | `board add talk "<text>"`, `board amend <id>` |
+| `discussing` | Just added with your words, or answered: the planner is on it. A talk you add yourself (the TUI's `a`, or `board add talk "<text>"` in a shell) is your TODO: the planner leaves it alone until you raise it. | you, through the planner or by yourself | `board add talk "<text>"`, `board amend <id>` |
 | `asked` | The planner asked you a question and waits for your answer; `asked:` says since when. Also a talk opened by the planner's question about a brief or a backlog item, asked from the start. | planner | `board ask <id>`, `board add talk "<text>" --from <id>` |
 | `filed` | Concluded; the file moves to `talks/done/`, a closed record. | planner | `board file <id> "<text>"` |
 
