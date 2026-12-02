@@ -415,7 +415,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::super::data::{BriefItem, Data, ListLine, TalkItem};
-    use super::super::state::{Action, Command, Event, Key, Mouse, Question};
+    use super::super::state::{Action, Command, Event, Key, Mouse, Question, Reach};
     use super::*;
     use crate::board::{BriefRow, ListRow, TalkRow};
     use crate::brief::{Stamp, Status};
@@ -891,7 +891,7 @@ mod tests {
         );
         let (running, commands) = asked.step(Event::Key(Key::Char('y')));
         let done = Action::Done(ChoreId::new(12).unwrap());
-        assert_eq!(commands, [Command::Run(done.clone())]);
+        assert_eq!(commands, [Command::Run(done.clone(), Reach::Clone)]);
         assert!(screen(&running)[13].contains(" · done c12… "));
         let (ran, _) = running.step(Event::Ran(done, Err("done c12: no chore c12".to_owned())));
         let line = &screen(&ran)[13];
@@ -918,7 +918,7 @@ mod tests {
                 assert!(
                     commands
                         .iter()
-                        .all(|command| *command == Command::Run(Action::Sync)),
+                        .all(|command| *command == Command::Run(Action::Sync, Reach::Remote)),
                     "{commands:?}"
                 );
                 assert_eq!(cells(&after), cells(&want), "{upper}{key} in {panel}");
@@ -1103,7 +1103,10 @@ mod tests {
         };
         // Started first, then queued, then the draft.
         let (_, commands) = press_f("j");
-        assert_eq!(commands, [Command::Run(Action::First(BriefId::new(3)))]);
+        assert_eq!(
+            commands,
+            [Command::Run(Action::First(BriefId::new(3)), Reach::Remote)]
+        );
         for (keys, note) in [
             ("", Some("F puts a queued brief first; 2 is started")),
             ("jj", Some("F puts a queued brief first; 1 is draft")),
@@ -1154,7 +1157,10 @@ mod tests {
             Some("queue 2 parked wait? y/n")
         );
         let (_, commands) = step(asked.clone(), 'y');
-        assert_eq!(commands, [Command::Run(Action::Queue(BriefId::new(2)))]);
+        assert_eq!(
+            commands,
+            [Command::Run(Action::Queue(BriefId::new(2)), Reach::Remote)]
+        );
         for other in ['n', 'Q', 'j'] {
             let (_, commands) = step(asked.clone(), other);
             assert_eq!(commands, Vec::<Command>::new(), "{other}");
@@ -1878,10 +1884,10 @@ mod tests {
                 );
             }
         }
-        // A quit waiting for a write.
+        // A quit waiting for a write, and for the sync the drop owes.
         let (state, _) = press(mouse_state(100, 18), "4x").step(Event::Key(Key::Char('y')));
         let (state, commands) = state.step(Event::Key(Key::Char('q')));
-        assert_eq!(commands, Vec::<Command>::new());
+        assert_eq!(commands, [Command::Run(Action::Sync, Reach::Remote)]);
         assert!(state.quitting());
         for mouse in [Mouse::Click { column: 5, row: 2 }, Mouse::WheelDown] {
             let (after, commands) = state.clone().step(Event::Mouse(mouse));

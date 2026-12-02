@@ -16,13 +16,19 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use board::{Board, Env};
+use board::tui::Work;
+use board::{BacklogId, Board, BriefId, ChoreId, Env};
 use common::{Machine, World, quote};
 
 /// The TUI on machine `machine`'s board with these keys; what it wrote to
 /// the terminal outside its frames.
 fn tui(machine: &Machine, keys: &str) -> Vec<u8> {
-    let board = Board::open(
+    board::tui::run_headless(board_of(machine), keys).expect("the TUI ran")
+}
+
+/// Machine `machine`'s board.
+fn board_of(machine: &Machine) -> Board {
+    Board::open(
         Env {
             home: machine.home(),
             root: machine.data(),
@@ -31,8 +37,7 @@ fn tui(machine: &Machine, keys: &str) -> Vec<u8> {
         },
         Box::new(|_| {}),
     )
-    .expect("the machine's board");
-    board::tui::run_headless(board, keys).expect("the TUI ran")
+    .expect("the machine's board")
 }
 
 /// What the TUI writes to turn the terminal's mouse capture on or off.
@@ -107,8 +112,8 @@ fn main() {
     // A commit of b's that a has not fetched: a's writes merge it.
     assert_eq!(b.board(&["add", "backlog", "from b"]).ok(), "b1\n");
 
-    // d, y: done through the write loop, after b's commit; then the input
-    // ends, and the TUI quits once the write is done.
+    // d, y: done on the clone, then the input ends, and the quit sends the
+    // sync the done owes, after b's commit, and waits for it.
     tui(&a, "3jdy");
     assert_eq!(
         world.remote_files("proj/chores"),
@@ -236,4 +241,89 @@ fn main() {
         format!("{chore}\n{file}\n")
     );
     assert_eq!(a.status(), "");
+
+    // d + y and x + y, then the end of the input: both commits on the
+    // remote, by the sync the quit sends.
+    let fold = added(&a, &["add", "chore", "Fold the towels", "--group", "home"]);
+    let shed = added(&a, &["add", "backlog", "Sort the shed"]);
+    a.board(&["sync"]).ok();
+    tui(&a, "3/Fold\rdy4/Sort\rxy");
+    assert_eq!(world.remote_file(&format!("proj/chores/{fold}.md")), None);
+    assert_eq!(world.remote_file(&format!("proj/backlog/{shed}.md")), None);
+    let log = world.remote_log();
+    assert!(log[..2].contains(&format!("proj: done {fold}")), "{log:?}");
+    assert!(
+        log[..2].contains(&format!("proj: dropped {shed}")),
+        "{log:?}"
+    );
+
+    // The worker, given what the state sends for a done and a drop: each
+    // committed on the clone and not pushed; the count, with the remote out
+    // of reach, says so with no fetch; the sync after takes both out.
+    let worker = |jobs| {
+        board::tui::work_headless(board_of(&a), jobs)
+            .into_iter()
+            .map(|answer| answer.expect("the job ran"))
+            .collect::<Vec<String>>()
+    };
+    let fold = added(&a, &["add", "chore", "Fold the sheets", "--group", "home"]);
+    let shed = added(&a, &["add", "backlog", "Sweep the shed"]);
+    a.board(&["sync"]).ok();
+    let before = world.remote_main();
+    worker(vec![Work::Done(chore_id(&fold))]);
+    assert_eq!(a.file(&format!("proj/chores/{fold}.md")), None);
+    assert_eq!(a.status(), "");
+    assert_eq!(a.log()[0], format!("proj: done {fold}"));
+    assert_eq!(world.remote_main(), before);
+    a.set_online(false);
+    assert_eq!(worker(vec![Work::Count]), ["1 unpushed, 0 behind"]);
+    a.set_online(true);
+    worker(vec![Work::Drop(backlog_id(&shed))]);
+    assert_eq!(a.log()[0], format!("proj: dropped {shed}"));
+    assert_eq!(world.remote_main(), before);
+    worker(vec![Work::Sync]);
+    assert_eq!(world.remote_main(), a.main());
+    assert_eq!(world.remote_file(&format!("proj/chores/{fold}.md")), None);
+    assert_eq!(world.remote_file(&format!("proj/backlog/{shed}.md")), None);
+
+    // F on a queued brief: on the remote at once.
+    let second = queued(&a, "go-second");
+    queued(&a, "go-first");
+    worker(vec![Work::First(BriefId::new(second))]);
+    assert_eq!(world.remote_main(), a.main());
+    assert_eq!(world.remote_log()[0], format!("proj: {second} first"));
+}
+
+/// The id a write that adds prints.
+fn added(machine: &Machine, args: &[&str]) -> String {
+    machine.board(args).ok().trim_end().to_owned()
+}
+
+fn chore_id(id: &str) -> ChoreId {
+    id.parse().expect("a chore id")
+}
+
+fn backlog_id(id: &str) -> BacklogId {
+    id.parse().expect("a backlog id")
+}
+
+/// A new brief, written and queued; its number.
+fn queued(machine: &Machine, slug: &str) -> u32 {
+    let path = machine.board(&["new", "brief", slug]).ok();
+    let name = path.trim_end().rsplit('/').next().expect("a file name");
+    let number: u32 = name
+        .split('-')
+        .next()
+        .and_then(|number| number.parse().ok())
+        .expect("a number");
+    let file = format!("proj/briefs/{name}");
+    let mut bytes = machine.file(&file).expect("the brief is there");
+    bytes.extend_from_slice(
+        b"# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
+          ## Out of scope\no\n## Verification\nv\n\
+          ## Not doable by the worker\nn\n## Worker protocol\nw\n",
+    );
+    machine.write(&file, bytes);
+    machine.board(&["queue", &number.to_string()]).ok();
+    number
 }

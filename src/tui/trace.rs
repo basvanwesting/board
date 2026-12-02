@@ -21,7 +21,8 @@
 //!   closes help, or leaves the preview, or clears the focused panel's
 //!   filter) and nothing else;
 //! - T6 a fetch is asked for only with none out and a minute after the
-//!   last, and always when one is due; a write's answer makes one due;
+//!   last, and always when one is due; the answer of a write that went
+//!   out makes one due;
 //! - T7 the preview shows the focused panel's item, and its scroll stays
 //!   inside the text;
 //! - T8 the state draws at its size without a panic;
@@ -53,7 +54,18 @@
 //!   on a list item or a talk nothing at all;
 //! - T14 with a talk under the focused panel's cursor no key or click
 //!   writes or asks: the only write is the sync (`r`), and `e` opens the
-//!   talk's file, `y` yanks its id, `Y` its `ls` line, `yy` its file.
+//!   talk's file, `y` yanks its id, `Y` its `ls` line, `yy` its file;
+//! - T15 a done or a drop is sent to stay on the clone, every other write
+//!   to go out; the answer of one kept on the clone asks for the count,
+//!   and makes no fetch due (T6);
+//! - T16 the TUI sends a sync by itself only at a tick, when a `d` or `x`
+//!   was confirmed since the last sync sent, [`SYNC_AFTER`] seconds or more
+//!   after the last of them, with no write out and no question asked; and
+//!   always then. A quit (`q`, ctrl-c, the end of the input) with such a
+//!   sync owed sends it and waits for it (T10);
+//! - T17 what a sync the TUI sent by itself answered as its error, and
+//!   its notes of what was left, are on the bottom line after every step,
+//!   keys and clicks too, until the next sync's answer.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -115,6 +127,10 @@ enum Step {
     /// The editor's answer to an edit that is out; skipped when none is.
     Edited(u8),
     Note,
+    /// A note that says something is left: commits not pushed.
+    Left,
+    /// The worker's answer to a count that is out; skipped when none is.
+    Counted(Option<(u8, u8)>),
     InputGone,
     /// A click on the top border of a panel, where its title and tabs are,
     /// at this column: on the row the layout puts it now, which moves with
@@ -254,6 +270,8 @@ fn step() -> impl Strategy<Value = Step> {
         8 => any::<bool>().prop_map(Step::Wrote),
         3 => (0u8..3).prop_map(Step::Edited),
         2 => Just(Step::Note),
+        2 => Just(Step::Left),
+        4 => prop::option::weighted(0.8, (0u8..4, 0u8..4)).prop_map(Step::Counted),
         3 => (60u16..=200, 10u16..=50).prop_map(|(w, h)| Step::Resize(w, h)),
         1 => (0u16..60, 0u16..10).prop_map(|(w, h)| Step::Resize(w, h)),
         2 => Just(Step::LoadFailed),
@@ -330,6 +348,34 @@ fn asked() -> impl Strategy<Value = Vec<Step>> {
             let mut steps = vec![Step::Key(Char(panel))];
             steps.extend((0..down).map(|_| Step::Key(Char('j'))));
             steps.extend([Step::Key(Char(ask)), Step::Key(answer)]);
+            steps
+        })
+}
+
+/// Chores checked off in a row, each answered, with ticks between that
+/// may or may not reach the quiet, and at times a failed answer to what
+/// is out after: random steps seldom confirm, answer and then stay quiet
+/// for [`SYNC_AFTER`] seconds.
+fn burst() -> impl Strategy<Value = Vec<Step>> {
+    use Key::Char;
+    (
+        prop::sample::select(vec!['3', '4']),
+        prop::collection::vec((0usize..3, 0u64..14, any::<bool>()), 1..4),
+        any::<bool>(),
+    )
+        .prop_map(|(panel, checks, fail)| {
+            let ask = if panel == '3' { 'd' } else { 'x' };
+            let mut steps = vec![Step::Key(Char(panel))];
+            for (down, wait, answered) in checks {
+                steps.extend((0..down).map(|_| Step::Key(Char('j'))));
+                steps.extend([Step::Key(Char(ask)), Step::Key(Char('y'))]);
+                if answered {
+                    steps.push(Step::Wrote(true));
+                }
+                steps.push(Step::Tick(wait));
+            }
+            steps.push(Step::Wrote(!fail));
+            steps.push(Step::Key(Char('j')));
             steps
         })
 }
@@ -502,6 +548,7 @@ fn trace() -> impl Strategy<Value = (Files, Vec<Step>)> {
         1 => yanked_whole(),
         2 => talked(),
         1 => filed_briefs(),
+        2 => burst(),
     ];
     (
         files(),
@@ -765,6 +812,19 @@ struct Depth {
     write_key_on_talk: u32,
     /// An edit waited for on a talk, opened on its file once filed.
     talk_followed: u32,
+    /// A sync the TUI sent by itself, after the quiet.
+    self_syncs: u32,
+    /// One sent by a quit, for a sync owed.
+    quit_synced: u32,
+    /// A tick past the quiet with a sync owed, held back by a write out
+    /// or a question asked.
+    self_sync_held: u32,
+    /// The error of a sync sent by itself, still shown after a key.
+    kept_through_key: u32,
+    /// The count asked after a write kept on the clone.
+    counts_asked: u32,
+    /// A note of what a sync sent by itself left, still shown after a key.
+    kept_note_through_key: u32,
 }
 
 impl Depth {
@@ -826,7 +886,13 @@ impl Depth {
             talk_edits,
             talk_yanks,
             write_key_on_talk,
-            talk_followed
+            talk_followed,
+            self_syncs,
+            quit_synced,
+            self_sync_held,
+            kept_through_key,
+            counts_asked,
+            kept_note_through_key
         );
     }
 }
@@ -847,6 +913,20 @@ struct Oracle {
     unpushed_out: bool,
     /// When it was last asked.
     unpushed_last: u64,
+    /// When the last `d` or `x` was confirmed, while no sync was sent
+    /// after it.
+    owed: Option<u64>,
+    /// A sync sent by the TUI itself has not answered.
+    self_sync_out: bool,
+    /// What a sync sent by itself said that stays: its error and its notes
+    /// of what was left, from its answer until the next sync's.
+    kept: Vec<String>,
+    /// Its notes of what was left, while it is out.
+    kept_out: Vec<String>,
+    /// Notes of what was left so far, so each has its own text.
+    lefts: u32,
+    /// Counts asked for and not answered.
+    counts_out: usize,
 }
 
 impl Oracle {
@@ -860,6 +940,12 @@ impl Oracle {
             y_armed: None,
             unpushed_out: true,
             unpushed_last: now,
+            owed: None,
+            self_sync_out: false,
+            kept: Vec::new(),
+            kept_out: Vec::new(),
+            lefts: 0,
+            counts_out: 0,
         }
     }
 }
@@ -927,14 +1013,40 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
                 let Some(action) = oracle.writes.pop_front() else {
                     continue;
                 };
-                oracle.fetch_last = None;
+                // T15: only a write that went out fetched.
+                if !matches!(action, Action::Done(_) | Action::Drop(_)) {
+                    oracle.fetch_last = None;
+                }
+                // Each error its own text, so the one kept is told apart.
+                let refused = format!("refused by the test, {}", depth.wrote_failed);
+                if action == Action::Sync {
+                    let own = std::mem::take(&mut oracle.self_sync_out);
+                    oracle.kept = if own {
+                        std::mem::take(&mut oracle.kept_out)
+                    } else {
+                        Vec::new()
+                    };
+                    if own && !*ok {
+                        oracle.kept.push(refused.clone());
+                    }
+                }
                 if *ok {
                     depth.wrote_ok += 1;
                     Event::Ran(action.clone(), Ok(action.to_string()))
                 } else {
                     depth.wrote_failed += 1;
-                    Event::Ran(action, Err("refused by the test".to_owned()))
+                    Event::Ran(action, Err(refused))
                 }
+            }
+            Step::Counted(counts) => {
+                if oracle.counts_out == 0 {
+                    continue;
+                }
+                oracle.counts_out -= 1;
+                Event::Counted(counts.map(|(unpushed, behind)| Counts {
+                    unpushed: usize::from(unpushed),
+                    behind: usize::from(behind),
+                }))
             }
             Step::Edited(how) => {
                 if oracle.edits == 0 {
@@ -948,6 +1060,17 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
                 })
             }
             Step::Note => Event::Note("waiting for lock".to_owned()),
+            Step::Left => {
+                oracle.lefts += 1;
+                let note = format!(
+                    "not pushed: {} commit (could not resolve host)",
+                    oracle.lefts
+                );
+                if oracle.self_sync_out {
+                    oracle.kept_out.push(note.clone());
+                }
+                Event::Left(note)
+            }
             Step::InputGone => Event::InputGone,
             Step::TitleClick { panel, column } => Event::Mouse(Mouse::Click {
                 column: *column,
@@ -986,6 +1109,29 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
             (state, oracle) = start(&last, now)?;
         } else {
             state = after;
+            // T17
+            // A kept message gives way only to another kept one, so all of
+            // them show while they fit.
+            let kept = oracle.kept.iter().chain(&oracle.kept_out);
+            if oracle.kept.len() + oracle.kept_out.len() <= MESSAGES {
+                for text in kept {
+                    prop_assert!(
+                        state.messages.iter().any(|m| &m.text == text),
+                        "{text:?} gone after {event:?}: {:?}",
+                        state.messages
+                    );
+                }
+            }
+            if !oracle.kept.is_empty() && matches!(event, Event::Key(_) | Event::Mouse(_)) {
+                depth.kept_through_key += 1;
+                if oracle
+                    .kept
+                    .iter()
+                    .any(|text| text.starts_with("not pushed"))
+                {
+                    depth.kept_note_through_key += 1;
+                }
+            }
         }
         check(&state, &mut depth)?;
         // The tabs are the files of the last load, labelled by the last set
@@ -1323,10 +1469,17 @@ fn judge(
                     "quit after {event:?}"
                 );
             }
-            Command::Run(Action::Sync) => {
+            // By the TUI itself at a tick, or by a quit: T16, below.
+            Command::Run(Action::Sync, _) => {
                 prop_assert!(
                     pressed('r')
-                        || matches!(event, Event::Edited(Edited::Closed | Edited::Failed(_))),
+                        || quit_key
+                        || matches!(
+                            event,
+                            Event::Edited(Edited::Closed | Edited::Failed(_))
+                                | Event::Tick(_)
+                                | Event::InputGone
+                        ),
                     "sync after {event:?}"
                 );
                 depth.syncs += 1;
@@ -1334,7 +1487,10 @@ fn judge(
             // T9 and T13, below.
             Command::Run(
                 Action::Done(_) | Action::Drop(_) | Action::First(_) | Action::Queue(_),
+                _,
             ) => {}
+            // T15, below.
+            Command::Count => {}
             Command::Edit { .. } => {
                 prop_assert!(pressed('e') || matches!(event, Event::Loaded(_)));
             }
@@ -1406,7 +1562,7 @@ fn judge(
             .is_some_and(|(source, _)| source.talks())
     {
         for command in commands {
-            if let Command::Run(action) = command {
+            if let Command::Run(action, _) = command {
                 prop_assert_eq!(action, &Action::Sync, "a write on a talk after {:?}", event);
             }
         }
@@ -1445,11 +1601,19 @@ fn judge(
         Event::Ran(..) => prop_assert_eq!(commands.first(), Some(&Command::Load)),
         // What the editor saved is committed by a sync, if one ran.
         Event::Edited(Edited::Closed | Edited::Failed(_)) => {
-            prop_assert_eq!(commands, [Command::Run(Action::Sync)].as_slice());
+            prop_assert_eq!(
+                commands,
+                [Command::Run(Action::Sync, Reach::Remote)].as_slice()
+            );
         }
         Event::Edited(Edited::NotStarted(_)) => prop_assert!(commands.is_empty()),
         Event::InputGone => prop_assert!(after.quitting || commands.contains(&Command::Quit)),
-        Event::Resize { .. } | Event::LoadFailed(_) | Event::Fetched(_) | Event::Note(_) => {
+        Event::Resize { .. }
+        | Event::LoadFailed(_)
+        | Event::Fetched(_)
+        | Event::Note(_)
+        | Event::Left(_)
+        | Event::Counted(_) => {
             prop_assert!(commands.is_empty(), "{commands:?} after {event:?}");
         }
         _ => {}
@@ -1557,7 +1721,7 @@ fn judge(
     // the question that asked it: no key releases a parked brief
     // unconfirmed.
     for command in commands {
-        if let Command::Run(action @ (Action::Done(_) | Action::Drop(_) | Action::Queue(_))) =
+        if let Command::Run(action @ (Action::Done(_) | Action::Drop(_) | Action::Queue(_)), _) =
             command
         {
             prop_assert!(
@@ -1606,7 +1770,7 @@ fn judge(
     let firsts: Vec<BriefId> = commands
         .iter()
         .filter_map(|command| match command {
-            Command::Run(Action::First(id)) => Some(*id),
+            Command::Run(Action::First(id), _) => Some(*id),
             _ => None,
         })
         .collect();
@@ -1647,10 +1811,69 @@ fn judge(
         depth.declined += 1;
     }
 
+    // T15: a done or a drop stays on the clone, every other write goes
+    // out; the answer of one that stayed asks for the count.
+    for command in commands {
+        if let Command::Run(action, reach) = command {
+            let want = match action {
+                Action::Done(_) | Action::Drop(_) => Reach::Clone,
+                Action::First(_) | Action::Queue(_) | Action::Sync => Reach::Remote,
+            };
+            prop_assert_eq!(*reach, want, "{:?}", action);
+        }
+    }
+    let counts = commands
+        .iter()
+        .filter(|command| **command == Command::Count)
+        .count();
+    let kept_on_clone = matches!(event, Event::Ran(Action::Done(_) | Action::Drop(_), _));
+    prop_assert_eq!(counts, usize::from(kept_on_clone), "{:?}", event);
+    oracle.counts_out += counts;
+    depth.counts_asked += u32::try_from(counts).unwrap();
+
+    // T16: the sync the TUI sends by itself, and the one a quit sends.
+    let syncs = commands
+        .iter()
+        .filter(|command| matches!(command, Command::Run(Action::Sync, _)))
+        .count();
+    if let Event::Tick(_) = event {
+        let quiet = oracle.owed.is_some_and(|at| now - at >= SYNC_AFTER);
+        let free = oracle.writes.is_empty() && before.question.is_none();
+        prop_assert_eq!(
+            syncs,
+            usize::from(quiet && free),
+            "owed {:?} at {}, out {:?}, asked {:?}",
+            oracle.owed,
+            now,
+            oracle.writes,
+            before.question
+        );
+        if quiet && free {
+            oracle.self_sync_out = true;
+            depth.self_syncs += 1;
+        } else if quiet {
+            depth.self_sync_held += 1;
+        }
+    }
+    let quits = quit_key || matches!(event, Event::InputGone);
+    if quits && !before.quitting && oracle.owed.is_some() {
+        prop_assert_eq!(syncs, 1, "a quit with a sync owed: {:?}", commands);
+        prop_assert!(!commands.contains(&Command::Quit));
+        depth.quit_synced += 1;
+    }
+    if syncs > 0 {
+        oracle.owed = None;
+    }
+    for command in commands {
+        if let Command::Run(Action::Done(_) | Action::Drop(_), _) = command {
+            oracle.owed = Some(now);
+        }
+    }
+
     // T10: the state knows what is out, as the worker does.
     for command in commands {
         match command {
-            Command::Run(action) => oracle.writes.push_back(action.clone()),
+            Command::Run(action, _) => oracle.writes.push_back(action.clone()),
             Command::Edit { .. } => oracle.edits += 1,
             _ => {}
         }
@@ -2100,6 +2323,12 @@ fn the_traces_get_deep() {
         ("talk_edits", depth.talk_edits > 0),
         ("talk_yanks", depth.talk_yanks > 0),
         ("write_key_on_talk", depth.write_key_on_talk > 0),
+        ("self_syncs", depth.self_syncs > 0),
+        ("quit_synced", depth.quit_synced > 0),
+        ("self_sync_held", depth.self_sync_held > 0),
+        ("kept_through_key", depth.kept_through_key > 0),
+        ("counts_asked", depth.counts_asked > 0),
+        ("kept_note_through_key", depth.kept_note_through_key > 0),
     ];
     let missed: Vec<&str> = reached
         .iter()
@@ -2488,4 +2717,115 @@ fn the_focus_starts_on_talks() {
     }
     let (state, _) = State::new(Data::empty(shop()), 160, 40, stamp(1_000_000));
     assert_eq!(state.focus(), Panel::Talks);
+}
+
+/// Chores on the Chores panel, `c1` to `c3`, for the owed sync's cases.
+fn three_chores() -> Files {
+    Files {
+        talks: Vec::new(),
+        open: Vec::new(),
+        parked: Vec::new(),
+        filed: Vec::new(),
+        chores: vec![(0, 1, 0), (0, 2, 0), (0, 3, 0)],
+        backlog: Vec::new(),
+    }
+}
+
+/// A `d`, its answer, and then only ticks: exactly one sync, sent by the
+/// TUI itself once the quiet has passed; no fetch before the minute.
+#[test]
+fn a_done_then_quiet_sends_one_sync() {
+    use Key::Char;
+    let mut steps = vec![
+        Step::Answer(Answer::Ran {
+            ok: true,
+            counts: None,
+        }),
+        Step::Key(Char('3')),
+        Step::Key(Char('d')),
+        Step::Key(Char('y')),
+        Step::Wrote(true),
+    ];
+    steps.extend((0..40).map(|_| Step::Tick(1)));
+    let depth = match run_trace(&three_chores(), &steps) {
+        Ok(depth) => depth,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!((depth.self_syncs, depth.fetches), (1, 0), "{depth:?}");
+}
+
+/// Three chores checked off less than the quiet apart: one sync, after the
+/// last of them, by the times the ticks carry.
+#[test]
+fn a_burst_sends_one_sync_after_the_last() {
+    let (mut state, _) = start(&three_chores(), 1_000_000).unwrap();
+    let mut now = 1_000_000;
+    let mut sent = Vec::new();
+    let step = |state: State, event: Event, now: u64, sent: &mut Vec<u64>| {
+        let (state, commands) = state.step(event);
+        for command in &commands {
+            if let Command::Run(Action::Sync, _) = command {
+                sent.push(now);
+            }
+        }
+        (state, commands)
+    };
+    state = step(state, Event::Key(Key::Char('3')), now, &mut sent).0;
+    let mut last = now;
+    for chore in 0..3 {
+        if chore > 0 {
+            state = step(state, Event::Key(Key::Char('j')), now, &mut sent).0;
+        }
+        state = step(state, Event::Key(Key::Char('d')), now, &mut sent).0;
+        let (after, commands) = step(state, Event::Key(Key::Char('y')), now, &mut sent);
+        let Some(Command::Run(action, Reach::Clone)) = commands.first().cloned() else {
+            panic!("{commands:?}");
+        };
+        last = now;
+        state = step(after, Event::Ran(action, Ok(String::new())), now, &mut sent).0;
+        for _ in 0..SYNC_AFTER - 3 {
+            now += 1;
+            state = step(state, Event::Tick(stamp(now)), now, &mut sent).0;
+        }
+    }
+    for _ in 0..20 {
+        now += 1;
+        state = step(state, Event::Tick(stamp(now)), now, &mut sent).0;
+    }
+    assert_eq!(sent, [last + SYNC_AFTER]);
+}
+
+/// A sync the TUI sent by itself fails; its error stays through keys and
+/// a click, and goes with the next sync's answer (here `r`'s), at the key
+/// after it.
+#[test]
+fn a_self_sent_sync_s_error_stays_until_the_next_sync() {
+    use Key::Char;
+    let (state, _) = start(&three_chores(), 1_000_000).unwrap();
+    let mut state = state;
+    for key in ['3', 'd', 'y'] {
+        state = state.step(Event::Key(Key::Char(key))).0;
+    }
+    let done = Action::Done(ChoreId::new(1).unwrap());
+    state = state.step(Event::Ran(done, Ok(String::new()))).0;
+    let (state, commands) = state.step(Event::Tick(stamp(1_000_000 + SYNC_AFTER)));
+    assert!(commands.contains(&Command::Run(Action::Sync, Reach::Remote)));
+    let (mut state, _) = state.step(Event::Ran(Action::Sync, Err("no remote".to_owned())));
+    let shown = |state: &State| state.messages().iter().any(|m| m.text == "no remote");
+    for event in [
+        Event::Key(Char('j')),
+        Event::Mouse(Mouse::WheelDown),
+        Event::Key(Char('k')),
+    ] {
+        state = state.step(event).0;
+        assert!(shown(&state));
+    }
+    state = state.step(Event::Key(Char('r'))).0;
+    assert!(shown(&state));
+    state = state
+        .step(Event::Ran(Action::Sync, Ok("synced".to_owned())))
+        .0;
+    assert!(shown(&state));
+    state = state.step(Event::Key(Char('j'))).0;
+    assert!(!shown(&state));
 }

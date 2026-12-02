@@ -84,6 +84,12 @@ impl Board {
         }
     }
 
+    /// Whether the next writes stay on the clone: the TUI's worker, which
+    /// keeps a done or a drop there and sends `F` and `Q` out, on one board.
+    pub(crate) fn set_local(&mut self, local: bool) {
+        self.local = local;
+    }
+
     /// `board sync` without `--board`, run in the board-data clone itself:
     /// the write with no command, lint left out (owner, 2026-11-27: "make
     /// board sync the one exception to the refusal in the clone root, and
@@ -694,6 +700,13 @@ impl Fetcher {
     /// does. Commits and pushes nothing.
     pub fn fetch(&self) -> Fetched {
         sync::fetch_in_background(&self.root)
+    }
+
+    /// Counts the commits each side has, `main` against `origin/main` as
+    /// last fetched, with no fetch; `None` when a write holds the lock or
+    /// git cannot tell.
+    pub fn count(&self) -> Option<sync::Counts> {
+        sync::count_in_background(&self.root)
     }
 }
 

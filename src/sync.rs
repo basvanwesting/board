@@ -860,6 +860,23 @@ pub(crate) fn fetch_in_background(root: &Path) -> Fetched {
         .map_err(|failure| failure.to_string());
     // Counted after a failed fetch too: what is not pushed matters most
     // when the remote is out of reach.
+    Fetched::Ran {
+        fetched,
+        counts: count(&git),
+    }
+}
+
+/// [`fetch_in_background`]'s count without its fetch, under the lock as
+/// it is: the TUI's status line after a write kept on the clone, which
+/// fetched nothing. `None` when a write holds the lock.
+pub(crate) fn count_in_background(root: &Path) -> Option<Counts> {
+    let _lock = try_lock(root).ok().flatten()?;
+    count(&Git::at(root))
+}
+
+/// `main` against `origin/main` as last fetched; `None` when either is
+/// missing or git cannot count.
+fn count(git: &Git) -> Option<Counts> {
     let counts = || -> Result<Option<Counts>, Failure> {
         let (Some(main), Some(upstream)) = (
             git.commit("refs/heads/main")?,
@@ -872,10 +889,7 @@ pub(crate) fn fetch_in_background(root: &Path) -> Fetched {
             behind: git.count_between(&main, &upstream)?,
         }))
     };
-    Fetched::Ran {
-        fetched,
-        counts: counts().ok().flatten(),
-    }
+    counts().ok().flatten()
 }
 
 fn not_a_clone(root: &Path, why: &str) -> Error {

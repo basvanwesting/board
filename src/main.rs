@@ -526,8 +526,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
 /// are a second list beside their `Board::refereed` calls; the write loop
 /// holds the two together (a refereed command run with the flag still
 /// allocates nothing: `sync::Offline::Asked`). The TUI is refused with the
-/// plain board: its `d`, `x`, `F` and `Q` write, and a screen whose every
-/// write waits on the clone for a sync is a mode nobody asked for. A
+/// plain board: it decides per action (its `d` and `x` stay on the clone
+/// and the sync after them follows by itself; `F` and `Q` go out), and a
+/// flag would make `F` and `Q` local too. A
 /// brief's commands are refused, `amend`, `file` and `after` by the kind
 /// in the ID: the planner and the worker, on another machine too, act on
 /// a brief's status, and one left on the clone shows them the old one (a

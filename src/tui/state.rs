@@ -24,6 +24,13 @@ use crate::talk::TalkStatus;
 /// minute", SPEC.md, Sync).
 pub(crate) const FETCH_EVERY: u64 = 60;
 
+/// Seconds of quiet after the last confirmed `d` or `x` before the TUI
+/// syncs by itself (SPEC.md, TUI). The owner (2026-12-02, talk t6): "At
+/// least the time to read and mark another chore as done, which could
+/// easily by 10 seconds"; a burst of chores checked off goes out in one
+/// fetch and one push, and none of them waits for the network.
+pub(crate) const SYNC_AFTER: u64 = 10;
+
 /// The most messages the bottom line keeps: what came since the last key.
 const MESSAGES: usize = 8;
 
@@ -97,6 +104,14 @@ pub(crate) enum Event {
     /// What a write says along the way (`waiting for lock`, a lint
     /// finding), or what went wrong outside the state (a yank).
     Note(String),
+    /// What a write says along the way that something is left or set
+    /// aside: commits not pushed, a `.local` copy, files not updated.
+    /// Kept through keys when it comes from a sync the TUI sent by itself
+    /// ([`Lasts`]).
+    Left(String),
+    /// The answer to [`Command::Count`]: the clone's commits against the
+    /// remote's as last fetched; `None` when git could not tell.
+    Counted(Option<Counts>),
     /// The answer to [`Command::Edit`]: the editor has given the terminal
     /// back.
     Edited(Edited),
@@ -126,8 +141,12 @@ pub(crate) enum Command {
     /// owner makes shows within the minute, or at once on `r`, without a
     /// board file changing; one at a time.
     Unpushed,
-    /// A write, on the worker thread after what is out there.
-    Run(Action),
+    /// A write, on the worker thread after what is out there, kept on
+    /// the clone or not.
+    Run(Action, Reach),
+    /// The clone's commits counted against the remote's as last fetched,
+    /// with no fetch: the status line after a write kept on the clone.
+    Count,
     /// `$EDITOR` on a file of the board, at a line (`+N`), with the
     /// terminal given to it.
     Edit {
@@ -150,6 +169,28 @@ pub(crate) enum Action {
     /// `queue <id>`: `Q` on a parked brief, confirmed.
     Queue(BriefId),
     Sync,
+}
+
+/// Whether a write goes out to the remote, or stays on the clone as
+/// `--local` keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Remote,
+    Clone,
+}
+
+impl Action {
+    /// `d` and `x` stay on the clone (owner, 2026-12-02, talk t6: "I just
+    /// want the done chore removed immediately from the TUI and not wait
+    /// for the sync"): the sync the TUI owes after them takes the whole
+    /// burst out at once. `F` and `Q` go out each: a brief's status is
+    /// what the worker acts on.
+    pub(crate) fn reach(&self) -> Reach {
+        match self {
+            Action::Done(_) | Action::Drop(_) => Reach::Clone,
+            Action::First(_) | Action::Queue(_) | Action::Sync => Reach::Remote,
+        }
+    }
 }
 
 /// As the command line says it.
@@ -417,6 +458,22 @@ impl Question {
 pub(crate) struct Message {
     pub text: String,
     pub error: bool,
+    pub lasts: Lasts,
+}
+
+/// How long a message stays on the bottom line.
+///
+/// Most go at the next key. What a sync the TUI sent by itself says went
+/// wrong or was left behind stays until the next sync's answer: it can
+/// fail while the owner presses `j`, and gone in that instant it would
+/// never be read. Its `synced` goes at the next key, as any message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lasts {
+    Key,
+    Sync,
+    /// Of the sync the TUI sent by itself that is out now: [`Lasts::Sync`]
+    /// at its answer, which ends those of the sync before.
+    SyncOut,
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +516,12 @@ pub(crate) struct State {
     writes: VecDeque<Action>,
     /// Quit was asked while writes were out: the TUI ends when they have.
     quitting: bool,
+    /// When the last `d` or `x` was confirmed, while a sync is owed for
+    /// it: none was sent since. The next tick [`SYNC_AFTER`] on sends it.
+    owed: Option<Stamp>,
+    /// The TUI sent a sync by itself and it has not answered. Sent only
+    /// with no write out, so it is the next sync to answer.
+    self_sync_out: bool,
     /// `e` was pressed while writes were out: the editor opens on this
     /// item once they are done and the files are read again, unless a key
     /// but Esc came first. A brief's file path with it: the editor opens
@@ -494,6 +557,8 @@ impl State {
             question: None,
             writes: VecDeque::new(),
             quitting: false,
+            owed: None,
+            self_sync_out: false,
             edit_wanted: None,
             messages: Vec::new(),
         };
@@ -525,6 +590,7 @@ impl State {
                 if due {
                     commands.extend(self.ask_unpushed());
                 }
+                commands.extend(self.sync_if_owed());
                 commands
             }
             Event::FilesChanged => {
@@ -561,6 +627,21 @@ impl State {
                 self.say(note, false);
                 Vec::new()
             }
+            Event::Left(note) => {
+                let lasts = if self.self_sync_out {
+                    Lasts::SyncOut
+                } else {
+                    Lasts::Key
+                };
+                self.say_lasting(note, false, lasts);
+                Vec::new()
+            }
+            Event::Counted(counts) => {
+                if counts.is_some() {
+                    self.sync.counts = counts;
+                }
+                Vec::new()
+            }
             Event::Edited(edited) => self.edited(edited),
             Event::InputGone => {
                 if self.quitting {
@@ -589,7 +670,7 @@ impl State {
         }
         // Esc does nothing but its one thing, so the message stays.
         if key != Key::Esc {
-            self.messages.clear();
+            self.clear_messages();
             self.call_off_edit(key == Key::Char('e'));
         }
         let pending_g = std::mem::take(&mut self.pending_g);
@@ -707,7 +788,7 @@ impl State {
             Mouse::Click { column, row } => Some(self.hit(column, row)),
             Mouse::WheelUp | Mouse::WheelDown => None,
         };
-        self.messages.clear();
+        self.clear_messages();
         self.call_off_edit(false);
         self.pending_g = false;
         self.pending_y = None;
@@ -935,6 +1016,11 @@ impl State {
     /// process. Asked a second time while it waits, it quits at once: a
     /// push can stall for as long as the connection does, and a write cut
     /// off is one the next write catches up with (SPEC.md, Sync).
+    ///
+    /// A sync owed goes first, and the quit waits for it as for a write:
+    /// the chores checked off would otherwise sit on the clone until the
+    /// next write, and a brief queued `--after` one stays skipped by `next`
+    /// on every other machine until then.
     fn quit(&mut self) -> Vec<Command> {
         if self.quitting {
             return vec![Command::Quit];
@@ -942,6 +1028,9 @@ impl State {
         let mut commands = Vec::new();
         self.question = None;
         self.edit_wanted = None;
+        if self.owed.is_some() {
+            commands.extend(self.run(Action::Sync));
+        }
         if self.writes.is_empty() {
             commands.push(Command::Quit);
         } else {
@@ -950,17 +1039,59 @@ impl State {
         commands
     }
 
-    /// Sends a write to the worker.
+    /// Sends a write to the worker. A confirmed `d` or `x` owes a sync;
+    /// any sync, `r`'s and the one after `e` too, is the one owed. `F`
+    /// and `Q` leave it owed: their push carries the commits, and a sync
+    /// with nothing left to push is harmless.
     fn run(&mut self, action: Action) -> Vec<Command> {
+        match action {
+            Action::Done(_) | Action::Drop(_) => self.owed = Some(self.now),
+            Action::Sync => self.owed = None,
+            Action::First(_) | Action::Queue(_) => {}
+        }
         self.writes.push_back(action.clone());
-        vec![Command::Run(action)]
+        let reach = action.reach();
+        vec![Command::Run(action, reach)]
+    }
+
+    /// The sync owed, once [`SYNC_AFTER`] has passed since the last `d` or
+    /// `x` with no write out and no question asked: a `y` then never
+    /// queues behind a sync the TUI started a moment before. One that
+    /// fails is not tried again by itself: the next `d` or `x` owes a new
+    /// one, and `r` or a write that pushes carries the commits meanwhile.
+    /// A clock that went back counts as the quiet passed, as for the fetch.
+    fn sync_if_owed(&mut self) -> Vec<Command> {
+        let quiet = self
+            .owed
+            .is_some_and(|at| at.unix().abs_diff(self.now.unix()) >= SYNC_AFTER);
+        if !quiet || !self.writes.is_empty() || self.question.is_some() {
+            return Vec::new();
+        }
+        self.self_sync_out = true;
+        self.run(Action::Sync)
     }
 
     fn say(&mut self, text: String, error: bool) {
+        self.say_lasting(text, error, Lasts::Key);
+    }
+
+    /// Full, the oldest message that goes at the next key makes room, so a
+    /// kept one stays while it can.
+    fn say_lasting(&mut self, text: String, error: bool, lasts: Lasts) {
         if self.messages.len() == MESSAGES {
-            self.messages.remove(0);
+            let at = self
+                .messages
+                .iter()
+                .position(|message| message.lasts == Lasts::Key)
+                .unwrap_or(0);
+            self.messages.remove(at);
         }
-        self.messages.push(Message { text, error });
+        self.messages.push(Message { text, error, lasts });
+    }
+
+    /// What a key or a click clears: all but what a sync left ([`Lasts`]).
+    fn clear_messages(&mut self) {
+        self.messages.retain(|message| message.lasts != Lasts::Key);
     }
 
     /// The row under the focused panel's cursor.
@@ -1251,16 +1382,37 @@ impl State {
         if let Some(at) = self.writes.iter().position(|out| out == action) {
             self.writes.remove(at);
         }
+        let error_lasts = if *action == Action::Sync {
+            // A sync's answer ends what the sync before it left; the one
+            // the TUI sent by itself keeps what it says went wrong.
+            let own = std::mem::take(&mut self.self_sync_out);
+            for message in &mut self.messages {
+                message.lasts = match message.lasts {
+                    Lasts::SyncOut if own => Lasts::Sync,
+                    Lasts::SyncOut => Lasts::SyncOut,
+                    Lasts::Key | Lasts::Sync => Lasts::Key,
+                };
+            }
+            if own { Lasts::Sync } else { Lasts::Key }
+        } else {
+            Lasts::Key
+        };
         match result {
             Ok(said) => self.say(said, false),
-            Err(why) => self.say(why, true),
+            Err(why) => self.say_lasting(why, true, error_lasts),
         }
-        // The write fetched and may have pushed: the counts on the status
-        // line are stale, so the next tick fetches.
-        self.sync.asked = None;
         // Read now, not at the watcher's event, which may come after: what
         // the write changed shows at once.
         let mut commands = vec![Command::Load];
+        match action.reach() {
+            // The write fetched and may have pushed: the counts on the
+            // status line are stale, so the next tick fetches.
+            Reach::Remote => self.sync.asked = None,
+            // It fetched nothing, so the fetch timer stays as it was: a
+            // fetch now would hold the worker, and the next `y` behind it.
+            // The count needs no network.
+            Reach::Clone => commands.push(Command::Count),
+        }
         commands.extend(self.ask_unpushed());
         if self.quitting && self.writes.is_empty() {
             commands.push(Command::Quit);

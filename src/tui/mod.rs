@@ -48,9 +48,11 @@ use ratatui::{DefaultTerminal, Terminal};
 use crate::board::Board;
 use crate::brief::Stamp;
 use crate::error::Error;
+use crate::id::{BacklogId, BriefId, ChoreId};
 use crate::project::{Project, ProjectName};
+use crate::sync::Note;
 use data::Data;
-use state::{Action, Command, Event, Key, Mouse, State};
+use state::{Action, Command, Event, Key, Mouse, Reach, State};
 
 /// How often the clock ticks: the ages on screen, and the fetch timer.
 const TICK: Duration = Duration::from_secs(1);
@@ -64,7 +66,8 @@ const INPUT_POLL: Duration = Duration::from_millis(50);
 /// waits for the network (SPEC.md, TUI).
 enum Job {
     Fetch,
-    Run(Action),
+    Count,
+    Run(Action, Reach),
 }
 
 /// What the loop waits for: the state's events, and the one thing that
@@ -231,6 +234,53 @@ pub fn run_headless(board: Board, keys: &str) -> Result<Vec<u8>, Error> {
         }
     }
     result.map(|()| screen.raw)
+}
+
+/// What the state sends the worker, for [`work_headless`].
+#[doc(hidden)]
+pub enum Work {
+    Done(ChoreId),
+    Drop(BacklogId),
+    First(BriefId),
+    Sync,
+    Count,
+}
+
+/// The worker alone, given the jobs the state sends: each write kept on
+/// the clone or sent out as the state says of it ([`Action::reach`]), and
+/// the count. For `tests/tui.rs`, which checks against real clones and a
+/// remote what the traces, which never run the worker, take on trust.
+/// Gives each write's answer, and a count as `<unpushed> unpushed,
+/// <behind> behind`.
+#[doc(hidden)]
+pub fn work_headless(board: Board, jobs: Vec<Work>) -> Vec<Result<String, String>> {
+    let (messages, _inbox) = mpsc::channel();
+    let mut run = worker(board, messages);
+    jobs.into_iter()
+        .map(|work| {
+            let job = match work {
+                Work::Count => Job::Count,
+                Work::Done(id) => write(Action::Done(id)),
+                Work::Drop(id) => write(Action::Drop(id)),
+                Work::First(id) => write(Action::First(id)),
+                Work::Sync => write(Action::Sync),
+            };
+            match run(job) {
+                Event::Ran(_, result) => result,
+                Event::Counted(Some(counts)) => Ok(format!(
+                    "{} unpushed, {} behind",
+                    counts.unpushed, counts.behind
+                )),
+                Event::Counted(None) => Err("no count".to_owned()),
+                _ => unreachable!("the worker answers a job with its event"),
+            }
+        })
+        .collect()
+}
+
+fn write(action: Action) -> Job {
+    let reach = action.reach();
+    Job::Run(action, reach)
 }
 
 fn terminal_error(source: std::io::Error) -> Error {
@@ -403,7 +453,8 @@ fn run_captured(
                 // its message ends the loop.
                 Command::Fetch => drop(jobs.send(Job::Fetch)),
                 Command::Unpushed => drop(asks.send(())),
-                Command::Run(action) => drop(jobs.send(Job::Run(action))),
+                Command::Count => drop(jobs.send(Job::Count)),
+                Command::Run(action, reach) => drop(jobs.send(Job::Run(action, reach))),
                 Command::Edit { path, line } => {
                     let file = files.root.join(path.to_string());
                     let editor = std::env::var_os("EDITOR");
@@ -523,17 +574,30 @@ fn changes(result: &notify::Result<notify::Event>, dir: &Path) -> bool {
     writes && event.paths.iter().any(|path| path.starts_with(dir))
 }
 
-/// What the worker runs: the fetch, and each write by the function its
-/// CLI command runs, in process (SPEC.md, TUI). The board's notes go to
-/// the bottom line, not to stderr, which is the TUI's screen.
+/// What the worker runs: the fetch, the count, and each write by the
+/// function its CLI command runs, in process (SPEC.md, TUI), kept on the
+/// clone as `--local` keeps it when the state says so. The board's notes
+/// go to the bottom line, not to stderr, which is the TUI's screen.
 fn worker(board: Board, messages: Sender<Message>) -> impl FnMut(Job) -> Event + Send + 'static {
-    let board = board.with_notes(Box::new(move |note| {
-        let _ = messages.send(Message::Event(Event::Note(note.to_string())));
+    let mut board = board.with_notes(Box::new(move |note| {
+        let text = note.to_string();
+        let event = match note {
+            Note::NotPushed { .. }
+            | Note::NotPushedYet { .. }
+            | Note::Conflict { .. }
+            | Note::CheckoutBehind(_) => Event::Left(text),
+            Note::LockWait | Note::Retry { .. } | Note::Merged { .. } | Note::Lint(_) => {
+                Event::Note(text)
+            }
+        };
+        let _ = messages.send(Message::Event(event));
     }));
     let fetcher = board.fetcher();
     move |job| match job {
         Job::Fetch => Event::Fetched(fetcher.fetch()),
-        Job::Run(action) => {
+        Job::Count => Event::Counted(fetcher.count()),
+        Job::Run(action, reach) => {
+            board.set_local(reach == Reach::Clone);
             let result = match &action {
                 Action::Done(id) => board.done(&[*id]),
                 Action::Drop(id) => board.drop_items(&[*id]),
