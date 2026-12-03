@@ -346,7 +346,36 @@ impl fmt::Display for Claim {
 /// The one place `after:` is enforced (owner, 2026-11-26): so no order of
 /// the queue, `--first` included, can break a dependency, and a queue of
 /// waiting briefs says so rather than read as done.
+///
+/// Refused while a brief is `started` or `blocked` (owner, 2026-12-03),
+/// naming the lowest such number, and with an empty queue too: one rule.
+/// Premise: one checkout per project, shared by every run, so a second run
+/// would build in the first one's tree. A second session handed the worker's
+/// prompt by mistake does not know of the first one's run; this refusal is
+/// what it meets. Deliberately this one check and nothing more ("don't
+/// overdo it"): no lock, no record of which run holds the checkout. A
+/// project that builds in worktrees (the owner: possible, "not leaning
+/// towards that") reopens it. The check reads the project the claim
+/// applies to (after the fetch), as the claim does, and the status the
+/// place decides: a filed brief whose header says `started` holds nothing.
+/// A refusal, not a third answer beside `queue empty`: a run that reads
+/// a line on stdout with exit 0 could take it for a claim.
 pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
+    let refused = |why: String| Error::Refused(format!("next: {why}"));
+    if let Some((number, status)) = project
+        .briefs()
+        .iter()
+        .filter_map(|file| match file.status() {
+            Ok(status @ (Status::Started | Status::Blocked)) => Some((file.name.number(), status)),
+            _ => None,
+        })
+        .min_by_key(|(number, _)| *number)
+    {
+        return Err(refused(format!(
+            "brief {number} is {}: one run at a time in a checkout",
+            status.as_str()
+        )));
+    }
     let mut queued: Vec<&BriefFile> = project
         .briefs()
         .iter()
@@ -370,7 +399,6 @@ pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
         }
         return Ok(Claim::Waiting(queued.len(), targets));
     };
-    let refused = |why: String| Error::Refused(format!("next: {why}"));
     let name = project.name().clone();
     let file = project
         .brief_mut(number)
@@ -1585,15 +1613,22 @@ mod tests {
                 ("briefs/4-first.md", &queued("2026-11-20T16:40:12Z")),
                 ("briefs/5-tie.md", &queued("2026-11-20T16:40:12Z")),
                 ("briefs/done/6-filed.md", &queued("2000-01-01T00:00:00Z")),
-                ("briefs/7-started.md", "status: started\n"),
+                ("briefs/7-reported.md", "status: reported\n"),
             ],
             &[],
         );
+        let now = at("2026-11-20T17:00:00Z");
         let mut order = Vec::new();
-        while let Claim::Claimed(number, path) =
-            next(&mut shop, at("2026-11-20T17:00:00Z")).unwrap()
-        {
+        while let Claim::Claimed(number, path) = next(&mut shop, now).unwrap() {
             order.push((number.get(), path.to_string()));
+            if number.get() == 4 {
+                // The claim as it stands, before the report moves it on.
+                assert_eq!(
+                    text_of(&shop, "briefs/4-first.md"),
+                    "status: started\nqueued: 2026-11-20T16:40:12Z\nstarted: 2026-11-20T17:00:00Z\n"
+                );
+            }
+            report(&mut shop, number, &"r".parse().unwrap(), now).unwrap();
         }
         assert_eq!(
             order,
@@ -1604,10 +1639,76 @@ mod tests {
                 (3, "shop/briefs/3-by-hand.md".to_owned()),
             ]
         );
-        assert_eq!(
-            text_of(&shop, "briefs/4-first.md"),
-            "status: started\nqueued: 2026-11-20T16:40:12Z\nstarted: 2026-11-20T17:00:00Z\n"
+    }
+
+    #[test]
+    fn next_is_refused_while_a_brief_is_in_flight_naming_it() {
+        for status in ["started", "blocked"] {
+            for queue in [true, false] {
+                let mut files = vec![
+                    ("briefs/2-flight.md", format!("status: {status}\n")),
+                    ("briefs/5-flight.md", "status: started\n".to_owned()),
+                ];
+                if queue {
+                    files.push(("briefs/3-queued.md", "status: queued\n".to_owned()));
+                }
+                let files: Vec<(&str, &str)> =
+                    files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+                let mut shop = with_briefs(&files, &[]);
+                assert_eq!(
+                    refused(next(&mut shop, at("2026-11-20T17:00:00Z"))),
+                    format!("next: brief 2 is {status}: one run at a time in a checkout"),
+                    "{status}, queue: {queue}"
+                );
+                assert_eq!(changed(&shop), Vec::<String>::new());
+                if queue {
+                    assert_eq!(text_of(&shop, "briefs/3-queued.md"), "status: queued\n");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_is_held_up_by_no_other_status_nor_by_a_filed_brief_s_header() {
+        let mut shop = with_briefs(
+            &[
+                ("briefs/1-draft.md", "status: draft\n"),
+                ("briefs/parked/2-parked.md", "status: parked\n"),
+                ("briefs/3-reported.md", "status: reported\n"),
+                ("briefs/done/4-filed.md", "status: started\n"),
+                ("briefs/done/5-filed.md", "status: blocked\n"),
+                ("briefs/6-queued.md", "status: queued\n"),
+            ],
+            &[],
         );
+        assert_eq!(
+            next(&mut shop, at("2026-11-20T17:00:00Z")).unwrap(),
+            Claim::Claimed(
+                BriefId::new(6),
+                BoardPath::parse("shop/briefs/6-queued.md").unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_claim_holds_up_the_next_until_it_is_reported() {
+        let mut shop = with_briefs(
+            &[
+                ("briefs/1-a.md", "status: queued\n"),
+                ("briefs/2-b.md", "status: queued\n"),
+            ],
+            &[],
+        );
+        let now = at("2026-11-20T17:00:00Z");
+        assert!(matches!(next(&mut shop, now).unwrap(), Claim::Claimed(n, _) if n.get() == 1));
+        let before = text_of(&shop, "briefs/2-b.md");
+        assert_eq!(
+            refused(next(&mut shop, now)),
+            "next: brief 1 is started: one run at a time in a checkout"
+        );
+        assert_eq!(text_of(&shop, "briefs/2-b.md"), before);
+        report(&mut shop, BriefId::new(1), &"r".parse().unwrap(), now).unwrap();
+        assert!(matches!(next(&mut shop, now).unwrap(), Claim::Claimed(n, _) if n.get() == 2));
     }
 
     #[test]

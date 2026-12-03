@@ -90,7 +90,8 @@ enum Command {
         after: Option<ItemId>,
     },
     /// Claim the first queued brief that waits on nothing; prints its path,
-    /// or `queue empty` (with what the queued briefs wait on, if any)
+    /// or `queue empty` (with what the queued briefs wait on, if any).
+    /// Refused while a brief is started or blocked: one run at a time
     Next,
     /// Stop on a started brief with a question, put under ## Questions
     Block {

@@ -36,11 +36,20 @@ fn parked(machine: &Machine, number: u32, args: &[&str]) {
     );
 }
 
+/// `next`, and the brief it claims reported, as a run does, so the next
+/// claim is not refused while it is started. Gives the claimed file's name,
+/// or what `next` said.
 #[track_caller]
-fn next(machine: &Machine) -> String {
+fn take(machine: &Machine) -> String {
     let said = machine.board(&["next"]).ok();
     match said.rsplit_once('/') {
-        Some((_, file)) => file.trim_end().to_owned(),
+        Some((_, file)) => {
+            let number = file.split('-').next().unwrap();
+            machine
+                .board_with_input(&["report", number], b"Done.\n")
+                .ok();
+            file.trim_end().to_owned()
+        }
         None => said.trim_end().to_owned(),
     }
 }
@@ -137,12 +146,12 @@ fn next_never_takes_a_parked_brief() {
     let a = world.a();
     parked(&a, 1, &[]);
     let before = world.remote_main();
-    assert_eq!(next(&a), "queue empty");
+    assert_eq!(take(&a), "queue empty");
     assert_eq!(world.remote_main(), before);
     draft(&a, 2);
     a.board(&["queue", "2"]).ok();
-    assert_eq!(next(&a), "2-b.md");
-    assert_eq!(next(&a), "queue empty");
+    assert_eq!(take(&a), "2-b.md");
+    assert_eq!(take(&a), "queue empty");
 }
 
 #[test]
@@ -163,9 +172,9 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
         a.board(&["queue", "2", "--first"]).ok(),
         "queued 2, first\n"
     );
-    assert_eq!(next(&a), "2-b.md");
+    assert_eq!(take(&a), "2-b.md");
     // 3 and 1 by their `queued:` time, then by number: in one second, 1.
-    let mut rest = [next(&a), next(&a)];
+    let mut rest = [take(&a), take(&a)];
     rest.sort();
     assert_eq!(rest, ["1-b.md", "3-b.md"]);
     // --closes and --after were set at `park`: refused, nothing moved.
@@ -204,9 +213,9 @@ fn queue_parked_releases_all_in_one_commit() {
         )
     };
     assert_eq!(queued_at(1), queued_at(3));
-    assert_eq!(next(&a), "1-b.md");
-    assert_eq!(next(&a), "2-b.md");
-    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(take(&a), "1-b.md");
+    assert_eq!(take(&a), "2-b.md");
+    assert_eq!(take(&a), "3-b.md");
     assert!(text(world.remote_file("proj/briefs/4-b.md")).contains("\nstatus: draft\n"));
     // None parked: said so, no commit.
     let log = world.remote_log();
@@ -282,7 +291,7 @@ fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
     parked(&a, 1, &[]);
     draft(&a, 2);
     a.board(&["queue", "2", "--after", "1"]).ok();
-    assert_eq!(next(&a), "queue empty, 1 waiting on 1");
+    assert_eq!(take(&a), "queue empty, 1 waiting on 1");
 }
 
 #[test]

@@ -574,6 +574,8 @@ fn a_brief_after_a_talk_waits_until_the_talk_is_filed_or_gone() {
     assert_eq!(a.board(&["ls", "briefs"]).ok(), "1 queued b  after t1\n");
     a.board(&["file", "t1", "became 1"]).ok();
     assert_eq!(next(&a), "1-b.md");
+    // Reported, as a run does: a started brief holds up every claim.
+    with_input(&a, &["report", "1"], "Done.");
 
     queued(&a, 2, &["--after", "t2"]);
     assert_eq!(next(&a), "queue empty, 1 waiting on t2");

@@ -334,18 +334,81 @@ fn next_claims_the_briefs_in_the_order_they_were_queued() {
         fs::read(path.trim_end()).unwrap(),
         world.remote_file("proj/briefs/2-two.md").unwrap()
     );
+    // Reported, as a run does, so it holds up the next claim no more.
+    b.board_with_input(&["report", "2"], b"Done.\n").ok();
     assert!(b.board(&["next"]).ok().ends_with("/proj/briefs/1-one.md\n"));
+    b.board_with_input(&["report", "1"], b"Done.\n").ok();
 
     // An empty queue commits nothing.
     let log = world.remote_log();
     assert_eq!(b.board(&["next"]).ok(), "queue empty\n");
     assert_eq!(world.remote_log(), log);
-    assert_eq!(log[..2], ["proj: started 1", "proj: started 2"]);
-    in_step(&world, &b);
     assert_eq!(
-        b.board(&["ls", "briefs"]).ok(),
-        "1 started one\n2 started two\n"
+        log[..4],
+        [
+            "proj: reported 1",
+            "proj: started 1",
+            "proj: reported 2",
+            "proj: started 2"
+        ]
     );
+    in_step(&world, &b);
+}
+
+/// One run at a time in a checkout: `next` is refused while a brief is
+/// started or blocked, naming it, with nothing written; the queue empty or
+/// not.
+#[test]
+fn next_is_refused_while_a_brief_is_started_or_blocked() {
+    let world = World::new();
+    let a = world.a();
+    started(&a, 1, "one");
+    let refusal = |status: &str| {
+        let before = world.remote_main();
+        let ran = a.board(&["next"]);
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+            (
+                1,
+                &b""[..],
+                &*format!("board: next: brief 1 is {status}: one run at a time in a checkout\n")
+            )
+        );
+        assert_eq!(world.remote_main(), before);
+    };
+    refusal("started");
+    queued(&a, 2, "two");
+    refusal("started");
+    a.board(&["block", "1", "Which db?"]).ok();
+    refusal("blocked");
+    assert_eq!(
+        header(&world, "proj/briefs/2-two.md", "status").as_deref(),
+        Some("queued")
+    );
+    in_step(&world, &a);
+}
+
+/// The check is made on what the remote has, not on the clone: B, not
+/// synced since A claimed, is refused naming A's brief.
+#[test]
+fn next_is_refused_on_a_claim_the_clone_has_not_seen() {
+    let world = World::new();
+    let (a, b) = (world.a(), world.b());
+    queued(&a, 1, "one");
+    queued(&a, 2, "two");
+    b.board(&["sync"]).ok();
+    assert!(a.board(&["next"]).ok().ends_with("/proj/briefs/1-one.md\n"));
+    let before = world.remote_main();
+    assert_eq!(
+        b.board(&["next"]).failed(1),
+        "board: next: brief 1 is started: one run at a time in a checkout\n"
+    );
+    assert_eq!(world.remote_main(), before);
+    assert_eq!(
+        header(&world, "proj/briefs/2-two.md", "status").as_deref(),
+        Some("queued")
+    );
+    in_step(&world, &b);
 }
 
 /// A claim is shared like an id: offline `next` is refused, an empty queue
@@ -404,15 +467,17 @@ fn a_claim_that_landed_unheard_is_not_made_twice() {
     in_step(&world, &a);
 }
 
-/// Two clones claiming at once get different briefs: B claims while A's push
-/// is on its way, and A claims again on what B pushed.
+/// Of two clones claiming at once, the second is refused: B claims while
+/// A's push is on its way, and A, retrying on what B pushed, finds brief 1
+/// started. The second run is the stray one (one run at a time in a
+/// checkout).
 ///
 /// Both claims are made within the same second, short of a second turning
 /// in the milliseconds between them: the two commits are then the same but
 /// for the run mark in their messages, and without it A would take B's push
 /// for its own and print brief 1 too.
 #[test]
-fn two_clones_claiming_at_once_get_different_briefs() {
+fn of_two_clones_claiming_at_once_the_second_is_refused() {
     let world = World::new();
     let (a, b) = (world.a(), world.b());
     queued(&a, 1, "one");
@@ -423,16 +488,25 @@ fn two_clones_claiming_at_once_get_different_briefs() {
         &pre_push::window(&b.script(&["next"]), world.dir()),
     );
     let ran = a.board(&["next"]);
-    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.contains("board: retry 2/8"), "{ran:?}");
+    assert!(
+        ran.stderr
+            .ends_with("board: next: brief 1 is started: one run at a time in a checkout\n"),
+        "{ran:?}"
+    );
+    assert_eq!(ran.stdout, b"");
     let window = |name: &str| fs::read_to_string(world.dir().join(name)).unwrap();
     assert_eq!(window("window.code"), "0\n");
     assert!(window("window.out").ends_with("/proj/briefs/1-one.md\n"));
-    let printed = String::from_utf8(ran.stdout).unwrap();
-    assert!(printed.ends_with("/proj/briefs/2-two.md\n"), "{printed}");
-    for file in ["proj/briefs/1-one.md", "proj/briefs/2-two.md"] {
-        assert_eq!(header(&world, file, "status").as_deref(), Some("started"));
-    }
+    assert_eq!(
+        header(&world, "proj/briefs/1-one.md", "status").as_deref(),
+        Some("started")
+    );
+    assert_eq!(
+        header(&world, "proj/briefs/2-two.md", "status").as_deref(),
+        Some("queued")
+    );
     in_step(&world, &a);
 }
 

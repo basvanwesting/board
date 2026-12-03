@@ -59,22 +59,26 @@ fn brief_file(world: &World, number: u32) -> String {
 fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
     let world = World::new();
     let a = world.a();
-    queued(&a, 1, &[]);
-    assert_eq!(next(&a), "1-b.md");
-    // 2 is queued before 3, and waits on 1, which is started.
+    // 2 is queued before 3, and waits on 1, a draft.
+    draft(&a, 1);
     queued(&a, 2, &["--after", "1"]);
     queued(&a, 3, &[]);
+    assert_eq!(next(&a), "3-b.md");
+    report(&a, 3);
+    assert_eq!(next(&a), "queue empty, 1 waiting on 1");
+    // 1 queued, then started: 2 still waits (a started 1 holds up every
+    // claim, `next` included).
+    a.board(&["queue", "1"]).ok();
+    assert_eq!(next(&a), "1-b.md");
     assert_eq!(
         a.board(&["ls", "briefs"]).ok(),
-        "1 started b\n2 queued b  after 1\n3 queued b\n"
+        "1 started b\n3 reported b\n2 queued b  after 1\n"
     );
-    assert_eq!(next(&a), "3-b.md");
-    assert_eq!(next(&a), "queue empty, 1 waiting on 1");
     // Reported, not yet filed: the wait is over.
     report(&a, 1);
     assert_eq!(
         a.board(&["ls", "briefs"]).ok(),
-        "3 started b\n1 reported b\n2 queued b\n"
+        "1 reported b\n3 reported b\n2 queued b\n"
     );
     assert_eq!(next(&a), "2-b.md");
 }
@@ -96,8 +100,8 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
     report(&a, 1);
     a.board(&["file", "1", "--no-commits"]).ok();
     assert_eq!(next(&a), "2-b.md");
-    assert_eq!(next(&a), "queue empty, 1 waiting on b1");
     report(&a, 2);
+    assert_eq!(next(&a), "queue empty, 1 waiting on b1");
     a.board(&["file", "2", "--no-commits"]).ok();
     assert_eq!(world.remote_files("proj/backlog"), Vec::<String>::new());
     assert_eq!(next(&a), "3-b.md");
@@ -136,7 +140,10 @@ fn a_chain_is_taken_link_by_link() {
     assert_eq!(next(&a), "queue empty, 3 waiting on c1, 1, 2");
     a.board(&["done", "c1"]).ok();
     assert_eq!(next(&a), "1-b.md");
-    assert_eq!(next(&a), "queue empty, 2 waiting on 1, 2");
+    assert_eq!(
+        a.board(&["ls", "briefs"]).ok(),
+        "1 started b\n2 queued b  after 1\n3 queued b  after 2\n"
+    );
     report(&a, 1);
     assert_eq!(next(&a), "2-b.md");
     report(&a, 2);
@@ -166,9 +173,10 @@ fn first_puts_a_queued_brief_first_and_the_latest_wins() {
     // Two marks with no wait between: the later is first.
     a.board(&["queue", "1", "--first"]).ok();
     a.board(&["queue", "2", "--first"]).ok();
-    assert_eq!(next(&a), "2-b.md");
-    assert_eq!(next(&a), "1-b.md");
-    assert_eq!(next(&a), "3-b.md");
+    for number in [2, 1, 3] {
+        assert_eq!(next(&a), format!("{number}-b.md"));
+        report(&a, number);
+    }
     // Without --first a queued brief is still refused.
     queued(&a, 4, &[]);
     assert_eq!(

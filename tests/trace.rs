@@ -657,7 +657,11 @@ fn waited() -> impl Strategy<Value = Vec<Step>> {
                     first,
                 }),
             ];
-            steps.extend((0..drains).map(|_| cmd(Op::Next)));
+            // Each claim reported, as a run does: a started brief holds up
+            // every `next` after it.
+            for _ in 0..drains {
+                steps.extend([cmd(Op::Next), cmd(Op::Report(brief))]);
+            }
             steps.extend([cmd(Op::First(brief)), cmd(Op::Done(chore)), cmd(Op::Next)]);
             steps
         })
@@ -843,6 +847,21 @@ struct BriefSeen {
     /// The value of the first `status:` line of the header.
     status: Option<String>,
     text: String,
+}
+
+/// The open briefs that are started or blocked, by number, with their
+/// status: what holds up `next` (one run at a time in a checkout).
+fn in_flight(briefs: &[BriefSeen]) -> Vec<(u32, String)> {
+    let mut flying: Vec<(u32, String)> = briefs
+        .iter()
+        .filter(|brief| !brief.filed && !brief.parked)
+        .filter_map(|brief| {
+            let status = brief.status.as_deref()?;
+            matches!(status, "started" | "blocked").then(|| (brief.number, status.to_owned()))
+        })
+        .collect();
+    flying.sort();
+    flying
 }
 
 /// The value of a brief's `after:` header line.
@@ -1405,6 +1424,8 @@ struct Depth {
     briefs_claimed: u32,
     /// A claimed brief with an `after:`, its wait over.
     claimed_after_wait: u32,
+    /// `next` refused while a brief was started or blocked.
+    next_refused: u32,
     /// `next` with only waiting briefs queued.
     queue_waiting: u32,
     briefs_put_first: u32,
@@ -1493,6 +1514,7 @@ impl Depth {
         self.briefs_queued += other.briefs_queued;
         self.briefs_claimed += other.briefs_claimed;
         self.claimed_after_wait += other.claimed_after_wait;
+        self.next_refused += other.next_refused;
         self.queue_waiting += other.queue_waiting;
         self.briefs_put_first += other.briefs_put_first;
         self.briefs_parked += other.briefs_parked;
@@ -3290,6 +3312,7 @@ impl<'w> Oracle<'w> {
                             | Subject::Release(_)
                             | Subject::After(_)
                             | Subject::File(..)
+                            | Subject::Next
                             | Subject::Talk(..)
                             | Subject::RetitleTalk(..)
                     ) || subject.brief_line().is_some(),
@@ -3663,11 +3686,46 @@ impl<'w> Oracle<'w> {
                 Some(_) | None => {}
             },
             Subject::Next => {
+                // One run at a time in a checkout: refused if and only if a
+                // brief is started or blocked in the state the claim applies
+                // to, which is the clone's after the step: the fetch merged
+                // into it, and a refused or empty `next` commits nothing on
+                // top. A claim pushes that state with the claim, so the
+                // remote then has the claimed brief in flight and no other.
+                let applied = in_flight(&self.briefs(who.slot()));
+                if run.code == Some(1) {
+                    let named = run.stderr.lines().last().and_then(|line| {
+                        let rest = line.strip_prefix("board: next: brief ")?;
+                        let (number, rest) = rest.split_once(" is ")?;
+                        let status = rest.strip_suffix(": one run at a time in a checkout")?;
+                        Some((number.parse::<u32>().ok()?, status.to_owned()))
+                    });
+                    // Another refusal (a number on two files, made by
+                    // hand) comes only after this check, so with nothing
+                    // in flight.
+                    prop_assert!(
+                        applied.first() == named.as_ref(),
+                        "next refused, but not naming the lowest brief in flight {:?}: {:?}",
+                        applied,
+                        run
+                    );
+                    if named.is_some() {
+                        self.depth.next_refused += 1;
+                    }
+                    return Ok(());
+                }
                 if run.code != Some(0) {
                     return Ok(());
                 }
                 let remote = self.briefs(2);
                 if run.stdout.starts_with("queue empty") {
+                    prop_assert!(
+                        applied.is_empty(),
+                        "{} with {:?} in flight: {:?}",
+                        run.stdout.trim_end(),
+                        applied,
+                        run
+                    );
                     // In a window the step's command may queue one after, or
                     // satisfy what one waits on.
                     let claimable = remote.iter().any(|brief| {
@@ -3732,6 +3790,14 @@ impl<'w> Oracle<'w> {
                         run
                     );
                 }
+                let flying = in_flight(&remote);
+                prop_assert!(
+                    flying == [(claimed[0].number, "started".to_owned())],
+                    "the claim of {} left {:?} in flight on the remote: {:?}",
+                    claimed[0].number,
+                    flying,
+                    run
+                );
                 if after_of(&claimed[0].text).is_some() {
                     self.depth.claimed_after_wait += 1;
                 }
@@ -4917,6 +4983,7 @@ fn the_traces_get_deep() {
     assert!(depth.briefs_queued > 0, "{depth:?}");
     assert!(depth.briefs_claimed > 0, "{depth:?}");
     assert!(depth.claimed_after_wait > 0, "{depth:?}");
+    assert!(depth.next_refused > 0, "{depth:?}");
     assert!(depth.queue_waiting > 0, "{depth:?}");
     assert!(depth.briefs_put_first > 0, "{depth:?}");
     assert!(depth.briefs_parked > 0, "{depth:?}");
