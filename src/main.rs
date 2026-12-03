@@ -956,7 +956,7 @@ mod docs {
     }
 
     /// A piece of code that runs `board`: all of it, after a `$ ` prompt, the
-    /// end of a pipe (`echo … | board report 1`), or a quoted part (`run
+    /// end of a pipe (`echo … | board report 1`), or a quoted part (`Run
     /// "board next" and …`).
     fn invocations(text: &str) -> Vec<String> {
         let runs_board = |code: &str| code == "board" || code.starts_with("board ");
@@ -1103,7 +1103,7 @@ mod docs {
                 "`board list briefs --status reported`",
                 "board list briefs --status reported",
             ),
-            ("run \"board next\"", "run \"board nxt\"", "board nxt"),
+            ("Run \"board next\"", "Run \"board nxt\"", "board nxt"),
             (
                 "`board queue <id> --closes b41,b52`",
                 "`board queue <id> --close b41,b52`",
