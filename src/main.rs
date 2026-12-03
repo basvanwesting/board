@@ -916,7 +916,7 @@ mod local {
     }
 }
 
-/// SPEC.md: every command the planner skill names must exist as it names it,
+/// SPEC.md: every command the planner skills name must exist as they name it,
 /// and so must every command the README names. Each `board` invocation in
 /// their code is parsed by the definition above, nothing is run: a renamed
 /// command or flag breaks this test, not the first agent that follows the
@@ -931,7 +931,12 @@ mod docs {
 
     use super::{Cli, refuse_local};
 
-    const SKILL: &str = include_str!("../skill/my-plan.SKILL.md");
+    /// The planner skill, in two files: `my-plan` prepares, every planner
+    /// session loads it; `my-run` runs the briefs, one session per project
+    /// loads it on top. Each is checked on its own, as a session may hold
+    /// the first alone.
+    const PLAN: &str = include_str!("../skill/my-plan.SKILL.md");
+    const RUN: &str = include_str!("../skill/my-run.SKILL.md");
     const README: &str = include_str!("../README.md");
 
     /// The code in a markdown text: inline spans, and the lines of a fenced
@@ -1080,42 +1085,63 @@ mod docs {
     }
 
     #[test]
-    fn every_board_command_the_skill_names_parses() {
-        let found = invocations(SKILL);
-        // A floor, not a count: the reading found 108 code spans that run
-        // `board` on 2026-12-01 (at c12cf73), one of them inside quotes.
-        // Not the exact count, as the skill is edited often and a removed
-        // command is no defect. Fewer found means the reading lost spans,
-        // or the skill lost many commands: then read it and set the floor
-        // again, a little below.
-        assert!(found.len() >= 100, "found only {}: {found:#?}", found.len());
-        let wrong: Vec<String> = failing(SKILL)
-            .into_iter()
-            .map(|(code, why)| format!("{code}\n{why}"))
-            .collect();
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    fn every_board_command_the_skills_name_parses() {
+        // A floor per file, not a count: after the split of the skill
+        // (brief 59, 2026-12-03) the reading found 89 code spans that run
+        // `board` in `my-plan` and 29 in `my-run`, one of those inside
+        // quotes. Not the exact count, as the skills are edited often and a
+        // removed command is no defect. Fewer found means the reading lost
+        // spans, or a skill lost many commands: then read it and set its
+        // floor again, a little below.
+        for (name, skill, floor) in [("my-plan", PLAN, 85), ("my-run", RUN, 25)] {
+            let found = invocations(skill);
+            assert!(
+                found.len() >= floor,
+                "{name}: found only {}: {found:#?}",
+                found.len()
+            );
+            let wrong: Vec<String> = failing(skill)
+                .into_iter()
+                .map(|(code, why)| format!("{code}\n{why}"))
+                .collect();
+            assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+        }
     }
 
     #[test]
-    fn a_misnamed_command_in_the_skill_fails_the_check() {
-        for (from, to, wrong) in [
+    fn a_misnamed_command_in_the_skills_fails_the_check() {
+        for (name, skill, from, to, wrong) in [
             (
+                "my-run",
+                RUN,
                 "`board ls briefs --status reported`",
                 "`board list briefs --status reported`",
                 "board list briefs --status reported",
             ),
-            ("Run \"board next\"", "Run \"board nxt\"", "board nxt"),
             (
+                "my-run",
+                RUN,
+                "Run \"board next\"",
+                "Run \"board nxt\"",
+                "board nxt",
+            ),
+            (
+                "my-plan",
+                PLAN,
                 "`board queue <id> --closes b41,b52`",
                 "`board queue <id> --close b41,b52`",
                 "board queue <id> --close b41,b52",
             ),
             (
+                "my-plan",
+                PLAN,
                 "`board queue <id> --closes b41,b52`",
                 "`board queue <id>` (`--closes b41,b52`)",
                 "--closes b41,b52",
             ),
             (
+                "my-plan",
+                PLAN,
                 "`board done <id>`",
                 "`board done <id> <slug>`",
                 "board done <id> <slug>",
@@ -1123,27 +1149,34 @@ mod docs {
             // Parsed, and refused as `main` refuses it: `--local` on a
             // command that needs the remote, and on the one that publishes.
             (
+                "my-plan",
+                PLAN,
                 "`board retitle <id> \"<text>\" --local`",
                 "`board add backlog \"<text>\" --local`",
                 "board add backlog \"<text>\" --local",
             ),
             (
+                "my-plan",
+                PLAN,
                 "`board amend <id> --replace --local`",
                 "`board sync --local`",
                 "board sync --local",
             ),
         ] {
-            let text = SKILL.replacen(from, to, 1);
-            assert!(text != SKILL, "the skill no longer has {from}");
-            assert_eq!(failing_code(&text), [wrong]);
+            let text = skill.replacen(from, to, 1);
+            assert!(text != skill, "{name} no longer has {from}");
+            assert_eq!(failing_code(&text), [wrong], "{name}");
         }
-        let text = format!("{SKILL}\n```sh\n$ board sycn\n```\n");
-        assert_eq!(failing_code(&text), ["board sycn"]);
+        for skill in [PLAN, RUN] {
+            let text = format!("{skill}\n```sh\n$ board sycn\n```\n");
+            assert_eq!(failing_code(&text), ["board sycn"]);
+        }
     }
 
     /// The check above parses what a text names and asks for no command
     /// to be named. The form a planner needs to put a report's question on
-    /// the board is asked for here, in both texts.
+    /// the board is asked for here, in every text: `my-plan` names it for a
+    /// question about a report or a backlog item, `my-run` where it files.
     const TALK_FROM: &str = "board add talk \"<text>\" --from <id>";
 
     fn names_talk_from(text: &str) -> bool {
@@ -1151,12 +1184,41 @@ mod docs {
     }
 
     #[test]
-    fn the_skill_and_the_readme_name_a_talk_from_a_report() {
-        assert!(names_talk_from(SKILL), "the skill names no `{TALK_FROM}`");
+    fn the_skills_and_the_readme_name_a_talk_from_a_report() {
+        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
+            assert!(names_talk_from(skill), "{name} names no `{TALK_FROM}`");
+            let without = skill.replace(&format!("`{TALK_FROM}`"), "`board add talk \"<text>\"`");
+            assert!(without != skill);
+            assert!(!names_talk_from(&without), "{name}");
+        }
         assert!(names_talk_from(README), "the README names no `{TALK_FROM}`");
-        let without = SKILL.replace(&format!("`{TALK_FROM}`"), "`board add talk \"<text>\"`");
-        assert!(without != SKILL);
-        assert!(!names_talk_from(&without));
+    }
+
+    /// Marks of what a session acts on to run, file or continue: a
+    /// session with `my-plan` alone does none of it (SPEC.md, the split of
+    /// the planner skill), so `my-plan` names none of these. They are the
+    /// strings a session would act on, not every way to say it: prose
+    /// such as "continue the run" is left to review. `board next` alone is
+    /// no mark: the brief template names it for the worker.
+    const ONLY_RUN: [&str; 5] = [
+        "--status reported",
+        "--no-commits",
+        "--not-built",
+        "claude -p",
+        "Run \"board next\"",
+    ];
+
+    #[test]
+    fn my_plan_names_nothing_only_my_run_does() {
+        for mark in ONLY_RUN {
+            // Each still marks what `my-run` does, or its absence from
+            // `my-plan` would prove nothing.
+            assert!(RUN.contains(mark), "my-run no longer has {mark}");
+            assert!(
+                !PLAN.contains(mark),
+                "my-plan has {mark}, which only my-run does"
+            );
+        }
     }
 
     #[test]

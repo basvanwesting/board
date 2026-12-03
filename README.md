@@ -1,6 +1,6 @@
 # board
 
-A file-based board for coding agents and their user: a planner session that designs work with the user and writes it down as briefs, a worker it starts as one headless run per brief, which builds that brief, commits and exits, and the user who watches it all from a terminal pane. One small binary: a CLI for the agents, a TUI for the user.
+A file-based board for coding agents and their user: planner sessions that design work with the user and write it down as briefs, a worker one of them starts as one headless run per brief, which builds that brief, commits and exits, and the user who watches it all from a terminal pane. One small binary: a CLI for the agents, a TUI for the user.
 
 It exists because the alternative, agents sending each other reports as chat messages, loses things: a report lands in the middle of a design conversation and dies with its transcript, the open items live in files only one agent reads, and each machine ends up with a board of its own. Here the files are the record, kept in one git repository that every machine shares.
 
@@ -10,8 +10,8 @@ It exists because the alternative, agents sending each other reports as chat mes
 
 Three parties:
 
-- **Planner**: an agent session that designs with the user and writes briefs. It writes nothing but the board.
-- **Worker**: an agent run in the same project, started by the planner for one brief, that claims it, implements it, commits, reports and exits.
+- **Planner**: an agent session that designs with the user and writes briefs. It writes nothing but the board. There may be several per project; one of them also runs the briefs (The planner skill, below).
+- **Worker**: an agent run in the same project, started by the planner session that runs the briefs, for one brief, that claims it, implements it, commits, reports and exits.
 - **User**: approves designs, does what only a human can, and keeps the board open in a pane of their own.
 
 Four kinds of item, one board per project:
@@ -40,7 +40,7 @@ draft → parked → queued
 | `reported` | Done: the worker's report is the last section. | worker | `board report <id>` |
 | `filed` | Checked and closed; the file moves to `briefs/done/`. | planner | `board file <id>` |
 
-`reported` waits for the planner's read, not for you: the planner files a reported brief as soon as the worker run that reported it exits (or at the start of its next turn), turning the report's leftovers into chores and backlog items. What waits for you is the push: a filed brief whose commits are not pushed yet (a commit with its trailer in the project repository's `@{upstream}..HEAD`) is listed with the open ones as `unpushed`, in yellow in the TUI, until you push. It is a label from git, not a status: nothing stores it, and `board ls briefs --status unpushed` lists those briefs.
+`reported` waits for the planner's read, not for you: the planner session that started the worker run files a reported brief as soon as that run exits (or at the start of its next turn), turning the report's leftovers into chores and backlog items. What waits for you is the push: a filed brief whose commits are not pushed yet (a commit with its trailer in the project repository's `@{upstream}..HEAD`) is listed with the open ones as `unpushed`, in yellow in the TUI, until you push. It is a label from git, not a status: nothing stores it, and `board ls briefs --status unpushed` lists those briefs.
 
 `board queue <id> --closes b41,b52` names the backlog items the brief resolves. `board queue <id> --after <id>` makes it wait: `board next` skips it until that brief is reported or filed, or that chore or backlog item is gone, and says what the queue waits on when nothing else is left (`queue empty, 1 waiting on c9`). `board next` claims nothing while a brief is started or blocked: it is refused, naming that brief, as a checkout takes one worker run at a time. `board park <id>` parks a finished brief in `briefs/parked/` instead of queueing it, for briefs the planner wrote from a report that wait for your word; `board queue <id>` releases one, `board queue --parked` all, and `Q` in the TUI one, asked first. `board file <id> --not-built` files a brief that built nothing because a premise failed, and keeps the backlog items it closes. `board queue <id> --first` puts a queued brief before the others (the latest one put first wins). Chores and backlog items can wait too (`board add chore "<text>" --after <id>`, or later `board after <id> <id>`, `board after <id> --none`), shown at the end of their line (`c3 Clean  after c9`) and never enforced. `board file <id>` checks the repository it runs in, also when the board is named (`board file <id> --board shop`), for commits carrying the trailer `Brief: <id>` on a line of their own (a rebase keeps it, where it would change every SHA), refuses a brief with none (`board file <id> --no-commits` for one that changed no code, such as an investigation), deletes the backlog items it closes and moves the brief to `briefs/done/`. `board amend <id>` adds to a queued, started or blocked brief without changing who has it; only on a blocked one does it resume the work.
 
@@ -129,7 +129,7 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 ## The planner skill
 
-[`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) is the planner's instructions that go with the tool: the loop, how to talk to the user, and the brief template with the worker's protocol. It is written for Claude Code; install it by copying it into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md`). A test parses every `board` command it names, as it does those in this file.
+The planner's instructions that go with the tool are two skills, written for Claude Code. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and the brief template with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts and continues the worker runs, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Install them by copying each into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md` and `~/.claude/skills/my-run/SKILL.md`). A test parses every `board` command they name, as it does those in this file.
 
 ## Development
 
