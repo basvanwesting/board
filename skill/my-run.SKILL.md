@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Run
 
-This skill adds to `my-plan`: one session per project loads both, and it starts the worker's runs and files what they report. When `my-plan`'s text is not in this session, tell the user to type `/my-plan`, and start, file and answer nothing until it is there. You cannot load it yourself: `my-plan` has `disable-model-invocation: true`, and a path to read it from would depend on the install. A second session with this skill is the user's mistake to notice (owner, 2026-12-03: "starting two my-run sessions is a user mistake, we don't need to handle all exceptions"), and `board next` refuses a second claim while a brief is `started` or `blocked`.
+This skill adds to `my-plan`: one session per project loads both, and it starts the worker's runs and files what they report. When `my-plan`'s text is not in this session, load it with the Skill tool first, and start, file and answer nothing until it is there. Only this skill is the user's alone to load (`disable-model-invocation: true`): it is the one that starts runs. A second session with this skill is the user's mistake to notice (owner, 2026-12-03: "starting two my-run sessions is a user mistake, we don't need to handle all exceptions"), and `board next` refuses a second claim while a brief is `started` or `blocked`.
 
 Filing is here, not in `my-plan`: a run's exit starts its turn in the session that started it, and one filer keeps a report's spinoffs and chores from being added twice.
 

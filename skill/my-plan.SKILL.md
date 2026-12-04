@@ -1,7 +1,6 @@
 ---
 name: my-plan
 description: Make this session a planner. Design work with the user in talks and write briefs onto the project's board, for one headless worker run per brief, which builds it, commits and exits. It starts no run: the one session per project that runs the briefs loads `my-run` on top of this skill. The planner changes nothing the worker reads.
-disable-model-invocation: true
 ---
 
 # Plan

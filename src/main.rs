@@ -1221,6 +1221,22 @@ mod docs {
         }
     }
 
+    /// Starting runs is the user's to switch on, per session: `my-run` is
+    /// loaded by the user alone. `my-plan` is not guarded, so `my-run` can
+    /// load it (SPEC.md, the split of the planner skill).
+    #[test]
+    fn only_my_run_is_the_users_alone_to_load() {
+        // Any spelling of the key counts on `my-plan`, one on `my-run`.
+        let flag = |skill: &'static str| {
+            let front = skill.split("\n---\n").next().unwrap();
+            front
+                .lines()
+                .find(|l| l.starts_with("disable-model-invocation"))
+        };
+        assert_eq!(flag(RUN), Some("disable-model-invocation: true"));
+        assert_eq!(flag(PLAN), None, "my-plan is guarded");
+    }
+
     #[test]
     fn every_board_command_the_readme_names_parses() {
         let found = invocations(README);
