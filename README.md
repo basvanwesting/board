@@ -141,6 +141,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`cargo test` is the fast set: the tests that take over 5 s, the property runs of the sync trace and the TUI trace, are ignored there. The full suite is `cargo test -- --include-ignored`, run before a push; [`CLAUDE.md`](CLAUDE.md) names which change needs which slow test, and its command.
+`cargo test` is the fast set: the tests that take over 5 s, the property runs of the sync trace and the TUI trace, are ignored there. The full suite is `cargo test -- --include-ignored`, run before a push.
 
 MIT licensed.
