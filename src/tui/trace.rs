@@ -2600,7 +2600,12 @@ fn report(result: Result<(), TestError<(Files, Vec<Step>)>>) {
     }
 }
 
+// Both property runs below take well over the 5 s the owner set for the
+// plain `cargo test` (2026-12-03), so they are ignored there and run by
+// `--include-ignored`; CLAUDE.md says which changes need them. Fewer cases
+// instead would read as checked and prove little.
 #[test]
+#[ignore = "slow: the TUI, see CLAUDE.md"]
 fn every_trace_keeps_the_invariants() {
     let mut runner = TestRunner::new(config(256));
     report(runner.run(&trace(), |(first, steps)| {
@@ -2611,6 +2616,7 @@ fn every_trace_keeps_the_invariants() {
 /// A trace that never reaches a mechanism proves nothing about it: a fixed
 /// seed, and every mechanism has to come up.
 #[test]
+#[ignore = "slow: the TUI, see CLAUDE.md"]
 fn the_traces_get_deep() {
     let depth = RefCell::new(Depth::default());
     let mut runner = TestRunner::new_with_rng(
