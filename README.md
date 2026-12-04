@@ -129,7 +129,7 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 ## The planner skill
 
-The planner's instructions that go with the tool are two skills, written for Claude Code. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and the brief template with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts and continues the worker runs, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Only you load `my-run` (`/my-run`); it loads `my-plan` itself when the session lacks it. Install them by copying each into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md` and `~/.claude/skills/my-run/SKILL.md`). A test parses every `board` command they name, as it does those in this file.
+The planner's instructions that go with the tool are two skills, written for Claude Code. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and the brief template with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts and continues the worker runs, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Install them by copying each into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md` and `~/.claude/skills/my-run/SKILL.md`). A test parses every `board` command they name, as it does those in this file.
 
 ## Development
 
