@@ -480,6 +480,7 @@ mod tests {
                 unpushed: false,
                 queue: Default::default(),
                 waits: None,
+                light: false,
             },
             started.map(|at| Stamp::from_unix(at).unwrap()),
             format!("id: {number}\nstatus: {status}\n\n{body}").into_bytes(),
@@ -1120,7 +1121,7 @@ mod tests {
         let briefs = [
             (
                 "briefs/1-one.md",
-                "status: queued\nqueued: 2026-11-26T10:00:03Z\nafter: c9\n",
+                "status: queued\nlight: true\nqueued: 2026-11-26T10:00:03Z\nafter: c9\n",
             ),
             (
                 "briefs/2-two.md",
@@ -1128,7 +1129,7 @@ mod tests {
             ),
             (
                 "briefs/3-three.md",
-                "status: queued\nqueued: 2026-11-26T10:00:01Z\n",
+                "status: queued\nlight: true\nqueued: 2026-11-26T10:00:01Z\n",
             ),
             (
                 "briefs/4-four.md",
@@ -1152,16 +1153,18 @@ mod tests {
             rows[..4],
             [
                 "▶4 queued    four",
-                " 3 queued    three",
+                " 3 queued    three  (light)",
                 " 2 queued    two",
-                " 1 queued    one  after c9",
+                " 1 queued    one  (light)  after c9",
             ]
         );
         assert!(rows.contains(&" c10 clean  after c9"), "{rows:?}");
         assert!(rows.contains(&"▶b3 later  after 2"), "{rows:?}");
         let buffer = cells(&state);
         for (row, plain) in [
-            ("one  after c9", "one"),
+            // A light brief's mark is dim too, alone and before a wait.
+            ("three  (light)", "three"),
+            ("one  (light)  after c9", "one"),
             ("clean  after c9", "clean"),
             ("later  after 2", "later"),
         ] {
@@ -1180,7 +1183,7 @@ mod tests {
         let data = from_files(&briefs, &chores[1..], &backlog);
         let (state, _) = State::new(data, 100, 40, Stamp::from_unix(NOW).unwrap());
         let lines = screen(&state).join("\n");
-        assert!(lines.contains(" 1 queued    one "), "{lines}");
+        assert!(lines.contains(" 1 queued    one  (light) "), "{lines}");
         assert!(!lines.contains("after c9"), "{lines}");
     }
 

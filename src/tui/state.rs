@@ -13,7 +13,7 @@ use std::fmt;
 
 use super::data::{BriefItem, Data, ListEntry, TalkItem};
 use super::layout::{self, Areas};
-use crate::board::{Shown, waits_suffix};
+use crate::board::{Shown, light_suffix, waits_suffix};
 use crate::brief::{Stamp, Status};
 use crate::id::{BacklogId, BriefId, ChoreId, ListId, ListKind, TalkId};
 use crate::project::BoardPath;
@@ -1873,9 +1873,11 @@ fn brief_rows(briefs: &[BriefItem]) -> Vec<Row> {
                 row.status_word(),
                 row.slug
             );
+            // Dim with what it waits on: the mark says how the brief was
+            // written, and is not what the eye looks up either.
             let dim_from = text.len();
             Row {
-                text: text + &waits_suffix(row.waits),
+                text: text + light_suffix(row.light) + &waits_suffix(row.waits),
                 key: Some(ItemKey {
                     ident: Ident::Brief(row.number, row.slug.clone()),
                     nth: 0,

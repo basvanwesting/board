@@ -373,14 +373,15 @@ impl Board {
         })
     }
 
-    /// Adds the project's next brief, its header written; gives the brief's
-    /// path. The base is the commit the project repository is on now.
-    pub fn new_brief(&self, slug: &Slug) -> Result<PathBuf, Error> {
+    /// Adds the project's next brief, its header written, marked when
+    /// `light`; gives the brief's path. The base is the commit the project
+    /// repository is on now.
+    pub fn new_brief(&self, slug: &Slug, light: bool) -> Result<PathBuf, Error> {
         let base = self.project_head()?;
         let now = now()?;
         let path = self.refereed("new brief", &|tx| {
             let number = tx.alloc_brief()?;
-            let path = ops::new_brief(&mut tx.project, number, slug, &base, now);
+            let path = ops::new_brief(&mut tx.project, number, slug, &base, now, light);
             Ok((path, format!("new brief {number}-{slug}")))
         })?;
         Ok(self.path(&path))
@@ -846,6 +847,8 @@ pub struct BriefRow {
     pub queue: QueuePlace,
     /// What it still waits on (`after:`, unsatisfied); `None` for nothing.
     pub waits: Option<ItemId>,
+    /// A light brief ([`crate::brief::Brief::light`]): its row says so.
+    pub light: bool,
 }
 
 impl BriefRow {
@@ -858,6 +861,7 @@ impl BriefRow {
             unpushed: false,
             queue: file.queue_place(),
             waits: after::waits_on(project, ItemId::Brief(number)),
+            light: file.brief.light(),
         }
     }
 
@@ -908,10 +912,11 @@ impl BriefRow {
     /// yanks the same.
     pub fn ls_line(&self) -> String {
         format!(
-            "{} {} {}{}",
+            "{} {} {}{}{}",
             self.number,
             self.status_word(),
             self.slug,
+            light_suffix(self.light),
             waits_suffix(self.waits)
         )
     }
@@ -993,6 +998,14 @@ pub enum ListRow {
 /// Where a brief stands among the open or the filed ones: its rank, its
 /// place in the queue while queued, its number.
 type BriefOrder = (u8, Option<QueuePlace>, BriefId);
+
+/// What a light brief's line or row has after its slug: `  (light)`, set
+/// off as a reference is (`  (from 126)`), and before what it waits on, so
+/// a line that waits still ends with `  after <id>`, which the planner
+/// reads off its end.
+pub fn light_suffix(light: bool) -> &'static str {
+    if light { "  (light)" } else { "" }
+}
 
 /// What a line or row ends with while its item waits: `  after c9`; empty
 /// once the wait is over, when the line is as it was. Two blanks, as the

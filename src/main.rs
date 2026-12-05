@@ -211,6 +211,10 @@ enum NewItem {
     Brief {
         /// Like fix-login: a-z and 0-9, words joined by dashes
         slug: Slug,
+        /// A light brief: no design of the planner's and no fresh read;
+        /// `light: true` in its header, `(light)` on its row
+        #[arg(long)]
+        light: bool,
     },
 }
 
@@ -372,8 +376,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Show { id }) => Run::Show(id),
         Some(Command::Lint) => Run::Lint,
         Some(Command::New {
-            item: NewItem::Brief { slug },
-        }) => Run::NewBrief(slug),
+            item: NewItem::Brief { slug, light },
+        }) => Run::NewBrief(slug, light),
         Some(Command::Queue { id: None, .. }) => Run::QueueParked,
         Some(Command::Queue {
             id: Some(id),
@@ -459,7 +463,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
-        Run::NewBrief(slug) => Ok((path_line(&board.new_brief(&slug)?), Exit::Ok)),
+        Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
         Run::Queue(id, closes, after, first) => line(board.queue(
             id,
             Queueing {
@@ -622,7 +626,7 @@ enum Run {
     Ls(Selection),
     Show(ItemId),
     Lint,
-    NewBrief(Slug),
+    NewBrief(Slug, bool),
     Queue(BriefId, Option<Vec<BacklogId>>, Option<ItemId>, bool),
     QueueParked,
     Park(BriefId, Option<Vec<BacklogId>>, Option<ItemId>),

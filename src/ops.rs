@@ -33,18 +33,20 @@ const REQUIRED_SECTIONS: [&str; 7] = [
     "Worker protocol",
 ];
 
-/// Adds brief `number`, header only; gives its path.
+/// Adds brief `number`, header only, marked when `light`
+/// ([`Brief::light`]); gives its path.
 pub(crate) fn new_brief(
     project: &mut Project,
     number: BriefId,
     slug: &Slug,
     base: &Oid,
     now: Stamp,
+    light: bool,
 ) -> BoardPath {
     let file = BriefFile {
         name: BriefName::new(number, slug),
         place: Place::Open,
-        brief: Brief::new(number, base.as_str(), now),
+        brief: Brief::new(number, base.as_str(), now, light),
     };
     let path = file.path(project.name());
     project.create_brief(file);
@@ -1493,6 +1495,7 @@ mod tests {
             &"fix-login".parse().unwrap(),
             &base,
             at("2026-11-20T16:31:07Z"),
+            false,
         );
         assert_eq!(path.to_string(), "shop/briefs/129-fix-login.md");
         assert_eq!(changed(&shop), ["shop/briefs/129-fix-login.md"]);

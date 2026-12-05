@@ -639,6 +639,8 @@ fn data(files: &Files) -> Data {
             queue: Default::default(),
             // Some briefs wait, for rows with the dim `  after <id>`.
             waits: number.is_multiple_of(3).then(|| "c1".parse().unwrap()),
+            // Some are light, alone and with a wait, for rows with `  (light)`.
+            light: number.is_multiple_of(2),
         };
         let mut text = format!(
             "id: {number}\nstatus: {}\n\n# Brief {number}\n## Task\n",

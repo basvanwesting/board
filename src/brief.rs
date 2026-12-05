@@ -321,12 +321,24 @@ pub struct Brief {
 }
 
 impl Brief {
-    /// A new brief's file: `id`, `status: draft`, `base`, `created` and one
-    /// blank line. The planner writes the rest.
-    pub fn new(id: BriefId, base: &str, created: Stamp) -> Brief {
+    /// A new brief's file: `id`, `status: draft`, `base`, `light: true` for
+    /// a light brief, `created` and one blank line. The planner writes the
+    /// rest.
+    pub fn new(id: BriefId, base: &str, created: Stamp, light: bool) -> Brief {
+        let light = if light { "light: true\n" } else { "" };
         Brief::parse(
-            format!("id: {id}\nstatus: draft\nbase: {base}\ncreated: {created}\n\n").as_bytes(),
+            format!("id: {id}\nstatus: draft\nbase: {base}\n{light}created: {created}\n\n")
+                .as_bytes(),
         )
+    }
+
+    /// Whether the planner made it a light brief (`light: true`, written by
+    /// `new brief --light`): a brief without a design of the planner's and
+    /// without a fresh read. Shown on its row, so the owner sees which
+    /// briefs had the planner's checks and which did not; no command acts
+    /// on it. Any other value is no mark, as a missing key is.
+    pub fn light(&self) -> bool {
+        self.get("light") == Some(b"true")
     }
 
     /// Never fails: a file without header lines (an archived brief placed by
@@ -365,7 +377,7 @@ impl Brief {
             Some(target) => self.doc.header.set_after(
                 crate::after::KEY,
                 &target.to_string(),
-                &["id", "status", "base", "closes"],
+                &["id", "status", "base", "light", "closes"],
             ),
             None => self.doc.header.remove(crate::after::KEY),
         }
@@ -377,7 +389,7 @@ impl Brief {
         self.doc.header.set_after(
             crate::project::FIRST,
             &counter.to_string(),
-            &["id", "status", "base", "closes", crate::after::KEY],
+            &["id", "status", "base", "light", "closes", crate::after::KEY],
         );
     }
 
@@ -912,13 +924,40 @@ mod tests {
 
     #[test]
     fn a_new_brief_is_its_header_and_a_blank_line() {
-        let brief = Brief::new(BriefId::new(129), "86743aa8", stamp("2026-11-20T16:31:07Z"));
+        let created = stamp("2026-11-20T16:31:07Z");
+        let brief = Brief::new(BriefId::new(129), "86743aa8", created, false);
         assert_eq!(
             utf8(&brief.to_bytes()),
             "id: 129\nstatus: draft\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n"
         );
         assert_eq!(brief.status(), Ok(Status::Draft));
         assert_eq!(brief.sections(), []);
+        assert!(!brief.light());
+    }
+
+    #[test]
+    fn a_light_brief_says_so_in_its_header_and_keeps_it_through_its_writes() {
+        let created = stamp("2026-11-20T16:31:07Z");
+        let mut brief = Brief::new(BriefId::new(129), "86743aa8", created, true);
+        assert_eq!(
+            utf8(&brief.to_bytes()),
+            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\n\
+             created: 2026-11-20T16:31:07Z\n\n"
+        );
+        assert!(brief.light());
+        // What `queue` and `park` write goes below the mark.
+        brief.set_after(Some("c9".parse().unwrap()));
+        brief.set_first(1);
+        assert_eq!(
+            utf8(&brief.to_bytes()),
+            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\nafter: c9\nfirst: 1\n\
+             created: 2026-11-20T16:31:07Z\n\n"
+        );
+        assert!(brief.light());
+        // Only the word the tool writes is the mark.
+        for other in ["light:\n", "light: yes\n", "light: false\n", "id: 1\n"] {
+            assert!(!Brief::parse(other.as_bytes()).light(), "{other:?}");
+        }
     }
 
     #[test]

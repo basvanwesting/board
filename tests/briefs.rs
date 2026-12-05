@@ -97,6 +97,37 @@ fn new_brief_prints_its_path_and_pushes_its_header() {
     assert!(new_brief(&a, "second").ends_with("/proj/briefs/2-second.md"));
 }
 
+/// `--light` marks the brief in its header, and its line says so from
+/// draft to filed, before what it waits on: the planner reads `  after
+/// <id>` off a line's end.
+#[test]
+fn a_light_brief_is_marked_in_its_header_and_on_its_line() {
+    let world = World::new();
+    let a = world.a();
+    let out = a.board(&["new", "brief", "fix-typo", "--light"]).ok();
+    assert!(out.ends_with("/proj/briefs/1-fix-typo.md\n"), "{out}");
+    let file = text(world.remote_file("proj/briefs/1-fix-typo.md"));
+    let lines: Vec<&str> = file.split('\n').collect();
+    assert_eq!(lines[0..2], ["id: 1", "status: draft"]);
+    assert_eq!(lines[3], "light: true");
+    assert!(lines[4].starts_with("created: "), "{file}");
+    assert_eq!(world.remote_log(), ["proj: new brief 1-fix-typo", "start"]);
+    new_brief(&a, "plain");
+    assert_eq!(
+        a.board(&["ls", "briefs"]).ok(),
+        "1 draft fix-typo  (light)\n2 draft plain\n"
+    );
+
+    a.board(&["add", "chore", "Deploy", "--group", "g"]).ok();
+    write_sections(&a, "proj/briefs/1-fix-typo.md");
+    a.board(&["queue", "1", "--after", "c1"]).ok();
+    assert_eq!(
+        a.board(&["ls", "briefs", "--status", "queued"]).ok(),
+        "1 queued fix-typo  (light)  after c1\n"
+    );
+    assert!(text(world.remote_file("proj/briefs/1-fix-typo.md")).contains("\nlight: true\n"));
+}
+
 #[test]
 fn a_slug_is_lowercase_words_joined_by_dashes() {
     let world = World::new();
