@@ -40,14 +40,17 @@ fn board_of(machine: &Machine) -> Board {
     .expect("the machine's board")
 }
 
-/// What the TUI writes to turn the terminal's mouse capture on or off.
-fn mouse(on: bool) -> Vec<u8> {
-    use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+/// What the TUI writes to turn the terminal's mouse capture and bracketed
+/// paste on or off.
+fn capture(on: bool) -> Vec<u8> {
+    use ratatui::crossterm::event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    };
     let mut bytes = Vec::new();
     if on {
-        ratatui::crossterm::execute!(bytes, EnableMouseCapture)
+        ratatui::crossterm::execute!(bytes, EnableMouseCapture, EnableBracketedPaste)
     } else {
-        ratatui::crossterm::execute!(bytes, DisableMouseCapture)
+        ratatui::crossterm::execute!(bytes, DisableMouseCapture, DisableBracketedPaste)
     }
     .expect("into a Vec");
     bytes
@@ -149,10 +152,10 @@ fn main() {
     );
 
     // e: the editor on c1's own file; on return a sync commits what it
-    // added. The mouse is captured while the TUI runs and given back
-    // around the editor.
+    // added. The mouse and the paste are captured while the TUI runs and
+    // given back around the editor.
     let raw = tui(&a, "3gge");
-    let (on, off) = (mouse(true), mouse(false));
+    let (on, off) = (capture(true), capture(false));
     assert_eq!(raw, [&on[..], &off, &on, &off].concat());
     let args = fs::read_to_string(&editor_args).expect("the editor ran");
     assert_eq!(

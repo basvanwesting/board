@@ -81,7 +81,13 @@
 //! - T17 what a sync the TUI sent by itself answered as its error, and
 //!   its notes of what was left, are on the bottom line after every step,
 //!   keys and clicks too, until the next sync's answer (behind `a`'s
-//!   prompt while it is typed).
+//!   prompt while it is typed);
+//! - T20 a paste sends no command, in any state; outside the prompt and the
+//!   filter's typing it changes nothing (a question stays asked, no
+//!   message is cleared); in either, the line is the line before plus the
+//!   pasted text with each run of line breaks and control characters
+//!   inside it one space and none at its start or end, and the typing goes
+//!   on; no line typed ever holds a control character.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -120,6 +126,8 @@ struct Files {
 #[derive(Debug, Clone)]
 enum Step {
     Key(Key),
+    /// A bracketed paste, with its text.
+    Paste(String),
     Mouse(Mouse),
     Resize(u16, u16),
     /// The clock, this many seconds on.
@@ -340,6 +348,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => Just(Step::LoadFailed),
         4 => prop::option::weighted(0.9, prop::collection::vec(1u32..10, 0..4)).prop_map(Step::Unpushed),
         1 => Just(Step::InputGone),
+        3 => paste_text().prop_map(Step::Paste),
         // Anywhere, off the screen too: the sizes go up to 200 x 50.
         6 => prop_oneof![
             4 => (0u16..220, 0u16..56).prop_map(|(column, row)| Mouse::Click { column, row }),
@@ -418,15 +427,18 @@ fn asked() -> impl Strategy<Value = Vec<Step>> {
 /// Chores checked off in a row, each answered, with ticks between that
 /// may or may not reach the quiet, and at times a failed answer to what
 /// is out after: random steps seldom confirm, answer and then stay quiet
-/// for [`SYNC_AFTER`] seconds.
+/// for [`SYNC_AFTER`] seconds. At times the quiet after, with a note of
+/// what the sync it sends left, its answer and a key: a note seldom comes
+/// while that sync is out.
 fn burst() -> impl Strategy<Value = Vec<Step>> {
     use Key::Char;
     (
         prop::sample::select(vec!['3', '4']),
         prop::collection::vec((0usize..3, 0u64..14, any::<bool>()), 1..4),
         any::<bool>(),
+        prop::option::of(any::<bool>()),
     )
-        .prop_map(|(panel, checks, fail)| {
+        .prop_map(|(panel, checks, fail, left)| {
             let ask = if panel == '3' { 'd' } else { 'x' };
             let mut steps = vec![Step::Key(Char(panel))];
             for (down, wait, answered) in checks {
@@ -439,6 +451,14 @@ fn burst() -> impl Strategy<Value = Vec<Step>> {
             }
             steps.push(Step::Wrote(!fail));
             steps.push(Step::Key(Char('j')));
+            if let Some(ok) = left {
+                steps.extend([
+                    Step::Tick(SYNC_AFTER),
+                    Step::Left,
+                    Step::Wrote(ok),
+                    Step::Key(Char('j')),
+                ]);
+            }
             steps
         })
 }
@@ -598,6 +618,46 @@ fn yanked_whole() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
+/// A paste's text: line breaks as a terminal sends them (`\r`) and as a
+/// file has them, a tab and an ESC, at its start, inside and at its end,
+/// and the keys that act on the lists.
+fn paste_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop::sample::select(vec![
+            "\r", "\r", "\n", "\r\n", "\t", "\x1b", "\r\r", "d", "y", "x", "q", "a", "r", "F", "Q",
+            "e", "foo", " ", "é",
+        ]),
+        0..8,
+    )
+    .prop_map(|pieces| pieces.concat())
+}
+
+/// A paste where it matters: into `a`'s prompt or the filter while typed,
+/// on the Chores list with a chore under the cursor, or while `d` asks,
+/// then a key that ends or answers: random steps seldom paste there.
+fn pasted() -> impl Strategy<Value = Vec<Step>> {
+    use Key::{Char, Enter, Esc};
+    (
+        0u8..4,
+        0usize..3,
+        paste_text(),
+        prop::sample::select(vec![Enter, Esc, Char('y'), Char('j')]),
+    )
+        .prop_map(|(place, down, text, after)| {
+            let mut steps = match place {
+                0 => vec![Step::Key(Char('a')), Step::Key(Char('w'))],
+                1 => vec![Step::Key(Char('/'))],
+                _ => vec![Step::Key(Char('3'))],
+            };
+            steps.extend((0..down).map(|_| Step::Key(Char('j'))));
+            if place == 3 {
+                steps.push(Step::Key(Char('d')));
+            }
+            steps.extend([Step::Paste(text), Step::Key(after)]);
+            steps
+        })
+}
+
 fn trace() -> impl Strategy<Value = (Files, Vec<Step>)> {
     let steps = prop_oneof![
         30 => step().prop_map(|step| vec![step]),
@@ -613,6 +673,7 @@ fn trace() -> impl Strategy<Value = (Files, Vec<Step>)> {
         1 => filed_briefs(),
         2 => burst(),
         3 => added(),
+        2 => pasted(),
     ];
     (
         files(),
@@ -907,6 +968,13 @@ struct Depth {
     /// An add answered with an error while the prompt was typed.
     add_failed_while_typing: u32,
     esc_prompt: u32,
+    /// Pastes while `a`'s prompt is typed, while the filter is typed, on
+    /// the lists with a chore under the cursor, and while a question is
+    /// asked.
+    paste_prompt: u32,
+    paste_filter: u32,
+    paste_on_chore: u32,
+    paste_question: u32,
 }
 
 impl Depth {
@@ -982,7 +1050,11 @@ impl Depth {
             add_ok_beside_add,
             add_failed_beside_add,
             add_failed_while_typing,
-            esc_prompt
+            esc_prompt,
+            paste_prompt,
+            paste_filter,
+            paste_on_chore,
+            paste_question
         );
     }
 }
@@ -1068,6 +1140,7 @@ fn run_trace(first: &Files, steps: &[Step]) -> Result<Depth, TestCaseError> {
     for step in steps {
         let event = match step {
             Step::Key(key) => Event::Key(*key),
+            Step::Paste(text) => Event::Paste(text.clone()),
             Step::Mouse(mouse) => Event::Mouse(*mouse),
             Step::Resize(width, height) => Event::Resize {
                 width: *width,
@@ -1335,6 +1408,10 @@ fn check(state: &State, depth: &mut Depth) -> Result<(), TestCaseError> {
     }
     // T10: quitting waits for something.
     prop_assert!(!state.quitting || !state.writes.is_empty());
+    // T20: no line typed holds a control character.
+    for line in state.filters.iter().flatten().chain(&state.prompt) {
+        prop_assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
     let mut terminal = Terminal::new(TestBackend::new(state.width, state.height)).unwrap();
     terminal.draw(|frame| view::draw(frame, state)).unwrap();
     Ok(())
@@ -2141,6 +2218,7 @@ fn judge(
     }
 
     hidden(before, event, after, commands, oracle, depth)?;
+    pasted_in(before, event, after, commands, oracle, depth)?;
     prompted(before, key, after, commands, oracle, depth)?;
 
     // T12: the focus goes where the frame drew the click.
@@ -2443,6 +2521,67 @@ fn prompted(
     Ok(())
 }
 
+/// T20. Before [`prompted`], which holds the state's line to the
+/// oracle's: a paste into the prompt extends the oracle's here.
+fn pasted_in(
+    before: &State,
+    event: &Event,
+    after: &State,
+    commands: &[Command],
+    oracle: &mut Oracle,
+    depth: &mut Depth,
+) -> Result<(), TestCaseError> {
+    let Event::Paste(text) = event else {
+        return Ok(());
+    };
+    prop_assert!(commands.is_empty(), "{commands:?} after {event:?}");
+    // The oracle's own reading: the pieces between line breaks and control
+    // characters, the empty ones gone, joined by one space.
+    let line = text
+        .split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut want = before.clone();
+    if before.quitting {
+    } else if before.typing {
+        depth.paste_filter += 1;
+        want.clear_messages();
+        let filter = &mut want.filters[before.focus as usize];
+        if !line.is_empty() {
+            filter.get_or_insert_with(String::new).push_str(&line);
+        }
+    } else if let Some(typed) = want.prompt.as_mut() {
+        depth.paste_prompt += 1;
+        typed.push_str(&line);
+        if let Some(typed) = oracle.prompt.as_mut() {
+            typed.push_str(&line);
+        }
+    }
+    prop_assert_eq!(untouched(after), untouched(&want), "after {:?}", event);
+    prop_assert_eq!(
+        (after.pending_g, &after.pending_y),
+        (want.pending_g, &want.pending_y)
+    );
+    // Only a filter changed moves a cursor: to stay on its item, or off
+    // one it hides (T3).
+    if !before.typing {
+        prop_assert_eq!(&after.cursors, &before.cursors);
+        prop_assert_eq!(&after.preview, &before.preview);
+        if before.question.is_some() {
+            depth.paste_question += 1;
+        } else if before.prompt.is_none()
+            && !before.quitting
+            && before
+                .cursor_item()
+                .is_some_and(|(source, _)| source == Source::Chores)
+        {
+            depth.paste_on_chore += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Where a click lands, read off the frame the state drew.
 #[derive(Debug)]
 enum Drawn {
@@ -2701,6 +2840,10 @@ fn the_traces_get_deep() {
         ("add_failed_beside_add", depth.add_failed_beside_add > 0),
         ("add_failed_while_typing", depth.add_failed_while_typing > 0),
         ("esc_prompt", depth.esc_prompt > 0),
+        ("paste_prompt", depth.paste_prompt > 0),
+        ("paste_filter", depth.paste_filter > 0),
+        ("paste_on_chore", depth.paste_on_chore > 0),
+        ("paste_question", depth.paste_question > 0),
     ];
     let missed: Vec<&str> = reached
         .iter()

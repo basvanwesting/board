@@ -38,8 +38,9 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
-    self as terminal, DisableMouseCapture, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self as terminal, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+    EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
@@ -97,30 +98,35 @@ trait Screen {
     fn lend<T>(&mut self, outside: impl FnOnce() -> T) -> Result<T, Error>;
     /// Bytes for the terminal itself, outside any frame: OSC 52.
     fn write_raw(&mut self, bytes: &[u8]) -> Result<(), Error>;
-    /// Asks the terminal to send the mouse's clicks and wheel as events,
-    /// or to keep them again: [`capture`]'s bytes, through
-    /// [`Screen::write_raw`], so a screen in memory records them.
-    fn capture_mouse(&mut self, on: bool) -> Result<(), Error> {
+    /// Asks the terminal to send the mouse's clicks and wheel, and a paste
+    /// bracketed, as events, or to keep them again: [`capture`]'s bytes,
+    /// through [`Screen::write_raw`], so a screen in memory records them.
+    fn capture(&mut self, on: bool) -> Result<(), Error> {
         let mut bytes = Vec::new();
         capture(&mut bytes, on).map_err(terminal_error)?;
         self.write_raw(&bytes)
     }
 }
 
-/// The bytes that turn the terminal's mouse capture on or off.
+/// The bytes that turn the terminal's mouse capture and bracketed paste
+/// on or off.
 ///
 /// On where the TUI takes the terminal (its start, the return from the
 /// editor) and off wherever it gives it back (its end, the editor, a
-/// panic): ratatui's own restore knows nothing of the mouse, and a
-/// terminal left capturing it after `board` ends, or clicks dead after
-/// `e`, are the two failures this pairing prevents. The cost of capture,
-/// accepted by the owner (2026-11-25): the terminal's own selection needs
-/// its bypass (Shift-drag in most); `y`, `Y` and `yy` copy.
+/// panic): ratatui's own restore knows nothing of either, and a terminal
+/// left capturing the mouse, or bracketing pastes into the shell, after
+/// `board` ends, or clicks dead after `e`, are the failures this pairing
+/// prevents. Both from here, so no site that turns one can miss the
+/// other. The cost of capture, accepted by the owner (2026-11-25): the
+/// terminal's own selection needs its bypass (Shift-drag in most); `y`,
+/// `Y` and `yy` copy. Bracketed paste makes a paste one event, text for
+/// the line typed, not keys that act ([`Event::Paste`]); a terminal
+/// without it still sends a paste as keys.
 fn capture(out: &mut impl Write, on: bool) -> std::io::Result<()> {
     if on {
-        execute!(out, EnableMouseCapture)
+        execute!(out, EnableMouseCapture, EnableBracketedPaste)
     } else {
-        execute!(out, DisableMouseCapture)
+        execute!(out, DisableMouseCapture, DisableBracketedPaste)
     }
 }
 
@@ -395,9 +401,9 @@ impl Screen for Headless {
 /// needs a lock the hook shares with the draw, and a draw that panics
 /// while it holds it would deadlock its own hook.
 ///
-/// `release` gives back what ratatui's hook does not know of (the mouse),
-/// first, while the TUI's screen is still up, so the message the hook
-/// prints lands on a terminal that is the shell's in full.
+/// `release` gives back what ratatui's hook does not know of (the mouse,
+/// the bracketed paste), first, while the TUI's screen is still up, so the
+/// message the hook prints lands on a terminal that is the shell's in full.
 fn note_panics(release: Box<dyn Fn() + Send + Sync>) -> Arc<AtomicBool> {
     let panicked = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&panicked);
@@ -410,8 +416,8 @@ fn note_panics(release: Box<dyn Fn() + Send + Sync>) -> Arc<AtomicBool> {
     panicked
 }
 
-/// The loop, with the mouse captured while it runs: on at its start, off
-/// on every way out but a panic, whose hook gives it back.
+/// The loop, with the mouse and pastes captured while it runs: on at its
+/// start, off on every way out but a panic, whose hook gives it back.
 fn run_loop(
     screen: &mut impl Screen,
     files: &Files,
@@ -420,9 +426,9 @@ fn run_loop(
     pending: &AtomicBool,
     panicked: &AtomicBool,
 ) -> Result<(), Error> {
-    screen.capture_mouse(true)?;
+    screen.capture(true)?;
     let result = run_captured(screen, files, inbox, workers, pending, panicked);
-    let released = screen.capture_mouse(false);
+    let released = screen.capture(false);
     result.and(released)
 }
 
@@ -462,13 +468,13 @@ fn run_captured(
                 Command::Edit { path, line } => {
                     let file = files.root.join(path.to_string());
                     let editor = std::env::var_os("EDITOR");
-                    // The editor gets the mouse as the shell has it; taken
-                    // back after, unless a panic meanwhile gave the
-                    // terminal back for good (`Tty::lend`).
-                    screen.capture_mouse(false)?;
+                    // The editor gets the mouse and pastes as the shell has
+                    // them; taken back after, unless a panic meanwhile gave
+                    // the terminal back for good (`Tty::lend`).
+                    screen.capture(false)?;
                     let edited = screen.lend(|| outside::edit(editor.as_deref(), &file, line))?;
                     if !panicked.load(Ordering::SeqCst) {
-                        screen.capture_mouse(true)?;
+                        screen.capture(true)?;
                     }
                     answers.push_back(Event::Edited(edited));
                     // The terminal may have changed size meanwhile.
@@ -487,9 +493,9 @@ fn run_captured(
                 // why; the process ends as that panic ends it. Not
                 // `resume_unwind`: a panic on the input thread sends no
                 // payload, and the worker's may be behind other messages.
-                // The mouse once more: the editor's return can have taken
-                // it again between the hook's release and its flag.
-                let _ = screen.capture_mouse(false);
+                // The capture off once more: the editor's return can have
+                // taken it again between the hook's release and its flag.
+                let _ = screen.capture(false);
                 process::exit(101);
             }
             screen.draw(&state)?;
@@ -499,10 +505,10 @@ fn run_captured(
             None if Instant::now() >= next_tick => tick(&mut next_tick, &state),
             None => match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
                 Ok(Message::Event(event)) => event,
-                // Not the hook again: it ran on the worker. The mouse once
-                // more, as above.
+                // Not the hook again: it ran on the worker. The capture
+                // off once more, as above.
                 Ok(Message::WorkerPanicked(payload)) => {
-                    let _ = screen.capture_mouse(false);
+                    let _ = screen.capture(false);
                     panic::resume_unwind(payload)
                 }
                 Err(RecvTimeoutError::Timeout) => tick(&mut next_tick, &state),
@@ -703,16 +709,10 @@ fn spawn_input(messages: Sender<Message>) -> Sender<Pause> {
                 }
             }) {
                 Ok(None) => continue,
-                Ok(Some(terminal::Event::Key(key))) => match key_of(key) {
-                    Some(key) => Event::Key(key),
+                Ok(Some(event)) => match event_of(event) {
+                    Some(event) => event,
                     None => continue,
                 },
-                Ok(Some(terminal::Event::Mouse(mouse))) => match mouse_of(mouse) {
-                    Some(mouse) => Event::Mouse(mouse),
-                    None => continue,
-                },
-                Ok(Some(terminal::Event::Resize(width, height))) => Event::Resize { width, height },
-                Ok(Some(_)) => continue,
                 // No more keys will come: the TUI could not be quit.
                 Err(_) => Event::InputGone,
             };
@@ -723,6 +723,20 @@ fn spawn_input(messages: Sender<Message>) -> Sender<Pause> {
         }
     });
     pauses
+}
+
+/// The state's event for the terminal's; `None` for one the TUI has no
+/// use for. Every kind named, none by a wildcard: a kind crossterm adds
+/// is a compile error here, not an event dropped unseen, as the paste was
+/// before it had an arm.
+fn event_of(event: terminal::Event) -> Option<Event> {
+    match event {
+        terminal::Event::Key(key) => key_of(key).map(Event::Key),
+        terminal::Event::Mouse(mouse) => mouse_of(mouse).map(Event::Mouse),
+        terminal::Event::Paste(text) => Some(Event::Paste(text)),
+        terminal::Event::Resize(width, height) => Some(Event::Resize { width, height }),
+        terminal::Event::FocusGained | terminal::Event::FocusLost => None,
+    }
 }
 
 /// The state's key for a terminal's key press; `None` for a key the TUI
@@ -874,7 +888,8 @@ mod tests {
         }
     }
 
-    /// A panic gives the mouse back before ratatui's hook gives the rest:
+    /// A panic gives the mouse and the paste back before ratatui's hook
+    /// gives the rest:
     /// the release runs in the hook that `note_panics` sets, then the hook
     /// it found, then the flag.
     #[test]
@@ -895,7 +910,7 @@ mod tests {
         let panicked = note_panics(Box::new(move || {
             let mut bytes = Vec::new();
             capture(&mut bytes, false).unwrap();
-            let what = if bytes == off() { "mouse off" } else { "?" };
+            let what = if bytes == off() { "capture off" } else { "?" };
             released
                 .lock()
                 .unwrap()
@@ -910,20 +925,22 @@ mod tests {
             .filter(|(thread, _)| *thread == mine)
             .map(|(_, what)| *what)
             .collect();
-        assert_eq!(ours, ["mouse off", "old hook"]);
+        assert_eq!(ours, ["capture off", "old hook"]);
         assert!(panicked.load(Ordering::SeqCst));
     }
 
+    /// What crossterm writes for the mouse's capture and the bracketed
+    /// paste, both off.
     fn off() -> Vec<u8> {
         let mut bytes = Vec::new();
-        execute!(bytes, DisableMouseCapture).unwrap();
+        execute!(bytes, DisableMouseCapture, DisableBracketedPaste).unwrap();
         bytes
     }
 
     #[test]
     fn capture_writes_what_crossterm_writes() {
         let mut on = Vec::new();
-        execute!(on, EnableMouseCapture).unwrap();
+        execute!(on, EnableMouseCapture, EnableBracketedPaste).unwrap();
         let mut bytes = Vec::new();
         capture(&mut bytes, true).unwrap();
         assert_eq!(bytes, on);
@@ -936,9 +953,29 @@ mod tests {
             terminal: Terminal::new(TestBackend::new(10, 5)).unwrap(),
             raw: Vec::new(),
         };
-        screen.capture_mouse(true).unwrap();
-        screen.capture_mouse(false).unwrap();
+        screen.capture(true).unwrap();
+        screen.capture(false).unwrap();
         assert_eq!(screen.raw, [on, off()].concat());
+    }
+
+    /// The input thread hands the state what this gives, so a paste
+    /// reaches it whole, its line breaks as sent.
+    #[test]
+    fn a_paste_maps_to_the_states_paste() {
+        let pasted = event_of(terminal::Event::Paste("foo\r\ndy\tq".to_owned()));
+        assert!(
+            matches!(&pasted, Some(Event::Paste(text)) if text == "foo\r\ndy\tq"),
+            "{pasted:?}"
+        );
+        assert!(matches!(
+            event_of(terminal::Event::Resize(80, 24)),
+            Some(Event::Resize {
+                width: 80,
+                height: 24
+            })
+        ));
+        assert!(event_of(terminal::Event::FocusGained).is_none());
+        assert!(event_of(terminal::Event::FocusLost).is_none());
     }
 
     #[test]

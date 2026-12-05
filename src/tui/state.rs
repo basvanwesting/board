@@ -80,6 +80,9 @@ enum Hit {
 pub(crate) enum Event {
     Key(Key),
     Mouse(Mouse),
+    /// Text the terminal pasted, bracketed: the whole paste at once, its
+    /// line breaks as the terminal sent them.
+    Paste(String),
     Resize {
         width: u16,
         height: u16,
@@ -595,6 +598,10 @@ impl State {
         let commands = match event {
             Event::Key(key) => self.key(key),
             Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Paste(text) => {
+                self.paste(&text);
+                Vec::new()
+            }
             Event::Resize { width, height } => {
                 self.width = width;
                 self.height = height;
@@ -994,6 +1001,32 @@ impl State {
             }
             Key::Char(c) => filter.get_or_insert_with(String::new).push(c),
             Key::Ctrl(_) | Key::Tab | Key::BackTab | Key::Up | Key::Down => {}
+        }
+    }
+
+    /// A paste is text for the line being typed, never keys: sent as keys,
+    /// its line break was Enter and the rest of it landed on the lists (a
+    /// `d`, a `y` and a `q` in the text acted). So it goes into the filter
+    /// or `a`'s line as one line ([`one_line`]) and sends nothing: an add
+    /// still waits for the owner's Enter. Anywhere else it does nothing at
+    /// all, a question too stays asked: no key of it was meant there.
+    ///
+    /// Into the filter it clears the messages, as a character typed there
+    /// does; into the prompt none, as there.
+    fn paste(&mut self, text: &str) {
+        if self.quitting {
+            return;
+        }
+        let text = one_line(text);
+        if self.typing {
+            self.clear_messages();
+            if !text.is_empty() {
+                self.filters[self.focus as usize]
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+            }
+        } else if let Some(line) = self.prompt.as_mut() {
+            line.push_str(&text);
         }
     }
 
@@ -1809,6 +1842,31 @@ impl State {
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
+}
+
+/// A paste as one line: each run of line breaks and other control
+/// characters inside it one space, and none at its start or its end. A
+/// terminal sends a paste's line ends as `\r`; a tab or an ESC in it
+/// would be drawn as nothing or as an escape sequence; Unicode's line and
+/// paragraph separators are line breaks too. A run at the end
+/// goes because a copied line ends in a line break, and the space it
+/// would become at the end of a filter would hide every row without one,
+/// unseen. Spaces the text itself has are text, kept as typed ones are.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    let mut gap = false;
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            gap = !line.is_empty();
+        } else {
+            if gap {
+                line.push(' ');
+                gap = false;
+            }
+            line.push(c);
+        }
+    }
+    line
 }
 
 fn cursor_row(cursor: &Cursor, rows: &[Row]) -> Option<usize> {
