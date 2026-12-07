@@ -112,8 +112,9 @@ enum Command {
         /// with LINE, in place of a claim
         #[arg(long = "continue", value_name = "ID", requires = "line")]
         resume: Option<BriefId>,
-        /// With --continue: the line the run is continued with
-        #[arg(requires = "resume")]
+        /// With --continue: the line the run is continued with; use `--` before
+        /// it when it starts with a dash or matches a board option, such as `--help`
+        #[arg(requires = "resume", allow_hyphen_values = true)]
         line: Option<String>,
     },
     /// Stop on a started brief with a question, put under ## Questions
@@ -228,7 +229,7 @@ enum Command {
     /// a line per agent as stored, `(not installed)` after one whose harness
     /// is not on the PATH. Needs no project
     Agents,
-    /// Ask one agent of the roster a read-only one-off, in this directory:
+    /// Ask one agent of the roster a one-off, in this directory:
     /// stdin is the prompt, stdout the answer alone; on stderr who answered,
     /// and who was passed over or failed. Writes nothing on the board and
     /// needs no project

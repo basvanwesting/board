@@ -220,6 +220,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 "-s",
                 "read-only",
                 "--ephemeral",
+                "--skip-git-repo-check",
                 "-",
             ]
             .map(str::to_owned)
@@ -289,6 +290,7 @@ fn an_effort_of_the_harness_s_default_leaves_the_flag_out() {
                 "-s",
                 "read-only",
                 "--ephemeral",
+                "--skip-git-repo-check",
                 "-"
             ]
             .map(str::to_owned)

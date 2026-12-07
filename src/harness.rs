@@ -52,10 +52,10 @@ impl Harness {
             .find(|harness| harness.command() == word)
     }
 
-    /// The read-only one-off: `prompt` answered on `model`, at `effort`
-    /// (`None`: the harness's default, no flag), by a run that may read
-    /// files and run `git diff`, `git log`, `git show` and `git status`,
-    /// and nothing that writes.
+    /// The one-off: `prompt` answered on `model`, at `effort`
+    /// (`None`: the harness's default, no flag), with its harness-specific
+    /// restrictions. Codex uses a read-only sandbox; agy's accepted write
+    /// gaps are documented in SPEC.md, Commands.
     pub(crate) fn one_off(self, model: &str, effort: Option<&str>, prompt: &str) -> Call {
         let mut args: Vec<String> = Vec::new();
         let mut arg = |word: &str| args.push(word.to_owned());
@@ -119,7 +119,13 @@ impl Harness {
                     arg("-c");
                     arg(&format!("model_reasoning_effort={effort}"));
                 }
-                for word in ["-s", "read-only", "--ephemeral", "-"] {
+                for word in [
+                    "-s",
+                    "read-only",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "-",
+                ] {
                     arg(word);
                 }
             }
@@ -255,6 +261,16 @@ pub enum Work<'a> {
     },
 }
 
+/// A leading hyphen is content, but harness CLIs can parse it as an option.
+/// A newline makes it positional without changing ordinary continuation text.
+fn continue_line(line: &str) -> String {
+    if line.starts_with('-') {
+        format!("\n{line}")
+    } else {
+        line.to_owned()
+    }
+}
+
 impl Harness {
     /// Whether `board` picks the run's id and hands it to the harness at
     /// the start (claude, `--session-id`), rather than reading the one the
@@ -303,7 +319,9 @@ impl Harness {
                         }
                         arg(prompt);
                     }
-                    Work::Continue { line, .. } => arg(line),
+                    Work::Continue { line, .. } => {
+                        arg(&continue_line(line));
+                    }
                 }
             }
             // Brief 63: the bypass flag, as `-s danger-full-access` alone
@@ -327,7 +345,7 @@ impl Harness {
                     Work::Start { prompt, .. } => arg(prompt),
                     Work::Continue { run, line } => {
                         arg(run);
-                        arg(line);
+                        arg(&continue_line(line));
                     }
                 }
             }
@@ -339,7 +357,7 @@ impl Harness {
                 match work {
                     Work::Start { prompt, .. } => arg(prompt),
                     Work::Continue { run, line } => {
-                        arg(line);
+                        arg(&continue_line(line));
                         arg("--conversation");
                         arg(run);
                     }
@@ -738,6 +756,12 @@ mod tests {
         assert_eq!(diagnostic_bytes(&[0x80]), "hex:80");
         assert_eq!(diagnostic_bytes(&[0x81]), "hex:81");
         assert_eq!(diagnostic_bytes(b"valid"), "\"valid\"");
+    }
+
+    #[test]
+    fn continue_lines_only_gain_a_newline_when_they_start_with_a_hyphen() {
+        assert_eq!(continue_line("continue as before"), "continue as before");
+        assert_eq!(continue_line("-flag-like"), "\n-flag-like");
     }
 
     #[test]

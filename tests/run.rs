@@ -358,8 +358,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         // The answer, then the continue.
         a.board_with_input(&["amend", "1"], b"the answer\n").ok();
         act(&bin, harness, 1, Some("report"));
-        let line = "The answer is in brief 1 under Amendments: continue it.";
-        let ran = board_run(&a, &bin, &["--continue", "1", line]);
+        let line = "--help";
+        let ran = board_run(&a, &bin, &["--continue", "1", "--", line]);
         assert_eq!(ran.code, 0, "{harness}: {ran:?}");
         said(&ran.stdout, 1, "reported");
         let resumed = args(&bin, harness);
@@ -375,7 +375,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "auto",
                     "--output-format",
                     "json",
-                    line,
+                    &format!("\n{line}"),
                 ]),
             ]
             .concat(),
@@ -390,11 +390,11 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--json",
                 ]),
-                vec![run.clone(), line.to_owned()],
+                vec![run.clone(), format!("\n{line}")],
             ]
             .concat(),
             _ => [
-                words(&["-p", line, "--conversation"]),
+                words(&["-p", &format!("\n{line}"), "--conversation"]),
                 vec![run.clone()],
                 words(&[
                     "--model",
@@ -535,14 +535,14 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
     assert_eq!(
         board_run(&a, &bin, &[]).failed(1),
         "board: lint: proj/briefs/1-fix-it.md: worker: `quick` is no tier: fast, standard or \
-         deep; `board run` refuses the queue while this brief is first in it\n\
+         deep; a queued brief with this worker value cannot be claimed by `board run`\n\
          board: run: brief 1: worker: `quick` is no tier: fast, standard or deep\n"
     );
     // Said by lint, at every write, before a run meets it.
     assert_eq!(
         a.board(&["lint"]).out(1),
         "proj/briefs/1-fix-it.md: worker: `quick` is no tier: fast, standard or deep; \
-         `board run` refuses the queue while this brief is first in it\n"
+         a queued brief with this worker value cannot be claimed by `board run`\n"
     );
     // Nothing claimed: the hand edits above are committed, the claim not.
     let text = brief(&world, 1);

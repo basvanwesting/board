@@ -133,7 +133,7 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 ## Agents
 
-A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from, read-only but for agy's accepted gaps (SPEC.md, Commands). Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
+A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from. Whether it can write depends on the harness; see SPEC.md, Commands. Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
 
 ```text
 # name       harness  model              effort  tier      supplier
@@ -160,7 +160,7 @@ $ board run --continue 1 "The answer is in brief 1 under Amendments: continue it
 1 reported  ~/.local/state/board/runs/shop/1-20261207T112010Z.out
 ```
 
-`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Ending `board run` ends its run. `board next` stays: it claims a brief without starting a worker.
+`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Put `--` before a line that starts with a dash or matches a board option, such as `--help`. Ending `board run` ends its run. `board next` stays: it claims a brief without starting a worker.
 
 ## The planner skill
 

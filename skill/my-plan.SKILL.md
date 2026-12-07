@@ -112,7 +112,7 @@ What the user approves (Loop, step 1) is the design in the talk. What you fill i
 
 ## Delegating
 
-Inside your own harness, delegate to its own subagents, its way. Across harnesses, only read-only one-offs through `board agent <name>` or `board agent --tier <tier>`: for a review, by another supplier's model (`board agent --tier <tier> --not-supplier <supplier>`), or to spare this plan's quota (`board agent --tier fast` for an exploration). The owner, 2026-12-07, talk t17: "They can spawn one-off prompts in s shell in other models/harnesses, this could also be review during planning or exploration during planning", and "The harnasses are generaly quite good, I don't want the board to overrule their approacha and best practices, the board if for coordination primarily." A one-off keeps no session and reads only the directory it runs in: what it needs from the board goes on its stdin.
+Inside your own harness, delegate to its own subagents, its way. Across harnesses, use one-offs through `board agent <name>` or `board agent --tier <tier>`: for a review, by another supplier's model (`board agent --tier <tier> --not-supplier <supplier>`), or to spare this plan's quota (`board agent --tier fast` for an exploration). The owner, 2026-12-07, talk t17: "They can spawn one-off prompts in s shell in other models/harnesses, this could also be review during planning or exploration during planning", and "The harnasses are generaly quite good, I don't want the board to overrule their approacha and best practices, the board if for coordination primarily." A one-off keeps no session and reads only the directory it runs in: what it needs from the board goes on its stdin. Its ability to write depends on its harness (SPEC.md, Commands).
 
 ## Talking to the user
 

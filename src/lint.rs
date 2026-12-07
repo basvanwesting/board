@@ -129,7 +129,7 @@ impl fmt::Display for Problem {
             Problem::Wait(why) => write!(f, "after: {why}"),
             Problem::Worker(why) => write!(
                 f,
-                "{why}; `board run` refuses the queue while this brief is first in it"
+                "{why}; a queued brief with this worker value cannot be claimed by `board run`"
             ),
             Problem::Misnamed => f.write_str(
                 "not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, \
