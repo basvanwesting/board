@@ -129,6 +129,8 @@ impl Harness {
                     arg(word);
                 }
             }
+            // Brief 78: the Auto flag fell back to Default even in a
+            // trusted checkout.
             // Brief 64, item 5: `agentMode` empty puts the run in Default
             // mode, where reads are granted and everything else asks, which
             // headless denies; the allow list adds the git reads. Settings
@@ -280,11 +282,9 @@ impl Harness {
         matches!(self, Harness::Claude)
     }
 
-    /// The arguments of a worker run, unattended with full access (owner,
-    /// 2026-12-07, talk t17: "full access, otherwise thay cannot fullfill
-    /// all roles"), on `model` at `effort` (`None`: no flag), its output
-    /// a line of JSON per event where the harness has that, so the run id
-    /// is in the first line.
+    /// The arguments of an unattended worker run on `model` at `effort`
+    /// (`None`: no flag). Its output is a line of JSON per event where the
+    /// harness has that, so the run id is in the first line.
     ///
     /// A continue repeats the model and the effort: codex and agy fall back
     /// to their default model without them (briefs 63 and 64, item 3), and
@@ -324,12 +324,21 @@ impl Harness {
                     }
                 }
             }
-            // Brief 63: the bypass flag, as `-s danger-full-access` alone
-            // leaves approvals on request, which exec rejects (item 1);
-            // `--json`, whose first line is `thread.started` (item 2).
-            // The flags before the positionals of `resume`.
+            // Brief 78: `--approve-for-me` selects workspace-write
+            // and reviews requests to write protected Git metadata.
+            // The trial needed approval for the board-data lock even
+            // with `--add-dir`, so the report uses that approval path.
+            // HTTPS Git and nested reviewers need network access.
+            // `--approve-for-me` is an exec option, before `resume`.
             Harness::Codex => {
-                arg("exec");
+                for word in [
+                    "exec",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                ] {
+                    arg(word);
+                }
                 if let Work::Continue { .. } = work {
                     arg("resume");
                 }
@@ -339,7 +348,6 @@ impl Harness {
                     arg("-c");
                     arg(&format!("model_reasoning_effort={effort}"));
                 }
-                arg("--dangerously-bypass-approvals-and-sandbox");
                 arg("--json");
                 match work {
                     Work::Start { prompt, .. } => arg(prompt),
@@ -349,6 +357,8 @@ impl Harness {
                     }
                 }
             }
+            // Brief 78: the account refused Auto even with workspace
+            // trust; the default sandbox blocked Git and board writes.
             // Brief 64, item 1; `stream-json`, as this brief's trial showed
             // its first line, `init`, carries the conversation id with `-p`
             // too, where `json` has it only in the object at the end.
@@ -762,6 +772,36 @@ mod tests {
     fn continue_lines_only_gain_a_newline_when_they_start_with_a_hyphen() {
         assert_eq!(continue_line("continue as before"), "continue as before");
         assert_eq!(continue_line("-flag-like"), "\n-flag-like");
+    }
+
+    #[test]
+    fn codex_uses_the_same_automatic_approval_settings_on_start_and_resume() {
+        let prefix = [
+            "exec",
+            "--approve-for-me",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+        ];
+        let start = Work::Start {
+            prompt: "build",
+            run: None,
+        };
+        let resume = Work::Continue {
+            run: "run-id",
+            line: "continue",
+        };
+        assert_eq!(
+            Harness::Codex.work("m", None, start),
+            [&prefix[..], &["-m", "m", "--json", "build"]].concat(),
+        );
+        assert_eq!(
+            Harness::Codex.work("m", None, resume),
+            [
+                &prefix[..],
+                &["resume", "-m", "m", "--json", "run-id", "continue"],
+            ]
+            .concat(),
+        );
     }
 
     #[test]

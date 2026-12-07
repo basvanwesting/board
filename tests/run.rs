@@ -358,11 +358,13 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             "codex" => [
                 words(&[
                     "exec",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
                     "-m",
                     "gpt-6-luna",
                     "-c",
                     "model_reasoning_effort=low",
-                    "--dangerously-bypass-approvals-and-sandbox",
                     "--json",
                 ]),
                 vec![prompt(1)],
@@ -411,12 +413,14 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             "codex" => [
                 words(&[
                     "exec",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
                     "resume",
                     "-m",
                     "gpt-6-luna",
                     "-c",
                     "model_reasoning_effort=low",
-                    "--dangerously-bypass-approvals-and-sandbox",
                     "--json",
                 ]),
                 vec![run.clone(), format!("\n{line}")],
@@ -803,7 +807,7 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
             assert_eq!(resumed.code, 0, "{resumed:?}");
             said(&resumed.stdout, 1, "reported");
             let resumed = args(&bin, "codex");
-            assert_eq!(resumed[1], "resume");
+            assert!(resumed.iter().any(|arg| arg == "resume"));
             assert_eq!(resumed[resumed.len() - 2], "th-new");
         } else {
             assert_eq!(header(&brief(&world, 1), "run"), None);
