@@ -160,7 +160,7 @@ $ board run --continue 1 "The answer is in brief 1 under Amendments: continue it
 1 reported  ~/.local/state/board/runs/shop/1-20261207T112010Z.out
 ```
 
-`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Put `--` before a line that starts with a dash or matches a board option, such as `--help`. Ending `board run` ends its run. `board next` stays: it claims a brief without starting a worker.
+`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Use the double-dash separator before a line that starts with a dash or matches a board option, as in `board run --continue <id> -- "--help"`. Ending `board run` ends its run. `board next` stays: it claims a brief without starting a worker.
 
 ## The planner skill
 
