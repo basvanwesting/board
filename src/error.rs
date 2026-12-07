@@ -13,7 +13,7 @@ use std::process::ExitCode;
 /// | 1 | refused by a rule, not found, or lint findings |
 /// | 2 | usage, or project unresolved |
 /// | 3 | remote needed and not reached |
-/// | 4 | git, io or setup failure |
+/// | 4 | git, io, setup or harness failure |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Ok = 0,
@@ -46,6 +46,8 @@ pub enum Error {
     Setup(String),
     /// git could not be run.
     Git(String),
+    /// No harness gave the answer asked for (`board agent`).
+    Harness(String),
     Io {
         /// `read`, `list`, …
         action: &'static str,
@@ -68,7 +70,7 @@ impl Error {
             Error::Refused(_) => Exit::Refused,
             Error::Usage(_) => Exit::Usage,
             Error::NeedsRemote(_) => Exit::NoRemote,
-            Error::Setup(_) | Error::Git(_) | Error::Io { .. } => Exit::Failure,
+            Error::Setup(_) | Error::Git(_) | Error::Harness(_) | Error::Io { .. } => Exit::Failure,
         }
     }
 }
@@ -80,7 +82,8 @@ impl fmt::Display for Error {
             | Error::Usage(text)
             | Error::NeedsRemote(text)
             | Error::Setup(text)
-            | Error::Git(text) => f.write_str(text),
+            | Error::Git(text)
+            | Error::Harness(text) => f.write_str(text),
             Error::Io {
                 action,
                 path,
@@ -98,7 +101,8 @@ impl std::error::Error for Error {
             | Error::Usage(_)
             | Error::NeedsRemote(_)
             | Error::Setup(_)
-            | Error::Git(_) => None,
+            | Error::Git(_)
+            | Error::Harness(_) => None,
         }
     }
 }

@@ -16,6 +16,7 @@ use crate::git::{self, Git, Oid};
 use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
 use crate::item::{Item, Items};
 use crate::list::FindError;
+use crate::roster;
 use crate::talk::{Talk, TalkFile, TalkPlace};
 
 /// What a command takes from the process it runs in. `main` fills it once;
@@ -367,10 +368,21 @@ impl std::error::Error for InvalidSlug {}
 /// <project>/chores/c<id>.md | <project>/backlog/b<id>.md
 /// <project>/briefs/<brief> | <project>/briefs/parked/<brief> | <project>/briefs/done/<brief>
 /// <project>/talks/t<id>.md | <project>/talks/done/t<id>.md
+/// agents.md
 /// ```
 ///
 /// An item's and a talk's file is named by its id only (owner, 2026-11-25):
 /// a retitle never renames it.
+///
+/// `agents.md`, the roster, is the one path of no project: a plan's quota
+/// is per account, not per project, so one roster serves every project, at
+/// the clone's root (owner, 2026-12-07: board-data; the place in it is the
+/// planner's). In the grammar like the others, so a hand edit of it is
+/// committed by the next write of any project and a sync, and a roster
+/// changed on two clones is merged as a brief is. Rejected: a fourth
+/// project-less path kind beside the grammar, as the list files of the
+/// older storage are (`is_old_list`): each such kind is one more check in
+/// every place that asks which paths are the board's.
 ///
 /// Anything else in the repo is not the board's: never committed by the tool,
 /// never merged.
@@ -388,6 +400,27 @@ pub enum BoardPath {
         id: TalkId,
         place: TalkPlace,
     },
+    /// `agents.md`: the roster (`roster.rs`).
+    Roster,
+}
+
+/// What a file of the board is of: a project's brief, talk, chore or
+/// backlog item, or the roster. What a merge's conflict copy and lint
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileOf {
+    Item(ItemId),
+    Roster,
+}
+
+impl fmt::Display for FileOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileOf::Item(ItemId::Brief(number)) => write!(f, "brief {number}"),
+            FileOf::Item(id) => write!(f, "{id}"),
+            FileOf::Roster => write!(f, "the roster"),
+        }
+    }
 }
 
 /// Where a brief's file sits below `briefs/`. The place decides two
@@ -442,6 +475,9 @@ impl BoardPath {
     /// carry raw bytes into output that agents read. Every path has one
     /// spelling (`Display` gives it back), so a path can serve as a key.
     pub fn parse(path: &str) -> Option<BoardPath> {
+        if path == roster::FILE {
+            return Some(BoardPath::Roster);
+        }
         let (project, rest) = path.split_once('/')?;
         let project = ProjectName::parse(project)?;
         for kind in ListKind::ALL {
@@ -477,27 +513,13 @@ impl BoardPath {
         })
     }
 
-    /// The brief or item the path is of.
-    pub fn item_id(&self) -> ItemId {
+    /// The brief, item or talk the path is of, or the roster.
+    pub fn of(&self) -> FileOf {
         match self {
-            BoardPath::Item {
-                id: ListId::Chore(id),
-                ..
-            } => ItemId::Chore(*id),
-            BoardPath::Item {
-                id: ListId::Backlog(id),
-                ..
-            } => ItemId::Backlog(*id),
-            BoardPath::Brief { name, .. } => ItemId::Brief(name.number()),
-            BoardPath::Talk { id, .. } => ItemId::Talk(*id),
-        }
-    }
-
-    pub fn project(&self) -> &ProjectName {
-        match self {
-            BoardPath::Item { project, .. }
-            | BoardPath::Brief { project, .. }
-            | BoardPath::Talk { project, .. } => project,
+            BoardPath::Item { id, .. } => FileOf::Item(ItemId::from(*id)),
+            BoardPath::Brief { name, .. } => FileOf::Item(ItemId::Brief(name.number())),
+            BoardPath::Talk { id, .. } => FileOf::Item(ItemId::Talk(*id)),
+            BoardPath::Roster => FileOf::Roster,
         }
     }
 }
@@ -516,6 +538,7 @@ impl fmt::Display for BoardPath {
             BoardPath::Talk { project, id, place } => {
                 write!(f, "{project}/talks/{}{id}.md", place.dir())
             }
+            BoardPath::Roster => f.write_str(roster::FILE),
         }
     }
 }
@@ -661,8 +684,9 @@ pub struct Project {
     /// The local versions of briefs and items that lost to the remote's in
     /// a merge (`<path>.local`, `.local2`, …), as paths relative to the
     /// board-data root with what they are of. Untracked, so only a load
-    /// from the files has them.
-    pub(crate) copies: Vec<(String, ItemId)>,
+    /// from the files has them. The roster's copies are not a project's:
+    /// `roster::findings` reports them.
+    pub(crate) copies: Vec<(String, FileOf)>,
     /// The files an edit went through since the load: what a write commits.
     pub(crate) changed: BTreeSet<BoardPath>,
 }
@@ -862,7 +886,7 @@ impl Project {
                         .filter(|file| file.id == *id)
                         .map(|file| file.path(&self.name)),
                 ),
-                BoardPath::Item { .. } => {}
+                BoardPath::Item { .. } | BoardPath::Roster => {}
             }
         }
         paths
@@ -889,7 +913,10 @@ impl Project {
                 .iter()
                 .find(|file| file.id == *id && file.place == *place)
                 .map(|file| file.talk.to_bytes()),
-            BoardPath::Item { .. } | BoardPath::Brief { .. } | BoardPath::Talk { .. } => None,
+            BoardPath::Item { .. }
+            | BoardPath::Brief { .. }
+            | BoardPath::Talk { .. }
+            | BoardPath::Roster => None,
         }
     }
 
@@ -1000,6 +1027,9 @@ impl Project {
                 place,
                 talk: Talk::parse(bytes),
             }),
+            // Never below a project's directory, the only place a load
+            // looks.
+            BoardPath::Roster => {}
         }
     }
 
@@ -1037,16 +1067,16 @@ pub(crate) fn copy_paths(brief: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// What a conflict copy is of, when `path` is one: a brief's or an item's
-/// path with `.local` or `.local<n>` (n from 2) after it.
-fn copy_of(path: &str) -> Option<ItemId> {
+/// What a conflict copy is of, when `path` is one: a board path with
+/// `.local` or `.local<n>` (n from 2) after it.
+pub(crate) fn copy_of(path: &str) -> Option<FileOf> {
     let (of, n) = path.rsplit_once(".local")?;
     let numbered =
         n.is_empty() || (n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0') && n != "1");
     if !numbered {
         return None;
     }
-    BoardPath::parse(of).map(|path| path.item_id())
+    BoardPath::parse(of).map(|path| path.of())
 }
 
 /// The directories of a project the tool reads: what is below them is the
@@ -1095,7 +1125,7 @@ mod tests {
                 name.slug().to_owned(),
                 place == Place::Done,
             )),
-            BoardPath::Item { .. } | BoardPath::Talk { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Talk { .. } | BoardPath::Roster => None,
         }
     }
 
@@ -1125,9 +1155,14 @@ mod tests {
             })
         );
         assert_eq!(
-            BoardPath::parse("shop/talks/done/t7.md").map(|path| path.item_id()),
-            Some(ItemId::Talk("t7".parse().unwrap()))
+            BoardPath::parse("shop/talks/done/t7.md").map(|path| path.of()),
+            Some(FileOf::Item(ItemId::Talk("t7".parse().unwrap())))
         );
+        assert_eq!(BoardPath::parse("agents.md"), Some(BoardPath::Roster));
+        assert_eq!(BoardPath::Roster.to_string(), "agents.md");
+        // Only at the root: below a project it is a file of no kind.
+        assert_eq!(BoardPath::parse("shop/agents.md"), None);
+        assert_eq!(copy_of("agents.md.local2"), Some(FileOf::Roster));
         assert_eq!(
             brief("tools-shop/briefs/128-some-slug.md"),
             Some(("tools-shop".into(), 128, "some-slug".into(), false))
@@ -1211,13 +1246,13 @@ mod tests {
         for path in &named {
             assert_eq!(
                 copy_of(path),
-                Some(ItemId::Brief(BriefId::new(128))),
+                Some(FileOf::Item(ItemId::Brief(BriefId::new(128)))),
                 "{path}"
             );
         }
         assert_eq!(
             copy_of("shop/chores/c3.md.local2"),
-            Some(ItemId::Chore(ChoreId::new(3).unwrap()))
+            Some(FileOf::Item(ItemId::Chore(ChoreId::new(3).unwrap())))
         );
         for path in [
             "shop/briefs/done/128-x.md.local1",
@@ -1327,6 +1362,7 @@ mod tests {
             )
                 .prop_map(|(p, f)| format!("{p}/{f}")),
             (project, "(done/|parked/)?", brief).prop_map(|(p, d, b)| format!("{p}/briefs/{d}{b}")),
+            Just(roster::FILE.to_owned()),
         ]
     }
 
@@ -1338,6 +1374,7 @@ mod tests {
             "[a-z0-9.]{1,3}/briefs/((done|parked)/){0,3}[0-9]{0,3}-?[a-z/]{0,2}\\.md",
             "[a-z0-9.]{1,3}/talks/(done/){0,2}t?0?[0-9]{0,2}\\.md",
             "([a-z.]{0,3}/){0,2}(chores\\.md|briefs/|done/|[0-9]{0,2}-[a-z]{0,2}(\\.md)?){0,3}",
+            "([a-z]{0,2}/)?(agents|agent)\\.md(/|\\.local)?",
         ]
     }
 
@@ -1406,6 +1443,7 @@ mod tests {
                     BoardPath::Talk { place: TalkPlace::Done, .. } => 4,
                     BoardPath::Brief { place: Place::Open, .. } => 3,
                     BoardPath::Brief { place: Place::Parked | Place::Done, .. } => 4,
+                    BoardPath::Roster => 1,
                 };
                 prop_assert_eq!(path.split('/').count(), segments);
             }

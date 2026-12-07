@@ -75,6 +75,7 @@ A command finds its project's board from the directory it runs in: the path of t
 
 ```text
 board-data/
+  agents.md
   shop/
     talks/t1.md
     talks/done/
@@ -127,7 +128,27 @@ The TUI edits no item's text itself, and types one line for a new talk: every ac
 
 ## Sync
 
-The tool is the only thing that runs git in the board-data clone, and it pushes: the board is shared data, not code waiting for review. Every write takes a lock, commits any hand edits, fetches and merges, applies the change, commits and pushes (but with the local flag, below, and the TUI's `d` and `x`, which stay on the clone until the one sync the TUI runs about ten seconds after the last of them, or at `q`); reads never touch the network. Editing an item's or a brief's file in an editor is fine: the next write commits it. `board sync` brings the clone and the remote together without a change of its own; `board lint` checks the files (an item's or talk's ID or keys, a brief's number or status, a talk's status, a misnamed file) and is also run after every write of a project. `board sync` is also the one command that runs in the board-data clone itself without naming a board: it syncs every project's hand edits there, without lint. An item, a brief or a talk changed on two machines keeps the remote's version, and the other is saved beside it as `<file>.local` for you to merge; an item deleted on one machine is deleted, whatever the other did to it. A write that hands out an ID needs the remote, and so does `board next`: it tries up to eight pushes and is refused when none gets through. Every other write is local first (owner, 2026-11-27): two pushes at most, and when both fail it still succeeds, its commit kept on the clone (`not pushed yet`) to go out with the next write that pushes, or with `board sync`. A local-first write with the local flag (`board retitle <id> "<text>" --local`) makes no fetch and no push at all, and its commit waits on the clone in the same way: an agent changing many items runs `board sync`, then a flagged command per item (`board amend <id> --replace --local`), then `board sync`, one push for them all. The flag is refused on the five commands that need the remote (`add chore`, `add backlog`, `add talk`, `new brief`, `next`), on `board sync`, on a brief's commands (`queue`, `park`, `block`, `report`, and `amend`, `file` and `after` of a brief), whose status another session reads, on what writes nothing (`ls`, `show`, `lint`), and on the TUI, which decides per key.
+The tool is the only thing that runs git in the board-data clone, and it pushes: the board is shared data, not code waiting for review. Every write takes a lock, commits any hand edits, fetches and merges, applies the change, commits and pushes (but with the local flag, below, and the TUI's `d` and `x`, which stay on the clone until the one sync the TUI runs about ten seconds after the last of them, or at `q`); reads never touch the network. Editing an item's or a brief's file in an editor is fine: the next write commits it. `board sync` brings the clone and the remote together without a change of its own; `board lint` checks the files (an item's or talk's ID or keys, a brief's number or status, a talk's status, a misnamed file, a line of the roster) and is also run after every write of a project. `board sync` is also the one write that runs in the board-data clone itself without naming a board: it syncs every project's hand edits there, without lint. An item, a brief, a talk or the roster changed on two machines keeps the remote's version, and the other is saved beside it as `<file>.local` for you to merge; an item deleted on one machine is deleted, whatever the other did to it. A write that hands out an ID needs the remote, and so does `board next`: it tries up to eight pushes and is refused when none gets through. Every other write is local first (owner, 2026-11-27): two pushes at most, and when both fail it still succeeds, its commit kept on the clone (`not pushed yet`) to go out with the next write that pushes, or with `board sync`. A local-first write with the local flag (`board retitle <id> "<text>" --local`) makes no fetch and no push at all, and its commit waits on the clone in the same way: an agent changing many items runs `board sync`, then a flagged command per item (`board amend <id> --replace --local`), then `board sync`, one push for them all. The flag is refused on the five commands that need the remote (`add chore`, `add backlog`, `add talk`, `new brief`, `next`), on `board sync`, on a brief's commands (`queue`, `park`, `block`, `report`, and `amend`, `file` and `after` of a brief), whose status another session reads, on what writes nothing (`ls`, `show`, `lint`, `agents`, `agent`), and on the TUI, which decides per key.
+
+## Agents
+
+A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from, read-only but for one gap of agy's (SPEC.md, Commands). Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
+
+```text
+# name       harness  model              effort  tier      supplier
+claude-fast  claude   haiku              -       fast      anthropic
+codex-std    codex    gpt-6-luna         low     standard  openai
+agy-deep     agy      gemini-4-hydrogen  high    deep      google
+```
+
+The tiers are `fast`, `standard` and `deep`; an effort of `-` is the harness's default; within a tier the first line is the first choice. `board agents` prints the roster, with `(not installed)` after an agent whose harness is not on the `PATH`. `board agent <name>` asks that agent; `board agent --tier <tier>` asks the first installed one of that tier or above, the lowest such tier first, and the next when one fails; `board agent --tier <tier> --not-supplier <supplier>` puts that supplier's agents last, for a review by another company's model:
+
+```sh
+$ git diff | board agent --tier deep --not-supplier anthropic
+<the answer>
+```
+
+On stderr it says who answered (`board: answered by agy-deep`) and who was passed over or failed before. Exit 0 with an answer, 4 when no agent answered, 1 for a roster that is missing or has a line `board lint` reports. Both commands need no project: they run anywhere, the board-data clone included. The roster is a board file: edit it by hand and the next write commits it.
 
 ## The planner skill
 

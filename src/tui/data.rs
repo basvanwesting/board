@@ -86,7 +86,9 @@ impl BriefItem {
     fn row_place(&mut self) -> (&mut BriefRow, Place) {
         let place = match self.path {
             BoardPath::Brief { place, .. } => place,
-            BoardPath::Item { .. } | BoardPath::Talk { .. } => unreachable!("a brief's path"),
+            BoardPath::Item { .. } | BoardPath::Talk { .. } | BoardPath::Roster => {
+                unreachable!("a brief's path")
+            }
         };
         (&mut self.row, place)
     }

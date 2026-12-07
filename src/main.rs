@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use board::roster::{Pick, Roster, Tier};
 use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
@@ -201,6 +202,28 @@ enum Command {
     },
     /// Bring the board-data clone and the remote to the same commit
     Sync,
+    /// Print the roster of agents, agents.md at the board-data clone's root,
+    /// a line per agent as stored, `(not installed)` after one whose harness
+    /// is not on the PATH. Needs no project
+    Agents,
+    /// Ask one agent of the roster a read-only one-off, in this directory:
+    /// stdin is the prompt, stdout the answer alone; on stderr who answered,
+    /// and who was passed over or failed. Writes nothing on the board and
+    /// needs no project
+    #[command(group(ArgGroup::new("which").required(true).args(["name", "tier"])))]
+    Agent {
+        /// The agent's name in the roster: that one answers or the command
+        /// fails
+        name: Option<String>,
+        /// The first installed agent of this tier or above, the lowest such
+        /// tier first; when it fails, the next: fast, standard or deep
+        #[arg(long, conflicts_with = "name")]
+        tier: Option<Tier>,
+        /// With --tier: agents of this supplier last, after every other
+        /// (an adversarial review by another supplier)
+        #[arg(long, requires = "tier", value_name = "SUPPLIER")]
+        not_supplier: Option<String>,
+    },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
 }
@@ -444,12 +467,58 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Retitle { id, text, check }) => retitle(id, text, check)?,
         Some(Command::Sync) => Run::Sync,
         Some(Command::Migrate) => Run::Migrate,
+        Some(Command::Agents) => Run::Agents,
+        Some(Command::Agent {
+            name,
+            tier,
+            not_supplier,
+        }) => {
+            let pick = match (name, tier) {
+                (Some(name), _) => Pick::Name(name),
+                (None, Some(tier)) => Pick::Tier { tier, not_supplier },
+                (None, None) => unreachable!("clap requires one of the two"),
+            };
+            let prompt = stdin_bytes()?;
+            let prompt = String::from_utf8(prompt)
+                .map_err(|_| Error::Usage("agent: the prompt on stdin is not UTF-8".to_owned()))?;
+            if prompt.trim().is_empty() {
+                return Err(no_text("agent"));
+            }
+            Run::Agent(pick, prompt)
+        }
     };
     // A note is written as it comes, before the command goes on: `waiting
     // for lock` has to show while the command waits.
     let notes = Box::new(|note: board::Note| complain(&note.to_string()));
     let line = |text: String| Ok((format!("{text}\n").into_bytes(), Exit::Ok));
     let env = Env::from_process(cli.board)?;
+    // The roster is no project's (`roster.rs`), so these two ask for none:
+    // they run anywhere, the clone's root included, and `--board` names
+    // nothing they read.
+    let root = env.cwd.join(&env.root);
+    let path = std::env::var_os("PATH");
+    match command {
+        Run::Agents => {
+            let roster = Roster::load(&root)?;
+            let mut out = String::new();
+            for agent in roster.agents() {
+                out.push_str(&agent.line);
+                if !agent.installed(path.as_deref()) {
+                    out.push_str("  (not installed)");
+                }
+                out.push('\n');
+            }
+            return Ok((out.into_bytes(), Exit::Ok));
+        }
+        Run::Agent(pick, prompt) => {
+            let roster = Roster::load(&root)?;
+            let answer = roster.ask(&pick, &prompt, &env.cwd, path.as_deref(), &|note| {
+                complain(&note);
+            })?;
+            return line(answer);
+        }
+        _ => {}
+    }
     // The one command the board-data clone itself takes (`Board::sync_in_clone`).
     if matches!(command, Run::Sync) && Board::sync_in_clone(&env, &*notes)? {
         return line("synced".to_owned());
@@ -506,6 +575,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line("synced".to_owned())
         }
         Run::Migrate => line(board.migrate()?),
+        Run::Agents | Run::Agent(..) => unreachable!("run above, before the board is opened"),
         Run::Lint => {
             let findings = board.lint()?;
             if findings.is_empty() {
@@ -572,6 +642,8 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Ls { .. }) => writes_nothing("ls"),
         Some(Command::Show { .. }) => writes_nothing("show"),
         Some(Command::Lint) => writes_nothing("lint"),
+        Some(Command::Agents) => writes_nothing("agents"),
+        Some(Command::Agent { .. }) => writes_nothing("agent"),
         Some(Command::New {
             item: NewItem::Brief { .. },
         }) => needs_remote("new brief"),
@@ -650,6 +722,8 @@ enum Run {
     RetitleTalk(TalkId, Line),
     Sync,
     Migrate,
+    Agents,
+    Agent(Pick, String),
 }
 
 /// `retitle`: what the command line alone rules out is a usage error, before
@@ -1022,6 +1096,8 @@ mod docs {
             "<group>" => vec!["deploy"],
             "<check>" => vec!["the key's date in the dashboard"],
             "<name>" => vec!["shop"],
+            "<tier>" => vec!["fast", "standard", "deep"],
+            "<supplier>" => vec!["openai"],
             placeholder if placeholder.starts_with('<') && placeholder.ends_with('>') => {
                 panic!("no sample value for {placeholder}: add one here")
             }

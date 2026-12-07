@@ -7,6 +7,7 @@ pub mod brief;
 mod doc;
 pub mod error;
 mod git;
+pub mod harness;
 mod header;
 pub mod id;
 pub mod item;
@@ -17,6 +18,7 @@ mod migrate;
 mod ops;
 pub mod project;
 mod raw;
+pub mod roster;
 mod sync;
 pub mod talk;
 pub mod tui;
@@ -32,5 +34,7 @@ pub use item::{Body, DEFAULT_GROUP, Item, Items, Listed, Row};
 pub use lint::{Finding, Problem, lint};
 pub use list::{Entry, FindError, IdsExhausted, Line};
 pub use ops::{CheckChange, Commits, Filed, NewBacklog, NewChore, Queueing};
-pub use project::{BoardPath, BriefFile, BriefName, Env, InvalidSlug, Project, ProjectName, Slug};
+pub use project::{
+    BoardPath, BriefFile, BriefName, Env, FileOf, InvalidSlug, Project, ProjectName, Slug,
+};
 pub use sync::{Counts, Fetched, Note};

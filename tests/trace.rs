@@ -72,6 +72,11 @@
 //! carries a token (`k7`) used once, so a line applied twice, lost, mixed,
 //! given two ids or put into another item shows. Not `t7`: that is a talk
 //! id, and an `id: t7` or a `from: t7` would read as a token.
+//!
+//! The roster (`agents.md`) is not in the trace: it is one file merged by
+//! the brief's rule, which `merge.rs`'s property test covers with it among
+//! the keys, and `tests/agents.rs` runs once through two clones. A trace
+//! action for it would test the same rule a third time at a trace's cost.
 
 mod common;
 

@@ -1,0 +1,572 @@
+//! The roster and the one-offs through the binary: `board agents`, `board
+//! agent`, the roster in lint, and the roster synced between clones.
+//!
+//! The harnesses are fakes: scripts named `claude`, `codex` and `agy` in a
+//! directory that is the whole `PATH`, which record their arguments, stdin
+//! and working directory beside themselves and print what the real ones
+//! print (briefs 63, 64 and 65). The `PATH` holds nothing else, so the
+//! harnesses installed on the machine running the tests never answer.
+
+mod common;
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use common::{Machine, Ran, World};
+
+/// Several lines, both kinds of quote, and a blank line: what a review
+/// prompt holds.
+const PROMPT: &str = "Review the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n";
+
+/// A harness's output on stdout and its exit code, behind its own noise
+/// on stderr.
+struct Fake<'a> {
+    stdout: &'a str,
+    code: i32,
+}
+
+const ANSWER: Fake = Fake {
+    stdout: "Looks right.\n",
+    code: 0,
+};
+
+/// agy's stream-json: an init line, a step, and the result line the answer
+/// is read from (brief 64, item 5).
+fn agy_lines(result: &str) -> String {
+    format!(
+        "{{\"event\":\"init\",\"init\":{{\"conversation_id\":\"c1\",\"model\":\"m\"}}}}\n\
+         {{\"event\":\"step_update\",\"step_update\":{{\"text_delta\":\"Looks\"}}}}\n\
+         {{\"event\":\"result\",\"result\":{result}}}\n"
+    )
+}
+
+fn agy_answer() -> String {
+    agy_lines(
+        r#"{"conversation_id":"c1","status":"SUCCESS","response":"Looks right.\n","num_turns":1}"#,
+    )
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The directory of fake harnesses, the whole `PATH` of the runs below.
+fn bin(world: &World) -> PathBuf {
+    let bin = world.dir().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    bin
+}
+
+/// Installs a fake `name`. Absolute paths and builtins only: the `PATH` is
+/// the fakes' directory.
+fn fake(bin: &Path, name: &str, fake: &Fake) {
+    let file = bin.join(name);
+    fs::write(
+        &file,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\0' \"$@\" > \"$0.args\"\n\
+             /bin/cat > \"$0.stdin\"\n\
+             pwd > \"$0.cwd\"\n\
+             printf 'banner and transcript\\n' >&2\n\
+             printf '%s' {}\n\
+             exit {}\n",
+            quoted(fake.stdout),
+            fake.code
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The arguments a fake was called with, or `None` when it was not.
+fn args(bin: &Path, name: &str) -> Option<Vec<String>> {
+    let bytes = fs::read(bin.join(format!("{name}.args"))).ok()?;
+    let text = String::from_utf8(bytes).unwrap();
+    Some(
+        text.strip_suffix('\0')
+            .unwrap()
+            .split('\0')
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn stdin(bin: &Path, name: &str) -> String {
+    fs::read_to_string(bin.join(format!("{name}.stdin"))).unwrap()
+}
+
+/// `board <args>` on `machine` in `cwd`, with only `bin` on the `PATH` and
+/// `input` on stdin.
+fn board(machine: &Machine, bin: &Path, cwd: &Path, args: &[&str], input: &str) -> Ran {
+    let mut child = machine
+        .command()
+        .env("PATH", bin)
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run board");
+    // A refused command may exit before it reads: its answer is judged
+    // from its output, not from this write.
+    let _ = child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(input.as_bytes());
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().expect("wait for board");
+    Ran {
+        code: status.code().expect("an exit code"),
+        stdout,
+        stderr: String::from_utf8(stderr).unwrap(),
+    }
+}
+
+fn ask(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
+    let mut all = vec!["agent"];
+    all.extend_from_slice(args);
+    board(machine, bin, &machine.proj(), &all, PROMPT)
+}
+
+const ROSTER: &str = "\
+# name harness model effort tier supplier
+claude-fast claude haiku low fast anthropic
+codex-fast codex gpt-6-luna low fast openai
+agy-fast agy gemini-4-hydrogen low fast google
+";
+
+/// Per harness: the exact read-only call, the prompt whole on stdin, the
+/// answer alone on stdout, run where `board agent` runs, and the agent
+/// that answered named on stderr.
+#[test]
+fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "codex", &ANSWER);
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_answer(),
+            code: 0,
+        },
+    );
+    let git_reads = ["git diff", "git log", "git show", "git status"];
+    let cases: [(&str, &str, Vec<String>, String); 3] = [
+        (
+            "claude-fast",
+            "claude",
+            [
+                "-p",
+                "--model",
+                "haiku",
+                "--effort",
+                "low",
+                "--restricted",
+                "--tools",
+                "Read,Grep,Glob,Bash",
+                "--strict-mcp-config",
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(git_reads.map(|read| format!("Bash({read}:*)")))
+            .chain(
+                [
+                    "--disallowedTools",
+                    "Bash(*--output*)",
+                    "--no-session-persistence",
+                    "--output-format",
+                    "text",
+                ]
+                .map(str::to_owned),
+            )
+            .collect(),
+            PROMPT.to_owned(),
+        ),
+        (
+            "codex-fast",
+            "codex",
+            [
+                "exec",
+                "-m",
+                "gpt-6-luna",
+                "-c",
+                "model_reasoning_effort=low",
+                "-s",
+                "read-only",
+                "--ephemeral",
+                "-",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            PROMPT.to_owned(),
+        ),
+        (
+            "agy-fast",
+            "agy",
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-hydrogen",
+                "--effort",
+                "low",
+                "--settings",
+                r#"{"agentMode":"","permissions":{"allow":["command(git diff)","command(git log)","command(git show)","command(git status)"]}}"#,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            concat!(
+                r#"{"event":"user","message":{"content":"Review the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n","role":"user"}}"#,
+                "\n"
+            )
+            .to_owned(),
+        ),
+    ];
+    for (name, command, expected_args, expected_stdin) in cases {
+        let ran = ask(&a, &bin, &[name]);
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+            (
+                0,
+                &b"Looks right.\n"[..],
+                &*format!("board: answered by {name}\n")
+            ),
+            "{name}"
+        );
+        assert_eq!(args(&bin, command), Some(expected_args), "{name}");
+        assert_eq!(stdin(&bin, command), expected_stdin, "{name}");
+        assert_eq!(
+            fs::read_to_string(bin.join(format!("{command}.cwd"))).unwrap(),
+            format!("{}\n", a.proj().display()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_effort_of_the_harness_s_default_leaves_the_flag_out() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", "codex-x codex gpt-6-luna - fast openai\n");
+    fake(&bin, "codex", &ANSWER);
+    ask(&a, &bin, &["codex-x"]);
+    assert_eq!(
+        args(&bin, "codex"),
+        Some(
+            [
+                "exec",
+                "-m",
+                "gpt-6-luna",
+                "-s",
+                "read-only",
+                "--ephemeral",
+                "-"
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        )
+    );
+}
+
+/// The lowest tier that fits first, the supplier asked against last, and
+/// each one passed over or failed named on stderr before the one that
+/// answered.
+#[test]
+fn a_tier_tries_the_next_agent_and_names_each_failure() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "\
+claude-deep claude opus high deep anthropic
+codex-std codex gpt-6 medium standard openai
+agy-std agy gemini-4 medium standard google
+claude-std claude sonnet - standard anthropic
+claude-fast claude haiku - fast anthropic
+",
+    );
+    // codex fails, agy is denied a write, claude answers: the excluded
+    // supplier's agents come last, the standard one before the deep one.
+    fake(
+        &bin,
+        "codex",
+        &Fake {
+            stdout: "",
+            code: 1,
+        },
+    );
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_lines(
+                r#"{"status":"SUCCESS","response":"","denied_actions":[{"action":"write_file","display_name":"Edit"}]}"#,
+            ),
+            code: 0,
+        },
+    );
+    fake(&bin, "claude", &ANSWER);
+    let ran = ask(
+        &a,
+        &bin,
+        &["--tier", "standard", "--not-supplier", "anthropic"],
+    );
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            &b"Looks right.\n"[..],
+            "board: note: codex-std failed: exit 1: banner and transcript\n\
+             board: note: agy-std failed: denied write_file, so no answer\n\
+             board: answered by claude-std, of anthropic: the supplier --not-supplier names, \
+             as no other answered\n"
+        )
+    );
+    assert_eq!(args(&bin, "claude").unwrap()[2], "sonnet");
+
+    // Without --not-supplier, file order within the lowest tier that fits.
+    let ran = ask(&a, &bin, &["--tier", "standard"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr.ends_with("board: answered by claude-std\n"),
+        "{}",
+        ran.stderr
+    );
+}
+
+/// An empty answer is no answer, from any harness: agy's denied turn ends
+/// with exit 0 and an empty response.
+#[test]
+fn an_empty_answer_is_a_failure() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(
+        &bin,
+        "claude",
+        &Fake {
+            stdout: "\n",
+            code: 0,
+        },
+    );
+    fake(&bin, "codex", &ANSWER);
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_lines(r#"{"status":"SUCCESS","response":""}"#),
+            code: 0,
+        },
+    );
+    let ran = ask(&a, &bin, &["agy-fast"]);
+    assert_eq!(
+        ran.failed(4),
+        "board: note: agy-fast failed: an empty answer\n\
+         board: agent: no agent answered (agy-fast: an empty answer)\n"
+    );
+    let ran = ask(&a, &bin, &["--tier", "fast"]);
+    assert_eq!(
+        ran.stderr,
+        "board: note: claude-fast failed: an empty answer\n\
+         board: answered by codex-fast\n"
+    );
+}
+
+/// By name there is no second try: that agent answers or the command
+/// fails, and a harness not installed is a failure too.
+#[test]
+fn a_name_is_that_agent_or_a_failure() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(
+        &bin,
+        "claude",
+        &Fake {
+            stdout: "There's an issue with the selected model (haiku).\n",
+            code: 1,
+        },
+    );
+    fake(&bin, "codex", &ANSWER);
+    assert_eq!(
+        ask(&a, &bin, &["claude-fast"]).failed(4),
+        "board: note: claude-fast failed: exit 1: There's an issue with the selected model \
+         (haiku).\n\
+         board: agent: no agent answered (claude-fast: failed)\n"
+    );
+    assert_eq!(args(&bin, "codex"), None);
+    assert_eq!(
+        ask(&a, &bin, &["agy-fast"]).failed(4),
+        "board: note: agy-fast passed over: agy is not installed\n\
+         board: agent: no agent answered (agy-fast: agy is not installed)\n"
+    );
+    assert_eq!(
+        ask(&a, &bin, &["nobody"]).failed(1),
+        "board: agent nobody: no such name in the roster\n"
+    );
+}
+
+#[test]
+fn agents_prints_the_roster_as_stored_and_what_is_not_installed() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "codex", &ANSWER);
+    let listed = "claude-fast claude haiku low fast anthropic  (not installed)\n\
+                  codex-fast codex gpt-6-luna low fast openai\n\
+                  agy-fast agy gemini-4-hydrogen low fast google  (not installed)\n";
+    // In a project, at the clone's root, and outside every checkout.
+    for cwd in [a.proj(), a.data(), a.home()] {
+        assert_eq!(board(&a, &bin, &cwd, &["agents"], "").ok(), listed);
+    }
+    // Not installed: passed over, the next one asked.
+    let ran = board(&a, &bin, &a.home(), &["agent", "--tier", "fast"], PROMPT);
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (
+            0,
+            "board: note: claude-fast passed over: claude is not installed\n\
+             board: answered by codex-fast\n"
+        )
+    );
+}
+
+/// A roster line that does not parse is a lint finding in every project,
+/// and a command that needs the roster is refused, naming the file; a
+/// missing roster is refused too, and no finding.
+#[test]
+fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fake(&bin, "codex", &ANSWER);
+    let file = a.data().join("agents.md");
+    let missing = format!(
+        "board: no roster at {}: one agent per line, \
+         <name> <harness> <model> <effort> <tier> <supplier>\n",
+        file.display()
+    );
+    assert_eq!(
+        board(&a, &bin, &a.proj(), &["agents"], "").failed(1),
+        missing
+    );
+    assert_eq!(ask(&a, &bin, &["codex-fast"]).failed(1), missing);
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+
+    a.write(
+        "agents.md",
+        "codex-fast codex gpt-6-luna low fast openai\ncodex-fast codex m - fast openai\n\
+         bad agy m - huge google\n",
+    );
+    let refused = format!(
+        "board: {}:2: name `codex-fast` is line 1's too; names are unique; \
+         fix the roster by hand\n",
+        file.display()
+    );
+    assert_eq!(
+        board(&a, &bin, &a.proj(), &["agents"], "").failed(1),
+        refused
+    );
+    assert_eq!(ask(&a, &bin, &["codex-fast"]).failed(1), refused);
+    assert_eq!(args(&bin, "codex"), None);
+    let findings = "agents.md:2: name `codex-fast` is line 1's too; names are unique; \
+                    `board agent` and `board agents` are refused until it is fixed\n\
+                    agents.md:3: tier `huge` is not fast, standard or deep; \
+                    `board agent` and `board agents` are refused until it is fixed\n";
+    assert_eq!(a.board(&["lint"]).out(1), findings);
+    // Every project's lint, as the roster is every project's.
+    assert_eq!(a.board(&["--board", "other", "lint"]).out(1), findings);
+}
+
+#[test]
+fn an_empty_prompt_is_refused_before_any_harness_runs() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "codex", &ANSWER);
+    let ran = board(&a, &bin, &a.proj(), &["agent", "codex-fast"], " \n");
+    assert_eq!(
+        ran.failed(2),
+        "board: agent: no text on stdin, which is where it is read from\n"
+    );
+    assert_eq!(args(&bin, "codex"), None);
+    assert_eq!(
+        board(
+            &a,
+            &bin,
+            &a.proj(),
+            &["agent", "--not-supplier", "x"],
+            PROMPT
+        )
+        .code,
+        2
+    );
+}
+
+/// The roster is a board file: a hand edit goes out with the next write,
+/// and one changed on two clones keeps the remote's, the clone's saved
+/// beside it as `.local` and reported by lint until it is deleted.
+#[test]
+fn a_roster_edited_on_two_clones_keeps_the_remote_s_and_saves_the_local_one() {
+    let world = World::new();
+    let (a, b) = (world.a(), world.b());
+    a.write("agents.md", ROSTER);
+    a.board(&["sync"]).ok();
+    b.board(&["sync"]).ok();
+    assert_eq!(
+        world.remote_file("agents.md").as_deref(),
+        Some(ROSTER.as_bytes())
+    );
+    let from_b = format!("{ROSTER}codex-deep codex gpt-6 high deep openai\n");
+    let from_a = format!("{ROSTER}claude-deep claude opus high deep anthropic\n");
+    b.write("agents.md", &from_b);
+    b.board(&["sync"]).ok();
+    a.write("agents.md", &from_a);
+    let copy = a.data().join("agents.md.local");
+    let finding = "board: lint: agents.md.local: unmerged local version of the roster; \
+                   merge it by hand, then delete this file\n";
+    let ran = a.board(&["sync"]);
+    assert_eq!(
+        (ran.code, ran.stderr),
+        (
+            0,
+            format!(
+                "board: merged 1 local commit\n\
+                 board: conflict: the roster changed here and on the remote; the remote \
+                 version is kept, yours is saved as {}\n{finding}",
+                copy.display()
+            )
+        )
+    );
+    for kept in [world.remote_file("agents.md"), a.file("agents.md")] {
+        assert_eq!(kept.as_deref(), Some(from_b.as_bytes()));
+    }
+    assert_eq!(fs::read_to_string(&copy).unwrap(), from_a);
+    assert_eq!(a.board(&["lint"]).out(1), &finding["board: lint: ".len()..]);
+    fs::remove_file(&copy).unwrap();
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+}

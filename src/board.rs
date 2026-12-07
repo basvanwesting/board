@@ -19,6 +19,7 @@ use crate::ops::{self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore,
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
+use crate::roster;
 use crate::sync::{self, Fetched, Note};
 use crate::talk::{TalkFile, TalkStatus};
 
@@ -225,9 +226,12 @@ impl Board {
         }
     }
 
-    /// The findings of this project.
+    /// The findings of this project, then the roster's, which is every
+    /// project's (`roster::findings`).
     pub fn lint(&self) -> Result<Vec<Finding>, Error> {
-        self.load().map(|project| lint(&project))
+        let mut findings = lint(&self.load()?);
+        findings.extend(roster::findings(&self.root)?);
+        Ok(findings)
     }
 
     /// Adds a chore under its group; gives its new id.

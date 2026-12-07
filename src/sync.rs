@@ -49,8 +49,9 @@ use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListKind, TalkId};
 use crate::lint::{Finding, lint};
 use crate::list::{Entry, IdsExhausted, parse_line};
 use crate::merge::{LocalCopy, merge_trees};
-use crate::project::{BoardPath, Project, ProjectName, copy_paths, is_old_list};
+use crate::project::{BoardPath, FileOf, Project, ProjectName, copy_paths, is_old_list};
 use crate::raw;
+use crate::roster;
 
 /// Pushes per refereed write and per sync. An agent's command has to end
 /// rather than retry without limit, and an id not yet published may not be
@@ -123,9 +124,9 @@ pub enum Note {
     Retry { round: u8, of: u8 },
     /// The clone's own commits were merged with the remote's.
     Merged { commits: usize },
-    /// The local version of a brief or an item lost to the remote's and
-    /// was saved at `copy`.
-    Conflict { of: ItemId, copy: PathBuf },
+    /// The local version of a brief, an item, a talk or the roster lost to
+    /// the remote's and was saved at `copy`.
+    Conflict { of: FileOf, copy: PathBuf },
     /// Commits of the clone that are not on the remote: git's reason. A
     /// failure: the remote was not reached, or a refereed write or a sync
     /// gave up.
@@ -150,20 +151,12 @@ impl fmt::Display for Note {
             Note::LockWait => f.write_str("waiting for lock"),
             Note::Retry { round, of } => write!(f, "retry {round}/{of}"),
             Note::Merged { commits: n } => write!(f, "merged {n} local {}", commits(*n)),
-            Note::Conflict { of, copy } => {
-                match of {
-                    ItemId::Brief(number) => write!(f, "conflict: brief {number}")?,
-                    ItemId::Chore(_) | ItemId::Backlog(_) | ItemId::Talk(_) => {
-                        write!(f, "conflict: {of}")?;
-                    }
-                }
-                write!(
-                    f,
-                    " changed here and on the remote; \
-                     the remote version is kept, yours is saved as {}",
-                    copy.display()
-                )
-            }
+            Note::Conflict { of, copy } => write!(
+                f,
+                "conflict: {of} changed here and on the remote; \
+                 the remote version is kept, yours is saved as {}",
+                copy.display()
+            ),
             Note::NotPushed { commits: n, reason } => {
                 write!(f, "not pushed: {n} {} ({reason})", commits(*n))
             }
@@ -433,7 +426,10 @@ fn item_mark(
         .iter()
         .filter_map(|path| match BoardPath::parse(path)? {
             BoardPath::Item { id, .. } if id.kind() == kind => Some(id.get()),
-            BoardPath::Item { .. } | BoardPath::Brief { .. } | BoardPath::Talk { .. } => None,
+            BoardPath::Item { .. }
+            | BoardPath::Brief { .. }
+            | BoardPath::Talk { .. }
+            | BoardPath::Roster => None,
         })
         .max())
 }
@@ -486,7 +482,7 @@ fn brief_mark(git: &Git, commit: &Oid, project: &ProjectName) -> Result<Option<u
         .iter()
         .filter_map(|path| match BoardPath::parse(path)? {
             BoardPath::Brief { name, .. } => Some(name.number().get()),
-            BoardPath::Item { .. } | BoardPath::Talk { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Talk { .. } | BoardPath::Roster => None,
         })
         .max())
 }
@@ -503,7 +499,7 @@ fn talk_mark(git: &Git, commit: &Oid, project: &ProjectName) -> Result<Option<u3
         .iter()
         .filter_map(|path| match BoardPath::parse(path)? {
             BoardPath::Talk { id, .. } => Some(id.get()),
-            BoardPath::Item { .. } | BoardPath::Brief { .. } => None,
+            BoardPath::Item { .. } | BoardPath::Brief { .. } | BoardPath::Roster => None,
         })
         .max())
 }
@@ -760,7 +756,8 @@ fn write_waiting<T>(
     if let Some(project) = lint_of
         && let Ok(project) = Project::load(root, project)
     {
-        for finding in lint(&project) {
+        let roster = roster::findings(root).unwrap_or_default();
+        for finding in lint(&project).into_iter().chain(roster) {
             notes(Note::Lint(finding));
         }
     }
@@ -1581,7 +1578,7 @@ mod tests {
         );
         let (ran, waits, notes) = clone.sync("b1 one");
         assert!(matches!(ran, Err(Error::NeedsRemote(_))), "{ran:?}");
-        assert_eq!(retries(&notes), []);
+        assert_eq!(retries(&notes), [0u8; 0]);
         assert_eq!(waits, []);
     }
 }

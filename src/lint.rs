@@ -11,7 +11,8 @@ use std::fmt;
 use crate::after;
 use crate::brief::BadStatus;
 use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
-use crate::project::Project;
+use crate::project::{FileOf, Project};
+use crate::roster::LineProblem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -57,9 +58,11 @@ pub enum Problem {
     /// An `.md` file below `briefs/`, `chores/`, `backlog/` or `talks/` that is not
     /// named as the board names its files.
     Misnamed,
-    /// The local version of a brief or item that lost to the remote's in a
-    /// merge.
-    LocalCopy(ItemId),
+    /// The local version of a brief, item, talk or the roster that lost to
+    /// the remote's in a merge.
+    LocalCopy(FileOf),
+    /// A line of the roster that does not parse (`roster.rs`).
+    Roster(LineProblem),
 }
 
 impl fmt::Display for Finding {
@@ -124,13 +127,13 @@ impl fmt::Display for Problem {
                 "not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, \
                  chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced",
             ),
-            Problem::LocalCopy(ItemId::Brief(number)) => write!(
-                f,
-                "unmerged local version of brief {number}; merge it by hand, then delete this file"
-            ),
             Problem::LocalCopy(of) => write!(
                 f,
                 "unmerged local version of {of}; merge it by hand, then delete this file"
+            ),
+            Problem::Roster(problem) => write!(
+                f,
+                "{problem}; `board agent` and `board agents` are refused until it is fixed"
             ),
         }
     }
@@ -456,11 +459,11 @@ mod tests {
             copies: vec![
                 (
                     "shop/briefs/done/128-x.md.local2".to_owned(),
-                    ItemId::Brief(BriefId::new(128)),
+                    FileOf::Item(ItemId::Brief(BriefId::new(128))),
                 ),
                 (
                     "shop/chores/c3.md.local".to_owned(),
-                    ItemId::Chore(ChoreId::new(3).unwrap()),
+                    FileOf::Item(ItemId::Chore(ChoreId::new(3).unwrap())),
                 ),
             ],
             ..shop()

@@ -21,11 +21,14 @@
 //!   either way round (below). Rejected: a field-by-field merge of an item
 //!   changed on two machines (one rule for every file, and only an offline
 //!   write meets it).
+//! - The roster, `agents.md`, is one key and follows the brief's rule:
+//!   the owner's hand edit, a record like a brief's text, so the clone's
+//!   version is saved as a copy, not lost.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::id::{BriefId, ItemId, ListId, TalkId};
-use crate::project::{BoardPath, ProjectName, is_old_list};
+use crate::project::{BoardPath, FileOf, ProjectName, is_old_list};
 
 /// A tree as path to entry; `B` is what git has for a path (its mode and
 /// blob), compared for equality only.
@@ -40,6 +43,8 @@ enum Key {
     Brief(ProjectName, BriefId),
     /// Open or filed: merged as a brief is, a record whose text is kept.
     Talk(ProjectName, TalkId),
+    /// `agents.md`.
+    Roster,
     /// A list file of the storage before item files.
     OldList(String),
     /// Not the board's.
@@ -51,6 +56,7 @@ fn key(path: &str) -> Key {
         Some(BoardPath::Item { project, id }) => Key::Item(project, id),
         Some(BoardPath::Brief { project, name, .. }) => Key::Brief(project, name.number()),
         Some(BoardPath::Talk { project, id, .. }) => Key::Talk(project, id),
+        Some(BoardPath::Roster) => Key::Roster,
         None if is_old_list(path) => Key::OldList(path.to_owned()),
         None => Key::Other(path.to_owned()),
     }
@@ -68,8 +74,8 @@ pub struct Merge<B> {
 /// A file whose local version lost: saved as `<path>.local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalCopy<B> {
-    /// The brief or item it is of.
-    pub of: ItemId,
+    /// The brief, item or talk it is of, or the roster.
+    pub of: FileOf,
     pub path: String,
     pub blob: B,
 }
@@ -128,7 +134,7 @@ pub fn merge_trees<B: Clone + Eq>(base: &Tree<B>, ours: &Tree<B>, theirs: &Tree<
             );
             continue;
         }
-        let copies = |of: ItemId| {
+        let copies = |of: FileOf| {
             theirs
                 .iter()
                 .filter(|(path, entry)| ours.get(*path) != Some(entry))
@@ -145,14 +151,21 @@ pub fn merge_trees<B: Clone + Eq>(base: &Tree<B>, ours: &Tree<B>, theirs: &Tree<
                         merge.tree.remove(path);
                     }
                 } else {
-                    merge.copies.extend(copies(ItemId::from(*id)));
+                    merge.copies.extend(copies(FileOf::Item(ItemId::from(*id))));
                 }
             }
-            Key::Brief(_, number) => merge.copies.extend(copies(ItemId::Brief(*number))),
+            Key::Brief(_, number) => {
+                merge
+                    .copies
+                    .extend(copies(FileOf::Item(ItemId::Brief(*number))));
+            }
             // No "deleted wins" as for an item: a talk is deleted only by
             // hand, and its text is a record, so the changed side's copy
             // stays as a brief's does.
-            Key::Talk(_, id) => merge.copies.extend(copies(ItemId::Talk(*id))),
+            Key::Talk(_, id) => merge.copies.extend(copies(FileOf::Item(ItemId::Talk(*id)))),
+            // No "deleted wins" either: the roster is the owner's, and a
+            // delete that won would stop every one-off without a word.
+            Key::Roster => merge.copies.extend(copies(FileOf::Roster)),
             // Deleted by the remote (a migration) and changed on the clone
             // (a machine on the old binary, offline): the clone's list
             // stays, so the refusal and `migrate`'s fold-in take it up, not
@@ -261,11 +274,32 @@ mod tests {
         assert_eq!(
             merge.copies,
             [LocalCopy {
-                of: chore(1),
+                of: FileOf::Item(chore(1)),
                 path: "shop/chores/c1.md".to_owned(),
                 blob: "v2".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn the_roster_changed_on_both_sides_keeps_ours_and_yields_a_copy() {
+        let base = tree(&[("agents.md", "v0")]);
+        let ours = tree(&[("agents.md", "v1")]);
+        let theirs = tree(&[("agents.md", "v2")]);
+        let merge = merge_trees(&base, &ours, &theirs);
+        assert_eq!(merge.tree, ours);
+        assert_eq!(
+            merge.copies,
+            [LocalCopy {
+                of: FileOf::Roster,
+                path: "agents.md".to_owned(),
+                blob: "v2".to_owned(),
+            }]
+        );
+        // Deleted on one side: the changed side's copy, as a brief's.
+        let merge = merge_trees(&base, &tree(&[]), &theirs);
+        assert_eq!(merge.tree, tree(&[]));
+        assert_eq!(merge.copies.len(), 1);
     }
 
     #[test]
@@ -315,12 +349,12 @@ mod tests {
             merge.copies,
             [
                 LocalCopy {
-                    of: ItemId::Brief(BriefId::new(1)),
+                    of: FileOf::Item(ItemId::Brief(BriefId::new(1))),
                     path: "shop/briefs/done/1-a.md".to_owned(),
                     blob: "v2".to_owned(),
                 },
                 LocalCopy {
-                    of: ItemId::Brief(BriefId::new(2)),
+                    of: FileOf::Item(ItemId::Brief(BriefId::new(2))),
                     path: "shop/briefs/2-b.md".to_owned(),
                     blob: "w2".to_owned(),
                 },
@@ -346,7 +380,7 @@ mod tests {
         assert_eq!(
             merge.copies,
             [LocalCopy {
-                of: ItemId::Brief(BriefId::new(1)),
+                of: FileOf::Item(ItemId::Brief(BriefId::new(1))),
                 path: "shop/briefs/parked/1-a.md".to_owned(),
                 blob: "v2".to_owned(),
             }]
@@ -380,6 +414,7 @@ mod tests {
             "shop/talks/t1.md",
             "shop/talks/done/t1.md",
             "shop/chores.md",
+            "agents.md",
             "README.md",
         ]);
         prop::collection::btree_map(path.prop_map(str::to_owned), "[xyz]", 0..6)
@@ -413,7 +448,7 @@ mod tests {
                 }
                 let copied = merge.copies.iter().any(|c| key == &self::key(&c.path));
                 let kept = match key {
-                    Key::Brief(..) | Key::Talk(..) => true,
+                    Key::Brief(..) | Key::Talk(..) | Key::Roster => true,
                     Key::Item(..) => !deleted,
                     Key::OldList(_) | Key::Other(_) => false,
                 };
