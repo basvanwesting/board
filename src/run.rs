@@ -52,11 +52,10 @@ pub fn run(
     }
 }
 
-/// The prompt line of a run `board run` starts. The tool's, as only the
-/// tool knows the id it claimed; it says what the Worker protocol of
-/// today's briefs gets wrong under `board run` (that `board next` gave the
-/// brief, and that the prompt line gave a run id), as the protocol's own
-/// words change only with the skills.
+/// The prompt line of a run `board run` starts. Only the tool knows the
+/// id it claimed. Telling the worker how it was claimed and where to find
+/// the run id also covers queued or parked briefs whose older Worker
+/// protocol assumes a claim by `board next` and a run id in the prompt.
 fn prompt(id: BriefId) -> String {
     format!(
         "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is claimed \
@@ -296,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_line_names_the_brief_and_what_the_protocol_gets_wrong() {
+    fn prompt_identifies_the_claimed_brief_and_points_to_the_run_id() {
         assert_eq!(
             prompt(BriefId::new(66)),
             "Build brief 66 by its Worker protocol: \"board show 66\" prints it. It is claimed \
