@@ -434,6 +434,13 @@ pub(crate) struct Assigned {
     pub(crate) run: Option<String>,
 }
 
+pub(crate) type Assign<'a> = dyn Fn(Tier, Option<&str>) -> Result<Assigned, String> + 'a;
+
+pub(crate) enum RunClaim {
+    Claimed(BriefId, Assigned),
+    Nothing(String),
+}
+
 /// `board run`'s claim: [`next`]'s, every refusal and answer of it
 /// included, and in the same write the agent `assign` picks for the tier
 /// the brief asks for ([`Brief::worker`]), as `agent:`, with `run:` when
@@ -444,23 +451,48 @@ pub(crate) struct Assigned {
 pub(crate) fn claim_run(
     project: &mut Project,
     now: Stamp,
-    assign: &dyn Fn(Tier) -> Result<Assigned, String>,
-) -> Result<Claim, Error> {
+    assign: &Assign<'_>,
+) -> Result<(RunClaim, String), Error> {
     let claim = claim(project, now, "run")?;
     let Claim::Claimed(number, _) = &claim else {
-        return Ok(claim);
+        return Ok((RunClaim::Nothing(claim.to_string()), String::new()));
     };
     let refused = |why: String| Error::Refused(format!("run: brief {number}: {why}"));
     let file = project
         .brief_mut(*number)
         .map_err(|why| refused(no_brief(*number, why)))?;
-    let tier = file.brief.worker().map_err(refused)?;
-    let Assigned { agent, run } = assign(tier).map_err(refused)?;
-    file.brief.set_agent(&agent);
-    if let Some(run) = run {
-        file.brief.set_run(&run);
+    let assigned = assign_run(file, None, assign).map_err(refused)?;
+    Ok((RunClaim::Claimed(*number, assigned), claim.to_string()))
+}
+
+pub(crate) fn restart_run(
+    project: &mut Project,
+    number: BriefId,
+    assign: &Assign<'_>,
+) -> Result<(Assigned, String), Error> {
+    let refused = |why: String| Error::Refused(format!("run --restart {number}: {why}"));
+    // An answer to a block moves the brief to Started before a new run
+    // can take over. Liveness belongs to the planner that ran the worker.
+    let file = started(project, number).map_err(refused)?;
+    let previous = file.brief.agent();
+    let assigned = assign_run(file, previous.as_deref(), assign).map_err(refused)?;
+    Ok((assigned, format!("restarted {number}")))
+}
+
+fn assign_run(
+    file: &mut BriefFile,
+    previous: Option<&str>,
+    assign: &Assign<'_>,
+) -> Result<Assigned, String> {
+    let assigned = assign(file.brief.worker()?, previous)?;
+    file.brief.set_agent(&assigned.agent);
+    match assigned.run.as_deref() {
+        Some(run) => file.brief.set_run(run),
+        // Until the harness sends a new id there is nothing to continue.
+        // Publish this with the new agent so no continuation sees a stale id.
+        None => file.brief.clear_run(),
     }
-    Ok(claim)
+    Ok(assigned)
 }
 
 /// Writes the harness's run id into a brief `board run` started, once the

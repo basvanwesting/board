@@ -1,6 +1,6 @@
 //! `board run` through the binary: the claim, the harness started on the
 //! agent of the brief's tier, its run id in the header while it runs, what
-//! became of the brief, `--continue`, and the run ending with `board`.
+//! became of the brief, `--continue`, `--restart`, and the run ending with `board`.
 //!
 //! The harnesses are fakes: scripts named `claude`, `codex` and `agy` in a
 //! directory that is the whole `PATH` (with `git`, which `board` runs),
@@ -11,11 +11,14 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use common::{Machine, Ran, World, quote, run};
 
@@ -68,7 +71,7 @@ fn fake(bin: &Path, name: &str) {
          printf '%s\\0' \"$@\" > \"$0.args\"\n\
          pwd > \"$0.cwd\"\n\
          echo $$ > \"$0.pid\"\n\
-         if [ -f \"$0.first\" ]; then /bin/cat \"$0.first\"; fi\n\
+         if [ -e \"$0.first\" ]; then /bin/cat \"$0.first\"; fi\n\
          printf 'noise\\n' >&2\n\
          if [ -p \"$0.go\" ]; then read -r _ < \"$0.go\"; fi\n\
          if [ -f \"$0.act\" ]; then . \"$0.act\"; fi\n\
@@ -109,11 +112,12 @@ fn act(bin: &Path, name: &str, id: u32, what: Option<&str>) {
 
 /// Makes the fake wait on a FIFO until [`go`].
 fn hold(bin: &Path, name: &str) {
+    fifo(&bin.join(format!("{name}.go")));
+}
+
+fn fifo(path: &Path) {
     #[expect(clippy::disallowed_methods, reason = "a test fixture, never git")]
-    let status = Command::new("mkfifo")
-        .arg(bin.join(format!("{name}.go")))
-        .status()
-        .unwrap();
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
     assert!(status.success());
 }
 
@@ -179,11 +183,16 @@ fn board_run(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
 }
 
 /// `board run` started, its stderr read until the note of the run id.
-fn spawn_run(machine: &Machine, bin: &Path) -> (Child, BufReader<std::process::ChildStderr>) {
+fn spawn_run(
+    machine: &Machine,
+    bin: &Path,
+    args: &[&str],
+) -> (Child, BufReader<std::process::ChildStderr>) {
     let mut child = machine
         .command()
         .env("PATH", bin)
         .arg("run")
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -201,6 +210,26 @@ fn noted(stderr: &mut BufReader<std::process::ChildStderr>, id: u32) -> String {
         assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "no run id noted");
         if let Some(run) = line.trim_end().strip_prefix(&prefix) {
             return run.to_owned();
+        }
+    }
+}
+
+#[track_caller]
+fn worker_event<T: Send + 'static>(
+    child: &mut Child,
+    event: &str,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (ready, received) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = ready.send(read());
+    });
+    match received.recv_timeout(Duration::from_secs(3)) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("restarted worker did not reach {event}: {error}");
         }
     }
 }
@@ -249,7 +278,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         act(&bin, harness, 1, Some("block"));
         queued(&a, 1, &[], &["--worker", tier]);
 
-        let (child, mut stderr) = spawn_run(&a, &bin);
+        let (child, mut stderr) = spawn_run(&a, &bin, &[]);
         let run = noted(&mut stderr, 1);
         // Still running: the fake waits on its FIFO.
         let text = brief(&world, 1);
@@ -620,6 +649,205 @@ fn continue_refuses_what_it_cannot_continue() {
     assert!(!bin.join("codex.args").exists());
 }
 
+const RESTART_ROSTER: &str = "\
+old claude haiku low standard anthropic
+sibling claude opus low standard anthropic
+other codex gpt-6-luna low standard openai
+above agy gemini-4-hydrogen low deep google
+below codex gpt-6-luna low fast openai
+";
+
+fn started_with_agent(machine: &Machine, agent: &str, run: Option<&str>) {
+    let path = "proj/briefs/1-fix-it.md";
+    let text = String::from_utf8(machine.file(path).unwrap()).unwrap();
+    let mut assignment = format!("\nagent: {agent}\n");
+    if let Some(run) = run {
+        assignment.push_str(&format!("run: {run}\n"));
+    }
+    assignment.push('\n');
+    machine.write(path, text.replacen("\n\n", &assignment, 1));
+}
+
+#[test]
+fn restart_prefers_a_different_supplier_then_a_sibling_then_the_previous_agent() {
+    for (roster, installed, previous, winner) in [
+        (RESTART_ROSTER, &["claude", "codex"][..], "old", "other"),
+        (RESTART_ROSTER, &["claude"][..], "old", "sibling"),
+        (RESTART_ROSTER, &["claude", "agy"][..], "old", "above"),
+        (RESTART_ROSTER, &["claude", "codex"][..], "retired", "old"),
+        (
+            "old claude haiku low standard anthropic\nbelow codex gpt-6-luna low fast openai\n",
+            &["claude", "codex"][..],
+            "old",
+            "old",
+        ),
+    ] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", roster);
+        for harness in installed {
+            fake(&bin, harness);
+            act(&bin, harness, 1, Some("report"));
+        }
+        queued(&a, 1, &[], &[]);
+        a.board(&["next"]).ok();
+        started_with_agent(&a, previous, None);
+
+        let ran = board_run(&a, &bin, &["--restart", "1"]);
+        assert_eq!(ran.code, 0, "{ran:?}");
+        said(&ran.stdout, 1, "reported");
+        assert_eq!(header(&brief(&world, 1), "agent").as_deref(), Some(winner));
+    }
+}
+
+#[test]
+fn restart_of_a_brief_claimed_by_next_uses_start_order_and_a_recovery_prompt() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", RESTART_ROSTER);
+    fake(&bin, "claude");
+    fake(&bin, "codex");
+    act(&bin, "claude", 1, Some("block"));
+    queued(&a, 1, &[], &[]);
+    a.board(&["next"]).ok();
+    assert_eq!(header(&brief(&world, 1), "agent"), None);
+
+    let ran = board_run(&a, &bin, &["--restart", "1"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    said(&ran.stdout, 1, "blocked");
+    // The restart's commit is the parent of the fake worker's block.
+    assert_eq!(world.remote_log()[1], "proj: restarted 1");
+    let text = String::from_utf8(
+        world
+            .remote_file_at("main~1", "proj/briefs/1-fix-it.md")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header(&text, "agent").as_deref(), Some("old"));
+    let run = header(&text, "run").expect("Claude's run id in the restart commit");
+    let started = args(&bin, "claude");
+    assert!(
+        started
+            .windows(2)
+            .any(|pair| pair == ["--session-id", &run])
+    );
+    let recovery = started.last().unwrap();
+    assert_ne!(recovery, &prompt(1));
+    for expected in [
+        "git status",
+        "git log",
+        "Brief: 1",
+        "Uncommitted changes from the earlier run on this brief are no reason to block",
+        "Block on unrelated changes.",
+    ] {
+        assert!(recovery.contains(expected), "{recovery}");
+    }
+    assert!(!bin.join("codex.args").exists());
+}
+
+#[test]
+fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
+    for first in [
+        None,
+        Some(b"{\"type\":\"thread.started\",\"thread_id\":\"th-new\"}\n".as_slice()),
+    ] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", RESTART_ROSTER);
+        fake(&bin, "codex");
+        queued(&a, 1, &[], &[]);
+        a.board(&["next"]).ok();
+        started_with_agent(&a, "old", Some("run-old"));
+        set(&bin, "codex", "code", "7");
+        let gate = bin.join("codex.first");
+        fifo(&gate);
+        let (mut child, mut stderr) = spawn_run(&a, &bin, &["--restart", "1"]);
+        // The fake is running but cannot print a first line until we release its FIFO.
+        let first_line = gate.clone();
+        let mut input = worker_event(&mut child, "its first-line FIFO", move || {
+            File::options().write(true).open(first_line)
+        })
+        .unwrap();
+        let text = brief(&world, 1);
+        let during = if let Some(first) = first {
+            // `cat` forwards the line but waits for EOF before the fake can exit.
+            input.write_all(first).unwrap();
+            let run = worker_event(&mut child, "its published run id", move || {
+                noted(&mut stderr, 1)
+            });
+            Some((run, brief(&world, 1)))
+        } else {
+            None
+        };
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        said(
+            &output.stdout,
+            1,
+            "started: the run ended without a report (exit 7)",
+        );
+        assert_eq!(header(&text, "agent").as_deref(), Some("other"));
+        assert_eq!(header(&text, "run"), None);
+        fs::remove_file(gate).unwrap();
+
+        if let Some((run, during)) = during {
+            assert_eq!(run, "th-new");
+            assert_eq!(header(&during, "run").as_deref(), Some("th-new"));
+            fs::remove_file(bin.join("codex.code")).unwrap();
+            act(&bin, "codex", 1, Some("report"));
+            let resumed = board_run(&a, &bin, &["--continue", "1", "finish"]);
+            assert_eq!(resumed.code, 0, "{resumed:?}");
+            said(&resumed.stdout, 1, "reported");
+            let resumed = args(&bin, "codex");
+            assert_eq!(resumed[1], "resume");
+            assert_eq!(resumed[resumed.len() - 2], "th-new");
+        } else {
+            assert_eq!(header(&brief(&world, 1), "run"), None);
+            assert!(
+                board_run(&a, &bin, &["--continue", "1", "finish"])
+                    .failed(1)
+                    .contains("its header has no `agent:` or no `run:`")
+            );
+        }
+    }
+}
+
+#[test]
+fn restart_refuses_every_other_status_and_conflicts_with_continue() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", RESTART_ROSTER);
+    fake(&bin, "claude");
+    for (id, dir, status) in [
+        ("1", "", "draft"),
+        ("2", "parked/", "parked"),
+        ("3", "", "queued"),
+        ("4", "", "blocked"),
+        ("5", "", "reported"),
+        ("6", "done/", "filed"),
+    ] {
+        a.write(
+            &format!("proj/briefs/{dir}{id}-fix-it.md"),
+            format!("id: {id}\nstatus: {status}\n\n{SECTIONS}"),
+        );
+        assert_eq!(
+            board_run(&a, &bin, &["--restart", id]).failed(1),
+            format!("board: run --restart {id}: it is {status}, not started\n")
+        );
+    }
+    assert!(
+        board_run(&a, &bin, &["--restart", "4", "--continue", "4", "go on"])
+            .failed(2)
+            .contains("cannot be used with")
+    );
+    assert!(!bin.join("claude.args").exists());
+}
+
 /// A harness that cannot be started after the claim blocks the brief with
 /// the reason.
 #[test]
@@ -696,7 +924,7 @@ fn a_stopped_run_ends_its_harness() {
     );
     hold(&bin, "codex");
     queued(&a, 1, &[], &[]);
-    let (mut child, mut stderr) = spawn_run(&a, &bin);
+    let (mut child, mut stderr) = spawn_run(&a, &bin, &[]);
     assert_eq!(noted(&mut stderr, 1), "th-1");
     let pid = fs::read_to_string(bin.join("codex.pid")).unwrap();
     let pid = pid.trim();

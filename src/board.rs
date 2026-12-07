@@ -506,23 +506,23 @@ impl Board {
 
     /// `board run`'s claim ([`ops::claim_run`]): `next`'s, with the agent
     /// `assign` picks for the brief's tier written in the same commit.
-    pub(crate) fn claim_run(
-        &self,
-        assign: &dyn Fn(Tier) -> Result<ops::Assigned, String>,
-    ) -> Result<RunClaim, Error> {
+    pub(crate) fn claim_run(&self, assign: &ops::Assign<'_>) -> Result<ops::RunClaim, Error> {
         let now = now()?;
-        let claim = self.refereed("run", &|tx| {
+        self.refereed("run", &|tx| {
             tx.require_remote()?;
-            let claim = ops::claim_run(&mut tx.project, now, assign)?;
-            let subject = match &claim {
-                Claim::Claimed(..) => claim.to_string(),
-                Claim::Empty | Claim::Waiting(..) => String::new(),
-            };
-            Ok((claim, subject))
-        })?;
-        Ok(match claim {
-            Claim::Claimed(number, path) => RunClaim::Claimed(number, self.path(&path)),
-            other => RunClaim::Nothing(other.to_string()),
+            ops::claim_run(&mut tx.project, now, assign)
+        })
+    }
+
+    /// Publishes the replacement assignment before the new worker starts.
+    pub(crate) fn restart_run(
+        &self,
+        id: BriefId,
+        assign: &ops::Assign<'_>,
+    ) -> Result<ops::Assigned, Error> {
+        self.refereed("run --restart", &|tx| {
+            tx.require_remote()?;
+            ops::restart_run(&mut tx.project, id, assign)
         })
     }
 
@@ -847,15 +847,6 @@ pub enum Next {
     Claimed(PathBuf),
     /// Nothing claimed, as said: `queue empty`, or `queue empty, 2 waiting
     /// on c9` when the queued briefs all wait.
-    Nothing(String),
-}
-
-/// What `board run`'s claim did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RunClaim {
-    /// The brief it claimed, and its path.
-    Claimed(BriefId, PathBuf),
-    /// Nothing claimed, as `next` says it.
     Nothing(String),
 }
 

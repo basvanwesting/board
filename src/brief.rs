@@ -374,7 +374,7 @@ impl Brief {
     }
 
     /// The agent of the roster that runs it (`agent:`), written by `board
-    /// run` in its claim.
+    /// run` at claim or restart.
     pub fn agent(&self) -> Option<String> {
         self.text(AGENT)
     }
@@ -391,6 +391,10 @@ impl Brief {
 
     pub(crate) fn set_run(&mut self, id: &str) {
         self.set(RUN, id);
+    }
+
+    pub(crate) fn clear_run(&mut self) {
+        self.doc.header.remove(RUN);
     }
 
     /// A header value as text; an empty one is none.

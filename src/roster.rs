@@ -267,20 +267,32 @@ impl Roster {
         }
     }
 
-    /// The agent of a worker run (`board run`): the first entry in file
-    /// order, installed, of `tier`, else of the next tier above. Never one
-    /// below: a brief asks for at least that tier (planner, talk t17). No
-    /// second try once it is picked: a run is not a one-off, and an agent
+    /// The first installed agent in tier order, with file order within a
+    /// tier. On restart, the old supplier's agents come after the others,
+    /// with the old agent last. A brief always asks for at least `tier`
+    /// (planner, talk t17). A run starts one agent, and an agent
     /// that fails mid-run has the brief in some state only the board tells.
-    pub fn worker(&self, tier: Tier, path: Option<&OsStr>) -> Option<&Agent> {
-        Tier::ALL
-            .into_iter()
-            .filter(|above| *above >= tier)
-            .find_map(|tier| {
-                self.agents
-                    .iter()
-                    .find(|agent| agent.tier == tier && agent.installed(path))
+    pub fn worker(
+        &self,
+        tier: Tier,
+        path: Option<&OsStr>,
+        previous: Option<&str>,
+    ) -> Option<&Agent> {
+        let previous_agent = previous.and_then(|name| self.named(name));
+        // A quota or login failure can affect the whole supplier. If there
+        // is no other supplier, try the old supplier's other agents first.
+        let order = self
+            .order(&Pick::Tier {
+                tier,
+                not_supplier: previous_agent.map(|agent| agent.supplier.clone()),
             })
+            .ok()?;
+        order
+            .into_iter()
+            .map(|entry| entry.agent)
+            .filter(|agent| Some(agent.name.as_str()) != previous)
+            .chain(previous_agent.filter(|agent| agent.tier >= tier))
+            .find(|agent| agent.installed(path))
     }
 
     /// The entry with this name.

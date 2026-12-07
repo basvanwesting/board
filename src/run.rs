@@ -6,28 +6,29 @@
 //! The board is the test of what happened, not the harness's exit status:
 //! a run reports or blocks through `board`, and only the brief says which.
 
-use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::board::{Board, RunClaim};
+use crate::board::Board;
 use crate::brief::{Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
 use crate::harness::{self, Work};
 use crate::id::BriefId;
-use crate::ops::Assigned;
+use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster};
 
 /// What `board run` was asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Asked<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
     /// Claim the next brief and start its run.
     Next,
+    /// Start a new run of a started brief.
+    Restart(BriefId),
     /// Continue the run of a started brief with one more line.
-    Continue { id: BriefId, line: &'a str },
+    Continue { id: BriefId, line: String },
 }
 
 /// Where a run is: the roster and the `PATH` that pick and find its agent,
@@ -41,14 +42,11 @@ pub struct Setting<'a> {
 }
 
 /// Runs what was asked; gives the line `board run` prints and its exit.
-pub fn run(
-    board: &Board,
-    setting: &Setting<'_>,
-    asked: Asked<'_>,
-) -> Result<(String, Exit), Error> {
+pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String, Exit), Error> {
     match asked {
-        Asked::Next => start(board, setting),
-        Asked::Continue { id, line } => resume(board, setting, id, line),
+        Asked::Next => start(board, setting, None),
+        Asked::Restart(id) => start(board, setting, Some(id)),
+        Asked::Continue { id, line } => resume(board, setting, id, &line),
     }
 }
 
@@ -64,33 +62,51 @@ fn prompt(id: BriefId) -> String {
     )
 }
 
-fn start(board: &Board, setting: &Setting<'_>) -> Result<(String, Exit), Error> {
-    // Made before the claim, so claude's run id is in the claim's commit;
+fn restart_prompt(id: BriefId) -> String {
+    format!(
+        "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is already \
+         claimed for you: do not run \"board next\". If an earlier run worked on this started \
+         brief, that run has ended. \
+         Check git status and git log for what it left, including commits with Brief: {id}. \
+         Uncommitted changes from the earlier run on this brief are no reason to block, even if \
+         the Worker protocol asks for a clean tree. Review that work and continue or undo it. \
+         Block on unrelated changes. Your run id is in the brief's header, so a block question \
+         needs no run line. One brief, then stop."
+    )
+}
+
+fn start(
+    board: &Board,
+    setting: &Setting<'_>,
+    restart: Option<BriefId>,
+) -> Result<(String, Exit), Error> {
+    // Made before the assignment, so claude's run id is in its commit;
     // unused for a harness that makes its own.
     let picked = run_id()?;
-    // The agent of the round whose claim was committed: a write runs its
-    // change again for each round, and the last one is the one that stays.
-    let assigned: Cell<Option<&Agent>> = Cell::new(None);
-    let claim = board.claim_run(&|tier| {
-        let agent = setting.roster.worker(tier, setting.path).ok_or_else(|| {
-            format!(
-                "it asks for a {tier} agent, and the roster has none installed of that tier \
-                 or above"
-            )
-        })?;
-        assigned.set(Some(agent));
+    let assign = |tier, previous: Option<&str>| {
+        let Some(agent) = setting.roster.worker(tier, setting.path, previous) else {
+            return Err(format!(
+                "it asks for a {tier} agent, and the roster has none installed of that tier or above"
+            ));
+        };
         Ok(Assigned {
             agent: agent.name.clone(),
             run: agent.harness.picks_run_id().then(|| picked.clone()),
         })
-    })?;
-    let id = match claim {
-        RunClaim::Claimed(id, _) => id,
-        RunClaim::Nothing(said) => return Ok((said, Exit::Ok)),
     };
-    let agent = assigned.get().expect("a claim assigns its agent");
-    let prompt = prompt(id);
-    let run = agent.harness.picks_run_id().then_some(picked.as_str());
+    // Launch from the round that reached the remote. Sync can discover
+    // that an earlier push landed after retrying the assignment.
+    let (id, assigned, prompt) = match restart {
+        Some(id) => (id, board.restart_run(id, &assign)?, restart_prompt(id)),
+        None => match board.claim_run(&assign)? {
+            RunClaim::Claimed(id, assigned) => (id, assigned, prompt(id)),
+            RunClaim::Nothing(said) => return Ok((said, Exit::Ok)),
+        },
+    };
+    let agent = setting
+        .roster
+        .named(&assigned.agent)
+        .expect("agent from this roster");
     go(
         board,
         setting,
@@ -98,7 +114,7 @@ fn start(board: &Board, setting: &Setting<'_>) -> Result<(String, Exit), Error> 
         agent,
         Work::Start {
             prompt: &prompt,
-            run,
+            run: assigned.run.as_deref(),
         },
     )
 }
@@ -147,8 +163,7 @@ fn resume(
 
 /// Starts `work` on `agent` in the project's checkout, waits for it to end,
 /// and says what became of the brief. A run that cannot be started blocks
-/// the brief: it is claimed, and a brief `started` with no run on it would
-/// wait for nobody (planner's choice: no way back to `queued`).
+/// the brief so the planner can address the start failure before trying again.
 fn go(
     board: &Board,
     setting: &Setting<'_>,

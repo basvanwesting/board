@@ -112,6 +112,9 @@ enum Command {
         /// with LINE, in place of a claim
         #[arg(long = "continue", value_name = "ID", requires = "line")]
         resume: Option<BriefId>,
+        /// Start a new run of this started brief after its previous run ended
+        #[arg(long, value_name = "ID", conflicts_with = "resume")]
+        restart: Option<BriefId>,
         /// With --continue: the line the run is continued with; use `--` before
         /// it when it starts with a dash or matches a board option, such as `--help`
         #[arg(requires = "resume", allow_hyphen_values = true)]
@@ -447,15 +450,20 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             worker,
         }) => Run::Park(id, closes, after, worker),
         Some(Command::Next) => Run::Next,
-        Some(Command::Run { resume, line }) => match (resume, line) {
-            (None, _) => Run::Worker(None),
-            (Some(id), Some(line)) if !line.trim().is_empty() => Run::Worker(Some((id, line))),
-            (Some(id), _) => {
+        Some(Command::Run {
+            resume,
+            restart,
+            line,
+        }) => Run::Worker(match (resume, restart, line) {
+            (None, None, _) => Asked::Next,
+            (None, Some(id), _) => Asked::Restart(id),
+            (Some(id), _, Some(line)) if !line.trim().is_empty() => Asked::Continue { id, line },
+            (Some(id), _, _) => {
                 return Err(Error::Usage(format!(
                     "run --continue {id}: the line is empty; it is what the run is continued with"
                 )));
             }
-        },
+        }),
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
@@ -595,17 +603,13 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Run::Park(id, closes, after, worker) => {
             line(board.park(id, closes.as_deref(), after, worker)?)
         }
-        Run::Worker(resume) => {
+        Run::Worker(asked) => {
             let roster = Roster::load(&root)?;
             let setting = Setting {
                 roster: &roster,
                 path: path.as_deref(),
                 state: &state,
                 notes: &|note| complain(&note),
-            };
-            let asked = match &resume {
-                None => Asked::Next,
-                Some((id, line)) => Asked::Continue { id: *id, line },
             };
             let (said, exit) = board::run::run(&board, &setting, asked)?;
             Ok((format!("{said}\n").into_bytes(), exit))
@@ -784,8 +788,7 @@ enum Run {
         Option<Tier>,
     ),
     Next,
-    /// `None`: claim; else continue that brief's run with the line.
-    Worker(Option<(BriefId, String)>),
+    Worker(Asked),
     Block(BriefId, Text),
     Amend(BriefId, Text),
     AmendItem(ListId, Body, bool),
@@ -1323,9 +1326,9 @@ mod docs {
             (
                 "my-run",
                 RUN,
-                "`board run --continue <id> \"<line>\"`",
-                "`board run --continu <id> \"<line>\"`",
-                "board run --continu <id> \"<line>\"",
+                "`board run --restart <id>`",
+                "`board run --restar <id>`",
+                "board run --restar <id>",
             ),
             (
                 "my-plan",
@@ -1406,11 +1409,12 @@ mod docs {
     /// such as "continue the run" is left to review. `board run` alone is
     /// no mark: the brief template names it for the worker, and `my-plan`
     /// says that it skips or never takes a brief.
-    const ONLY_RUN: [&str; 7] = [
+    const ONLY_RUN: [&str; 8] = [
         "--status reported",
         "--no-commits",
         "--not-built",
         "board run --continue",
+        "board run --restart",
         "under Amendments: continue it by its Worker protocol.",
         "is still started: continue it by its Worker protocol, or block with your question.",
         "has a new amendment: read it and continue by its Worker protocol.",
@@ -1525,6 +1529,18 @@ mod docs {
     #[test]
     fn the_skills_name_the_commands_they_rest_on() {
         assert_eq!(missing_parts(PLAN, RUN), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn my_run_restarts_in_both_recovery_branches() {
+        let run_loop = section(RUN, "Loop");
+        for branch in ["   - Without `run:`", "   - `<id> started: …`"] {
+            let line = run_loop
+                .lines()
+                .find(|line| line.starts_with(branch))
+                .unwrap_or_else(|| panic!("missing recovery branch {branch}"));
+            assert!(names(line, "board run --restart <id>"), "{line}");
+        }
     }
 
     #[test]
