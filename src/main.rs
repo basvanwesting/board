@@ -1262,6 +1262,33 @@ mod docs {
         }
     }
 
+    /// Both skills carry YAML frontmatter consumed by different harnesses.
+    /// Quoting the description scalar makes punctuation such as `: ` valid
+    /// YAML without depending on one harness's permissive parser.
+    #[test]
+    fn skill_frontmatter_descriptions_quote_yaml_colons() {
+        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
+            let frontmatter = skill
+                .strip_prefix("---\n")
+                .and_then(|text| text.split_once("\n---\n").map(|(header, _)| header))
+                .unwrap_or_else(|| panic!("{name} has no YAML frontmatter"));
+            let description = frontmatter
+                .lines()
+                .find_map(|line| line.strip_prefix("description:"))
+                .unwrap_or_else(|| panic!("{name} has no description"))
+                .trim();
+            assert!(
+                description.starts_with('"') && description.ends_with('"'),
+                "{name} description must be a quoted YAML scalar: {description}"
+            );
+            let contents = &description[1..description.len() - 1];
+            assert!(
+                !contents.contains(['"', '\\']),
+                "{name} description must not contain unescaped YAML quotes or backslashes: {description}"
+            );
+        }
+    }
+
     #[test]
     fn a_misnamed_command_in_the_skills_fails_the_check() {
         for (name, skill, from, to, wrong) in [
