@@ -11,7 +11,7 @@ It exists because the alternative, agents sending each other reports as chat mes
 Three parties:
 
 - **Planner**: an agent session that designs with the user and writes briefs. It writes nothing but the board. There may be several per project; one of them also runs the briefs (The planner skill, below).
-- **Worker**: an agent run in the same project, started by the planner session that runs the briefs, for one brief, that claims it, implements it, commits, reports and exits.
+- **Worker**: an agent run in the same project, started by `board run` in the planner session that runs the briefs, for the one brief `board run` claimed for it, that implements it, commits, reports and exits.
 - **User**: approves designs, does what only a human can, and keeps the board open in a pane of their own.
 
 Four kinds of item, one board per project:
@@ -87,7 +87,7 @@ board-data/
 
 ## Usage
 
-The planner runs `board add talk "<text>"` with your words, `board add talk "<text>" --from <id>` with its question about a brief's report or a backlog item, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The worker runs `board next`, `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
+The planner runs `board add talk "<text>"` with your words, `board add talk "<text>" --from <id>` with its question about a brief's report or a backlog item, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The planner that runs the briefs starts each worker with `board run`; the worker runs `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
 
 A session in `~/Work/shop`, from a backlog item to a filed brief:
 
@@ -99,6 +99,7 @@ $ board new brief fix-login
 # the planner writes the brief's sections into that file
 $ board queue 1 --closes b1
 queued 1
+# `board run` claims the brief and starts the worker on it; the claim alone, by hand:
 $ board next
 ~/Work/board-data/shop/briefs/1-fix-login.md
 $ board block 1 "Which hash does the login use?"
@@ -159,11 +160,11 @@ $ board run --continue 1 "The answer is in brief 1 under Amendments: continue it
 1 reported  ~/.local/state/board/runs/shop/1-20261207T112010Z.out
 ```
 
-`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Ending `board run` ends its run. `board next` stays for the planner skill as it is today.
+`<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Ending `board run` ends its run. `board next` stays: it claims a brief without starting a worker.
 
 ## The planner skill
 
-The planner's instructions that go with the tool are two skills, written for Claude Code. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and the brief template with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts and continues the worker runs, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Install them by copying each into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md` and `~/.claude/skills/my-run/SKILL.md`). A test parses every `board` command they name, as it does those in this file.
+The planner's instructions that go with the tool are two skills, for any of the harnesses: they name `board` commands and no harness's own command line. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and the brief template with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts and continues the worker runs with `board run`, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Install them by copying each into your own agent setup (for example `~/.claude/skills/my-plan/SKILL.md` and `~/.claude/skills/my-run/SKILL.md`). A test parses every `board` command they name, as it does those in this file.
 
 ## Development
 

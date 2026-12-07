@@ -1111,8 +1111,8 @@ mod docs {
     }
 
     /// A piece of code that runs `board`: all of it, after a `$ ` prompt, the
-    /// end of a pipe (`echo … | board report 1`), or a quoted part (`Run
-    /// "board next" and …`).
+    /// end of a pipe (`echo … | board report 1`), or a quoted part (a prompt
+    /// line's `"board show 66" prints it`).
     fn invocations(text: &str) -> Vec<String> {
         let runs_board = |code: &str| code == "board" || code.starts_with("board ");
         let mut found = Vec::new();
@@ -1170,6 +1170,7 @@ mod docs {
             "<tier>" => vec!["fast", "standard", "deep"],
             "<supplier>" => vec!["openai"],
             "<line>" => vec!["The answer is in brief 128 under Amendments."],
+            "<command>" => vec!["run", "agent"],
             placeholder if placeholder.starts_with('<') && placeholder.ends_with('>') => {
                 panic!("no sample value for {placeholder}: add one here")
             }
@@ -1238,14 +1239,14 @@ mod docs {
 
     #[test]
     fn every_board_command_the_skills_name_parses() {
-        // A floor per file, not a count: after the split of the skill
-        // (brief 59, 2026-12-03) the reading found 89 code spans that run
-        // `board` in `my-plan` and 29 in `my-run`, one of those inside
-        // quotes. Not the exact count, as the skills are edited often and a
+        // A floor per file, not a count: after the rewrite onto `board run`
+        // and `board agent` (brief 69, 2026-12-07) the reading found 127
+        // code spans that run `board` in `my-plan` and 51 in `my-run`. Not
+        // the exact count, as the skills are edited often and a
         // removed command is no defect. Fewer found means the reading lost
         // spans, or a skill lost many commands: then read it and set its
         // floor again, a little below.
-        for (name, skill, floor) in [("my-plan", PLAN, 85), ("my-run", RUN, 25)] {
+        for (name, skill, floor) in [("my-plan", PLAN, 120), ("my-run", RUN, 45)] {
             let found = invocations(skill);
             assert!(
                 found.len() >= floor,
@@ -1273,9 +1274,9 @@ mod docs {
             (
                 "my-run",
                 RUN,
-                "Run \"board next\"",
-                "Run \"board nxt\"",
-                "board nxt",
+                "`board run --continue <id> \"<line>\"`",
+                "`board run --continu <id> \"<line>\"`",
+                "board run --continu <id> \"<line>\"",
             ),
             (
                 "my-plan",
@@ -1322,6 +1323,9 @@ mod docs {
         for skill in [PLAN, RUN] {
             let text = format!("{skill}\n```sh\n$ board sycn\n```\n");
             assert_eq!(failing_code(&text), ["board sycn"]);
+            // A quoted part of a span, as a prompt line would hold it.
+            let text = format!("{skill}\n`Run \"board sycn\" now.`\n");
+            assert_eq!(failing_code(&text), ["board sycn"]);
         }
     }
 
@@ -1350,14 +1354,17 @@ mod docs {
     /// session with `my-plan` alone does none of it (SPEC.md, the split of
     /// the planner skill), so `my-plan` names none of these. They are the
     /// strings a session would act on, not every way to say it: prose
-    /// such as "continue the run" is left to review. `board next` alone is
-    /// no mark: the brief template names it for the worker.
-    const ONLY_RUN: [&str; 5] = [
+    /// such as "continue the run" is left to review. `board run` alone is
+    /// no mark: the brief template names it for the worker, and `my-plan`
+    /// says that it skips or never takes a brief.
+    const ONLY_RUN: [&str; 7] = [
         "--status reported",
         "--no-commits",
         "--not-built",
-        "claude -p",
-        "Run \"board next\"",
+        "board run --continue",
+        "under Amendments: continue it by its Worker protocol.",
+        "is still started: continue it by its Worker protocol, or block with your question.",
+        "has a new amendment: read it and continue by its Worker protocol.",
     ];
 
     #[test]
@@ -1371,6 +1378,103 @@ mod docs {
                 "my-plan has {mark}, which only my-run does"
             );
         }
+    }
+
+    /// A harness's own command line: the skills read on any harness, and
+    /// the roster (`board run`, `board agent`) is what picks one.
+    const HARNESS_COMMANDS: [&str; 3] = ["claude -p", "codex exec", "agy "];
+
+    #[test]
+    fn the_skills_name_no_harness_command() {
+        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
+            for command in HARNESS_COMMANDS {
+                assert!(!skill.contains(command), "{name} names `{command}`");
+            }
+        }
+    }
+
+    /// The text of a section of a skill: from its `## ` heading to the next.
+    fn section<'a>(skill: &'a str, heading: &str) -> &'a str {
+        skill
+            .split("\n## ")
+            .find(|section| section.starts_with(heading))
+            .unwrap_or_else(|| panic!("no section {heading}"))
+    }
+
+    /// The brief templates of `my-plan`, in their order: the full one, then
+    /// the light one. Each is the text of a `markdown` fence.
+    fn templates(skill: &str) -> Vec<&str> {
+        skill
+            .split("```markdown\n")
+            .skip(1)
+            .map(|rest| rest.split("\n```").next().unwrap_or(rest))
+            .collect()
+    }
+
+    /// The review by another supplier, as the worker calls it, and the
+    /// fresh read, as the planner does.
+    const REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
+    const FRESH_READ: &str = "board agent --tier deep --not-supplier <supplier>";
+    /// A codex run ends its subagents at its exit (brief 63).
+    const WAIT: &str = "Wait for your own subagents before you report";
+    /// How `my-run` starts a run.
+    const START: &str = "Start it: `board run`";
+
+    fn names(text: &str, invocation: &str) -> bool {
+        invocations(text).iter().any(|code| code == invocation)
+    }
+
+    /// What `my-plan` and `my-run` rest on, each where it is acted on: a
+    /// rewrite that drops one goes red here, as the parse check asks for no
+    /// command to be named.
+    fn missing_parts(plan: &str, run: &str) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        let templates = templates(plan);
+        assert_eq!(
+            templates.len(),
+            2,
+            "my-plan has a full and a light template"
+        );
+        for (template, review, wait) in [
+            (templates[0], "full template: review", "full template: wait"),
+            (
+                templates[1],
+                "light template: review",
+                "light template: wait",
+            ),
+        ] {
+            if !names(template, REVIEW) {
+                missing.push(review);
+            }
+            if !template.contains(WAIT) {
+                missing.push(wait);
+            }
+        }
+        if !names(section(plan, "Fresh read"), FRESH_READ) {
+            missing.push("Fresh read");
+        }
+        // In `my-run`'s Loop, where a run is started and continued: the
+        // start, said as such (step 1 names `board run` in passing too), and
+        // a continue with its line written out.
+        let run_loop = section(run, "Loop");
+        if !run_loop.contains(START) {
+            missing.push("my-run: board run");
+        }
+        let continues = invocations(run_loop)
+            .into_iter()
+            .filter(|code| {
+                code.starts_with("board run --continue <id> \"") && !code.ends_with("\"<line>\"")
+            })
+            .count();
+        if continues == 0 {
+            missing.push("my-run: board run --continue");
+        }
+        missing
+    }
+
+    #[test]
+    fn the_skills_name_the_commands_they_rest_on() {
+        assert_eq!(missing_parts(PLAN, RUN), Vec::<&str>::new());
     }
 
     #[test]
