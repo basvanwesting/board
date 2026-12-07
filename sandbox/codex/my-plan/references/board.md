@@ -20,11 +20,13 @@ Attribute each quote by owner and date or by report and ID. Include the talk ID 
 
 ## Items, waits and maintenance
 
+Use `board ls briefs --status parked` to see briefs awaiting release and `board ls briefs --status unpushed` to see filed work whose project commits still need the owner's push.
+
 - Keep the owner's backlog and report findings distinct. Use `Spinoff` for a real choice whose outcomes differ for the owner, with a `Decision: <choice>` line. Park a concrete failure or cost when its response is ready or has one defensible answer. Mark any planner choice in Design. An unknown cause with concrete impact is ready for an investigation, with a fix if small. Uncertainty alone supplies no owner decision. Leave findings with no concrete failure or cost, or duplicating existing board work, in the report. Leave existing groups with names starting with `Spinoff` as the owner arranged them.
 - Sort the `Default` inbox at a pause. Favor a few balanced groups named by what the owner needs to act on. Batch regrouping with `board group <id> … --to "<name>"`. Leave `Spinoff` and its variants as specified above. For an old `Discussing` group, replay entries in order into a talk with original author/date lines and drop the item once replayed.
 - Use `board retitle` and `board amend` to preserve IDs. Items with bodies take Markdown on stdin. A chore's short check says how to know it is done, or points to a longer check in the body. On “show me the board,” run chore checks and mark completed chores with `board done <id>`. With `my-run`, file reports first.
 - Use `board queue <id> --after <target>` for enforceable dependencies and `--first` for owner-directed priority. Item-to-item waits using `board after` are informational. Use titles or groups for event-based waits.
-- For a large sweep of existing items, `board sync`, apply supported writes with `--local`, then `board sync`. New IDs, new runs and sync itself require ordinary commands. A handful of edits can use normal writes.
+- For a large sweep of existing items, `board sync`, use `board retitle`, `board amend --replace`, `board after` or `board group` with `--local` as applicable, then `board sync`. ID allocation, runs, sync itself and brief commands require ordinary commands. A handful of edits can use normal writes.
 - Clean up existing `Spinoff` findings only on the owner's word. Park ready work with `board park <id> --closes <backlog IDs>`, drop and name noise, and supply a missing `Decision:` on items that remain. Group findings that change the same code. A parked brief describes premises even when queued work touches the same area.
 - A rejected parked brief without backlog items in `closes:` returns as a `Spinoff` with a decision and the brief as source. Remove its parked file. If the brief already closes backlog items, leave those items in place and append the rejection instead. Board handles sync and Git operations for the Markdown workflow.
 

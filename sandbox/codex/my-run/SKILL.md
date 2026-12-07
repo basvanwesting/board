@@ -13,7 +13,7 @@ Work in the project directory. The CLI help and `board agents` describe the comm
 ## At the start of a turn and when a run ends
 
 1. Check asked talks as in `my-plan`. Record an owner answer verbatim before replying.
-2. Read and file reported briefs before answering or drafting the next brief. Use [filing](references/filing.md).
+2. Check `board ls briefs --status reported` and file the results before answering or drafting the next brief. Use [filing](references/filing.md).
 3. If a brief is blocked, follow [worker recovery](references/recovery.md). If an independently started brief is still marked started, leave its live process with its session and tell the owner.
 4. Start `board run` when `board ls briefs` shows no started or blocked brief, an eligible queued row without an `after <id>` suffix, and no existing `board run` you started is still alive. Check again after queueing, filing, and completing or dropping a wait target.
 

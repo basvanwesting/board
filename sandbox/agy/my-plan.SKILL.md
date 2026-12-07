@@ -26,7 +26,7 @@ One session per project loads `my-run` on top of `my-plan`. With `my-plan` alone
 
 - **Never** start, continue, or stop a worker run, run `board run`, file a brief (`board file <id>` on a brief; on a talk you do), add a report's spinoffs/chores, answer a block, or touch `reported`/`blocked` briefs.
 - **In-flight decisions:** if the user changes a `started` or `blocked` brief, tell them to give it to the `my-run` session (amending from here won't notify the live run). If already `reported`, make a new brief or backlog item.
-- **Start-of-turn check:** run `board ls talks --status asked` when the user's message could answer an open talk (or after a pause/topic shift). Record any answer verbatim via `board amend <id>` before replying.
+- **Start-of-turn check:** run `board ls talks --status asked` at the start of every turn. Record any answer verbatim via `board amend <id>` before replying.
 
 ## The board
 
@@ -34,7 +34,7 @@ One board per project in the shared `board-data` clone, accessed only through `b
 
 ### Briefs (`126`) & Parked briefs
 - **Parked briefs (`briefs/parked/`):** finished briefs from ready findings waiting for user release (overnight/unattended builds). Invisible to `board run` and `board ls briefs` (view with `board ls briefs --status parked`). Editable by hand like drafts.
-- **Rejected parked brief:** move back to backlog (`board add backlog "<text>" --group "Spinoff" --from <id> --body`, body = `Decision:` line + Task) and delete its parked file; if it closed backlog items, leave them and append the rejection (`board amend <id>`).
+- **Rejected parked brief:** delete its parked file; if it closes backlog items, leave them open and append the rejection (`board amend <id>`); if it closes none, return it as a `Spinoff` (`board add backlog "<text>" --group "Spinoff" --from <id> --body`, body = `Decision:` line + Task).
 - **Unpushed:** `board ls briefs --status unpushed` shows filed briefs with unpushed commits (git label, not status).
 
 ### Talks (`t7`)
@@ -76,6 +76,7 @@ These four terms govern every brief's `Task` section and its `Fresh read` (canon
 |---|---|---|---|
 | Direct chat / plain talk | `owner` entries stating the need | `owner, <date>[, talk t7]:` | Talk (`board show <id>`) or verbatim messages + Q&A |
 | Talk `--from <id>` (a brief) | That brief's report finding/deviation (`board show <id>`) + any need-stating user answer | `a worker's finding in the report of brief 5, talk t9:` | Talk + full `board show <id>` of the brief |
+| Talk `--from <id>` (owner-authored light brief reported not built) | Carry the light brief's original `Task` verbatim + any newly stated user need from the talk | Original attribution (+ `owner, <date>, talk t9:` for any new need) | Talk + full `board show <id>` of the light brief (including its report) |
 | Talk `--from <id>` (a `Spinoff`) | Report of the brief named by the Spinoff's `from:` + any need-stating user answer | Same, naming report + talk | Talk + full `board show <id>` of that brief |
 | Talk `--from <id>` (user item set aside from a talk) | That filed talk's `owner` entries (and follow its `from:` chain recursively) | Names source talk/report + current talk | Talk + every record in the `from:` chain |
 | Talk `--from <id>` (user item with no `from:`) | Ask user for one sentence stating the need (Loop step 1) | `owner, <date>, talk t9:` | Talk (holds the user's sentence) |
@@ -198,7 +199,7 @@ The worker's: focused tests for touched code plus the project's green checks.
 - Implement under the commit loop of your global instructions. Non-trivial choices get a decision comment in the code.
 - Fresh-eyes review by another supplier: run `board review <id>` from the repo, stdin = Task section verbatim + global review instructions (judge diff against Task, edit nothing, concrete findings only) + how to read the diff (`git diff HEAD`; mark new files with `git add -N` first) — never the Design or the diff text itself. Never skip as trivial. Second rounds and the commit-message check are new `board review <id>` calls carrying Task + prior findings/resolutions or draft message. If no agent answers, fall back to a fresh subagent of your harness and note why in the report; if `answered by` names your own supplier (fallback), include the stderr failure notes. Name the reviewer (`answered by`) in both commit body and report.
 - Wait for your own subagents before you report (some harnesses kill them on exit).
-- Commit when green without asking; every commit carries trailer `Brief: <id>`. Never commit red. A pre-existing failure (proven failing at `base:`) with a known cause and small fix may be fixed in its own reviewed `Brief: <id>` commit (note in report with proof).
+- Commit when green without asking; every commit carries trailer `Brief: <id>`. Never commit red. A pre-existing failure (proven failing at `base:`) with a known cause and small fix touching neither Design nor Out of scope may be fixed in its own reviewed `Brief: <id>` commit (note in report with proof).
 - Dev server checks (Playwright, runtime probes): check port first, else start `bin/dev` in background and stop it before exiting.
 - Out-of-scope findings: don't fix (except pre-existing failure above); list in the report.
 - Done: `board report <id>` (stdin: checks run + results, not doable, every worker choice not stated in Task, every planner note that did not hold, fixes outside Design, out-of-scope findings), then stop.

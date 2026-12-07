@@ -4,6 +4,8 @@ This is a handoff for a later agent. Read it alongside the source instructions b
 
 The replacement drafts are [AGENTS.md](AGENTS.md), [my-plan](my-plan/SKILL.md) and [my-run](my-run/SKILL.md). The global draft is a complete readable document. When consolidating into chezmoi, map its base text and rendered rule sections back to `dot_agents/AGENTS.md.tmpl` and the individual `.agent-rules/` sources. Preserve all machine branches and the rule rendering loop. The skills now use relative assets and references. When consolidating, update packaging and any Board checks tied to the old single-file skill layout so those files travel with the entrypoints.
 
+Agy's review is in `t28`. The draft's relative files work within this checkout. Installed skill-path discovery and complete loading have yet to be verified across Claude Code, Codex and Antigravity. Use the compact single-file layout as a compatibility fallback if an invoked skill cannot reliably locate its assets. Validate end-to-end installation and run the existing skill checks against the chosen layout before adopting it.
+
 ## What the three layers own
 
 | Layer | Responsibility |

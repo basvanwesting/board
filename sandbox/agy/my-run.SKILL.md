@@ -36,10 +36,11 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
    - **Not-built briefs** (parked brief with failed premise, or light brief that hit a decision/scope/premise issue): run `board file <id> --not-built` (keeps `closes:` items open), then:
      - If it closes backlog items: append the failed premise to each (`board amend <id>`, or `board amend <id> --replace` to add a leading `Decision:` line); never drop them on the worker's word.
      - If it closes none and came from a **finding**: unless already fixed at HEAD (just note in filing line), add a `Spinoff` item (`board add backlog "<text>" --group "Spinoff" --from <id> --body`) with `Decision:`, the Task finding, and the failed premise.
-     - If it was a **light brief from the user's words** (closing items or not): always open `board add talk "<text>" --from <id>` quoting the report (no `Spinoff` item).
+     - If it was a **light brief from the user's words** (closing items or not): always open `board add talk "<text>" --from <id>` quoting the report (no `Spinoff` item), and carry the light brief's original `Task` verbatim into any resulting full brief.
 
 3. **Handle a `blocked` brief** (from step 4 or start-of-turn check). Read Questions via `board show <id>`:
    - **Answer yourself** if the approved Design covers it or there is one defensible answer (prefix amendment with `planner's answer, <date>:`, and mention it in the filing line).
+   - **Blocked light brief** (blocked because another brief waits `--after` it): if it turned out to need a design, present that design with the block and get owner approval before amending — the one-defensible-answer path never authorizes an unapproved design.
    - **Ask the user at once** (see Talking to the user) for real choices, unfound causes, failed premises, or broken designs.
    - **Startup failure (“board run: could not start…”):** fix the cause before amending; if it needs the user or repeats on recovery, leave blocked and tell the user once.
    - Record the answer with `board amend <id>` (moves brief to `started`), inspect header via `board show <id>`, then resume:

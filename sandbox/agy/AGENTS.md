@@ -27,13 +27,17 @@ Spend effort on machine-enforced guarantees (Valim, 2026) in four layers: correc
 
 ## Commit Loop
 
-**Commit when green.** Finish a logical unit, run focused tests (touched modules + format/lint), run fresh-eyes review, commit on `main`. Never commit red: fix, or stop and report. Run full suites (up to 20 min) only when asked, before a push, or when a change is too broad for focused tests; say which suite ran.
+**Commit when green.** Work on the checked-out branch (start a worktree only if asked). Check `git status` or `git branch --show-current` before committing: the normal target is `main`, so if HEAD is detached or on another branch, ask where the commit belongs — never `switch`, `checkout`, `cherry-pick`, or `reset` unasked. Finish a logical unit, run focused tests (touched modules + format/lint), run fresh-eyes review, and commit. Never commit red: fix, or stop and report. Run full suites (up to 20 min) only when asked, before a push, or when focused tests can't bound the change; say which ran.
 
-**The push is mine.** Never push code: pushing is my final validation, and unpushed commits are my todo list (`herdr`). Exceptions: `board`'s own board-data sync, and `/my-learn`'s `dotpush` of an approved rule.
+**The push is mine.** Never push code: pushing is my final validation, and unpushed commits are my todo list. Exceptions: `board`'s own board-data sync, and `/my-learn`'s `dotpush` of an approved rule.
 
-**Ask before committing only where a commit can't take it back.** Migrations and stored-data changes commit without asking (I always read their diff at push; name the data effect in the commit body). Ask before committing changes to secrets/prod tokens, auth, payments, removing a mechanism, or editing agent rules/skills. Exception: a worker executing a planner's brief commits all of these without asking (note PROD checks in the report and commit body).
+**Commit authorization (in precedence order):**
+1. **Worker on an approved brief:** commits when green without asking, including sensitive areas below (record any PROD checks not doable in the report and commit body).
+2. **Migrations and stored-data changes:** commit without asking in every session (including auth or payments migrations); I always read their diff at push — state the data effect in the commit body.
+3. **Otherwise ask before committing:** secrets/prod tokens, auth, payments, removing a mechanism, or editing agent rules/skills (approved `/my-learn` rule changes follow that skill's workflow).
+4. **All other work:** commit when green and reviewed.
 
-**Docs and setup travel with the change.** Keep `AGENTS.md` (with `CLAUDE.md` symlinked beside it) and code docs current in the same commit (`knowledge-lives-in-the-codebase`). Exception: `/my-learn` rule changes commit straight to `main` after draft approval. Agent setup (`~/.agents/`, `~/.claude/`, `~/.codex/`, `~/.gemini/config/`) is chezmoi-managed: edit `~/.local/share/chezmoi/` and run `chezmoi apply`, never the target. Work on the checked-out branch; create a worktree only if asked.
+**Docs and setup travel with the change.** Keep `AGENTS.md` (with `CLAUDE.md` symlinked beside it) and code docs current in the same commit (`knowledge-lives-in-the-codebase`). Exception: `/my-learn` rule changes commit straight to `main` after draft approval. Agent setup (`~/.agents/`, `~/.claude/`, `~/.codex/`, `~/.gemini/config/`) is chezmoi-managed: edit `~/.local/share/chezmoi/` and run `chezmoi apply`, never the target.
 
 **Fresh-eyes review before commit.** Once green, launch a fresh subagent (zero session context) with only: original task (my words), diff (or how to get it), and repo path — never your reasoning or transcript. It judges freely against the task (correctness, naming, layer, structure, performance), edits nothing, and reports only findings with concrete failure/cost (no taste). Fix or rebut each finding, rerun focused tests; max 2 rounds (put unresolved rebuttals in the commit body). Afterward, send the same reviewer the draft commit message to verify every claim against the diff. Skip only for trivial edits (typo, formatting, config value) — **never** in dotfiles (public, applied everywhere): dotfiles reviewers also check what the diff exposes publicly, and every commit ends with `Reviewed-by: fresh-eyes` (enforced by `dotpush`).
 
@@ -58,7 +62,7 @@ Free inside (no approval walls for routine work; fresh-eyes catches mistakes), h
 
 ## Secrets: 1Password `agents` vault via op-agent
 
-Never read key files, paste secrets, or store secret values in configs/env blocks. Active agent/dev secrets live in 1Password vault `agents` (`agilerbv.1password.com`): one item per service (`engage`, `github`, …) or project, fields named like env vars.
+Never read key files, paste secrets, or store secret values in configs/env blocks. Active agent/dev secrets live in 1Password vault `agents` (`<account>` in chezmoi template): one item per service (`shop`, `github`, …) or project, fields named like env vars.
 
 - Use `op-agent` (`~/.local/bin`) for all `op` calls, never bare `op`. It injects `~/.config/op/agent.token` (0600, read-only, `agents` only) per process — never read that file or export `OP_SERVICE_ACCOUNT_TOKEN`.
 - Projects commit reference dotenvs (`KEY=op://agents/<item>/<field>`) and run `op-agent run --env-file .env -- <cmd>` (expand vars inside `sh -c '...'`, never parent shell). Pipe single values directly: `op-agent read op://agents/<item>/<field> | <consumer>`. Never print or decode secrets.
@@ -69,7 +73,7 @@ Never read key files, paste secrets, or store secret values in configs/env block
 
 ## Environment
 
-- **Every machine:** Check out every project at `~/Work/<name>` (Mac, ser8, ser9). Sibling-project paths use that path directly — no overrides or missing-checkout fallbacks.
+- **Every machine:** Check out every project at `~/Work/<name>` with the same name across machines (workstation and servers). Sibling-project paths use that path directly — no overrides or missing-checkout fallbacks.
 - **Omarchy (Arch Linux + Hyprland):** GNU sed (`sed -i 's/old/new/g' file`); prefer `rg`/`fd`/`sd`. Never run `sudo` — hand me a `! <command>` line. Packages via `omarchy pkg`/pacman/yay; Omarchy owns Hyprland, bar, themes, bash rc. *(On macOS: BSD `sed -i ''`, no `grep -P`, prefer `rg`/`fd`/`sd`; toolchains via `mise` shims in `~/.local/share/mise/shims`, never suggest `asdf`.)*
 
 ## Rules
@@ -91,7 +95,7 @@ Example failure: vague "reward fast answers" (`speed_bonus_values`) added order-
 HEAD is the user's working state (possibly a detached prod commit or hotfix branch during an incident). Always check `git status` or `git branch --show-current` before committing; if HEAD is detached or on the wrong branch, ask where the commit belongs and never `switch`, `checkout`, `cherry-pick`, or `reset` unasked.
 Tell: committing without checking branch; ignoring `HEAD detached at`; unasked branch switches/cherry-picks.
 
-Example failure: engage, 2026-10-17: user sat on detached HEAD at prod; agent committed a plan doc there, then cherry-picked onto `main`, moving the user off prod. Right: ask first, suggest `git switch -c hotfix/prod <sha>`.
+Example failure: `shop`, 2026-10-17: user sat on detached HEAD at prod; agent committed a plan doc there, then cherry-picked onto `main`, moving the user off prod. Right: ask first, suggest `git switch -c hotfix/prod <sha>`.
 
 ### Intent Beats Mechanical Rules
 
@@ -104,7 +108,7 @@ Global rules hold cross-repo lessons. Everything else lives in the codebase at t
 Record only what the code cannot say: decisions with their premise (so they can be reopened), trade-offs, and external facts. Delete facts the code already states; verify moved facts against code. Nested `AGENTS.md` files hold decisions, never facts. Write reasons, not instructions. Separate `knowledge` (durable choices/external facts) from `patch` (model workarounds; expire via `/my-learn` probation at model releases; test: would a new senior colleague need to be told?).
 Tell: docs restating names/counts/enums/state machines; nested `AGENTS.md` with facts; moved fact without pointer; imperative without reason; capability patch without model; local rule surviving a sweep.
 
-Example failure: CU, 2026-10: nested instruction files were the most stale — one counted 28 crates where 22 existed and listed a removed crate; others named nonexistent classes and files.
+Example failure: `shop`, 2026-10: nested instruction files were the most stale — one counted 28 crates where 22 existed and listed a removed crate; others named nonexistent classes and files.
 
 ### Name Siblings at the Same Level
 
@@ -118,7 +122,7 @@ Example failure: `:title_duel` added beside `:speed_duel` left the family name s
 Two people editing the same record simultaneously always exists. Guarding one instance (row lock, version column, merge logic) buys nothing noticeable and marks unguarded siblings as bugs, breeding endless machinery. Use plain read-change-write for human-speed edits; guard only process races (late background writes, concurrent unique-key inserts, stale timers).
 Tell: lock/transaction/version check justified by "two tabs/operators/admins"; review finding citing "lost update" between two clicking users.
 
-Example failure: engage `pin_leases`: fresh-eyes flagged two pages dropping edits; agent added `SELECT … FOR UPDATE` around three edit functions. Owner: "Human race conditionals always exist, we are not compensating for that." Right: rebut in commit body, keep read-change-write.
+Example failure: `shop` presenter-screen edits: fresh-eyes flagged two pages dropping edits; agent added `SELECT … FOR UPDATE` around three edit functions. Owner: "Human race conditionals always exist, we are not compensating for that." Right: rebut in commit body, keep read-change-write.
 
 ### Propose Before Changing the OS
 
@@ -132,4 +136,4 @@ Example failure: RFXtrx serial access was agreed as `uucp` group membership; age
 Requiredness and defaults belong at data entry (changeset, form, API, import). Once guaranteed there, runtime assumes presence: no `|| default`, no `nil` branch, no `[]` struct default, no `:if={@x.field}` guard. Fallbacks create an untested second definition, hide broken boundaries, and mislead readers. When making a field mandatory, delete every runtime fallback, enforce struct keys, and fill fixtures/storybooks explicitly.
 Tell: `|| 0`, `|| []`, `if x, do:`, `:if={@item.field}`, or `nil ->` for boundary-validated fields; struct defaults existing only so fixtures compile; "nil = …" docs for non-nil data.
 
-Example failure: `TimelineProgram`: after `AssetPoolItem` made fields required, runtime kept `lyrics_start_at || 0`, `Card` kept `[]` defaults and `| nil`, and six views kept `:if={@card.artist}`. Fix: `@enforce_keys`, delete fallbacks/guards, populate fixtures explicitly.
+Example failure: `shop` schedule view: after the item changeset made fields required, runtime kept `field || 0`, struct kept `[]` defaults and `| nil`, and six views kept `:if={@card.field}`. Fix: `@enforce_keys`, delete fallbacks/guards, populate fixtures explicitly.
