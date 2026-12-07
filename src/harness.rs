@@ -125,10 +125,11 @@ impl Harness {
             // headless denies; the allow list adds the git reads. Settings
             // for this session only, never saved. The prompt goes in only
             // as a stream-json line, which needs stream-json out.
-            // Not read-only yet: an allowed git command with `--output`
+            // Read-only but for one gap: an allowed git command with `--output`
             // writes a file, and agy's rules match command words, so no
             // deny catches `--output` after another argument (brief 65's
-            // trial). An open question of brief 65.
+            // trial). Accepted (owner, 2026-12-07: "one-offs can write
+            // commits"); rejected: no git allow list, no agy one-offs.
             Harness::Agy => {
                 for word in [
                     "--input-format",
