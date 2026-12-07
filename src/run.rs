@@ -180,14 +180,20 @@ fn go(
         .join("board")
         .join("runs")
         .join(board.project().to_string());
-    let out = dir.join(format!("{id}-{}.out", file_stamp()?));
-    let err = out.with_extension("err");
+    let stamp = file_stamp()?;
     let files = fs::create_dir_all(&dir)
-        .and_then(|()| Ok((File::create(&out)?, File::create(&err)?)))
-        .map_err(|source| format!("cannot make {}: {source}", out.display()));
+        .map_err(|source| format!("cannot make {}: {source}", dir.display()))
+        .and_then(|()| {
+            create_output_files(&dir, id, &stamp)
+                .map_err(|source| format!("cannot make run output: {source}"))
+        });
     let program = harness::find(agent.harness.command(), setting.path)
         .ok_or_else(|| format!("{} is not installed", agent.harness.command()));
-    let ended = files.and_then(|(out, err)| {
+    let (out, files) = match files {
+        Ok((out, stdout, stderr)) => (Some(out), Ok((stdout, stderr))),
+        Err(error) => (None, Err(error)),
+    };
+    let ended = files.and_then(|(stdout, stderr)| {
         let program = program?;
         if let Some(run) = known {
             (setting.notes)(format!("run {id}: {run}"));
@@ -195,7 +201,7 @@ fn go(
         let args = agent
             .harness
             .work(&agent.model, agent.effort.as_deref(), work, board.root())?;
-        harness::work(&program, &args, board.cwd(), out, err, &|line| {
+        harness::work(&program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;
             }
@@ -219,7 +225,9 @@ fn go(
             if let Some(error) = copied {
                 (setting.notes)(format!(
                     "note: run {id}: its output not copied whole to {}: {error}",
-                    out.display()
+                    out.as_deref()
+                        .expect("output files were reserved")
+                        .display()
                 ));
             }
             status
@@ -228,13 +236,13 @@ fn go(
             let question = format!("board run: could not start {}: {why}", agent.name);
             let question = Text::new(question.as_bytes()).expect("a question with text");
             board.block(id, &question)?;
-            return Ok((said(id, "blocked", &out), Exit::Ok));
+            return Ok((said(id, "blocked", out.as_deref()), Exit::Ok));
         }
     };
     let file = board.brief(id, "run")?;
     Ok(match file.status() {
-        Ok(Status::Reported) => (said(id, "reported", &out), Exit::Ok),
-        Ok(Status::Blocked) => (said(id, "blocked", &out), Exit::Ok),
+        Ok(Status::Reported) => (said(id, "reported", out.as_deref()), Exit::Ok),
+        Ok(Status::Blocked) => (said(id, "blocked", out.as_deref()), Exit::Ok),
         other => {
             let exit = match status.code() {
                 Some(code) => format!("exit {code}"),
@@ -245,7 +253,7 @@ fn go(
                 said(
                     id,
                     &format!("{word}: the run ended without a report ({exit})"),
-                    &out,
+                    out.as_deref(),
                 ),
                 Exit::Refused,
             )
@@ -253,10 +261,58 @@ fn go(
     })
 }
 
+/// Reserves a unique output pair. The timestamp is readable in the name;
+/// the numeric suffix handles runs that start within the same second. The
+/// exclusive creates also make simultaneous starts choose different names.
+fn create_output_files(
+    dir: &Path,
+    id: BriefId,
+    stamp: &str,
+) -> std::io::Result<(PathBuf, File, File)> {
+    let mut suffix = 0u64;
+    loop {
+        let name = if suffix == 0 {
+            format!("{id}-{stamp}")
+        } else {
+            format!("{id}-{stamp}-{suffix}")
+        };
+        let out = dir.join(format!("{name}.out"));
+        let err = dir.join(format!("{name}.err"));
+        match File::options().write(true).create_new(true).open(&out) {
+            Ok(stdout) => match File::options().write(true).create_new(true).open(&err) {
+                Ok(stderr) => return Ok((out, stdout, stderr)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    fs::remove_file(&out).map_err(|error| at_path(&out, error))?;
+                    suffix = suffix.checked_add(1).ok_or_else(|| {
+                        std::io::Error::other("run output filename suffix exhausted")
+                    })?;
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&out);
+                    return Err(at_path(&err, error));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::other("run output filename suffix exhausted"))?;
+            }
+            Err(error) => return Err(at_path(&out, error)),
+        }
+    }
+}
+
+fn at_path(path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 /// The line `board run` prints: what became of the brief, then the
 /// result file's path.
-fn said(id: BriefId, what: &str, out: &Path) -> String {
-    format!("{id} {what}  {}", out.display())
+fn said(id: BriefId, what: &str, out: Option<&Path>) -> String {
+    match out {
+        Some(out) => format!("{id} {what}  {}", out.display()),
+        None => format!("{id} {what}  (no output file)"),
+    }
 }
 
 /// The start time as a file name takes it: `20261207T105635Z`.
@@ -317,5 +373,23 @@ mod tests {
              for you: do not run \"board next\". Your run id is in the brief's header, so a \
              block question needs no run line. One brief, then stop."
         );
+    }
+
+    #[test]
+    fn output_files_with_the_same_stamp_get_distinct_names() {
+        let dir = std::env::temp_dir().join(format!("board-run-{}", run_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("7-20261207T105635Z.err"), "previous stderr").unwrap();
+        let first = create_output_files(&dir, BriefId::new(7), "20261207T105635Z").unwrap();
+        let second = create_output_files(&dir, BriefId::new(7), "20261207T105635Z").unwrap();
+        assert_eq!(first.0.file_name().unwrap(), "7-20261207T105635Z-1.out");
+        assert_eq!(second.0.file_name().unwrap(), "7-20261207T105635Z-2.out");
+        assert!(!dir.join("7-20261207T105635Z.out").exists());
+        drop((first.1, first.2, second.1, second.2));
+        assert_eq!(
+            fs::read_to_string(dir.join("7-20261207T105635Z.err")).unwrap(),
+            "previous stderr"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

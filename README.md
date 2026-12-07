@@ -162,6 +162,8 @@ $ board run --continue 1 "The answer is in brief 1 under Amendments: continue it
 1 reported  ~/.local/state/board/runs/shop/1-20261207T112010Z.out
 ```
 
+The start time is in each filename; a numeric suffix distinguishes runs started in the same second.
+
 `<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model. Use the double-dash separator before a line that starts with a dash or matches a board option, as in `board run --continue <id> -- "--help"`. Ending `board run` ends its run. `board next` claims a brief without starting a worker.
 
 Use `board run --restart <id>` to start a fresh run of a `started` brief after its previous run has ended. It prefers an installed agent of another supplier, then another agent of the same supplier, then the previous agent, at the brief's tier or above. It replaces the prior assignment before launch and directs the worker to inspect the previous run's work. For a blocked brief, answer with `board amend <id>` first.
