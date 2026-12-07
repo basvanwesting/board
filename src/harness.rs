@@ -54,8 +54,8 @@ impl Harness {
 
     /// The one-off: `prompt` answered on `model`, at `effort`
     /// (`None`: the harness's default, no flag), with its harness-specific
-    /// restrictions. Codex uses a read-only sandbox; agy's accepted write
-    /// gaps are documented in SPEC.md, Commands.
+    /// restrictions. Codex uses a read-only sandbox; agy gets a read-only
+    /// instruction in the prompt as a net against parallel writes.
     pub(crate) fn one_off(self, model: &str, effort: Option<&str>, prompt: &str) -> Call {
         let mut args: Vec<String> = Vec::new();
         let mut arg = |word: &str| args.push(word.to_owned());
@@ -129,20 +129,12 @@ impl Harness {
                     arg(word);
                 }
             }
-            // Brief 78: the Auto flag fell back to Default even in a
-            // trusted checkout.
-            // Brief 64, item 5: `agentMode` empty puts the run in Default
-            // mode, where reads are granted and everything else asks, which
-            // headless denies; the allow list adds the git reads. Settings
-            // for this session only, never saved. The prompt goes in only
-            // as a stream-json line, which needs stream-json out.
-            // Read-only but for two accepted gaps: an allowed git command
-            // with `--output` writes a file because agy's rules cannot deny
-            // that flag after another argument (brief 65), and `write_file`
-            // succeeds under `/tmp` but is denied under home (brief 72).
-            // The owner accepts the `write_file` gap because read-only is a
-            // net against unintended parallel writes, not a security
-            // feature; rejected: no git allow list, no agy one-offs.
+            // Brief 78's trial showed Auto unavailable headless, with agy
+            // falling back by itself. Do not select a mode or configure an
+            // allow list. The prompt line is a net against unintended
+            // parallel writes, not a security feature. Keep the caller's
+            // prompt intact after it. The stream-json line needs
+            // stream-json out.
             Harness::Agy => {
                 for word in [
                     "--input-format",
@@ -158,13 +150,6 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                let allow: Vec<String> = GIT_READS
-                    .iter()
-                    .map(|command| format!("command({command})"))
-                    .collect();
-                let settings = json!({"agentMode": "", "permissions": {"allow": allow}});
-                arg("--settings");
-                arg(&settings.to_string());
             }
         }
         let stdin = match self {
@@ -172,7 +157,7 @@ impl Harness {
             Harness::Agy => {
                 let line = json!({
                     "event": "user",
-                    "message": {"role": "user", "content": prompt},
+                    "message": {"role": "user", "content": format!("{AGY_READ_ONLY_LINE}\n\n{prompt}")},
                 });
                 format!("{line}\n").into_bytes()
             }
@@ -246,6 +231,9 @@ impl Harness {
         self.answer(&output)
     }
 }
+
+/// A prompt-level net against writes colliding with a worker in this checkout.
+const AGY_READ_ONLY_LINE: &str = "This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.";
 
 /// A worker run: started on a prompt, or an ended run continued with one
 /// more line.
@@ -826,7 +814,10 @@ mod tests {
         assert_eq!(text.matches('\n').count(), 1);
         let line: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(line["event"], "user");
-        assert_eq!(line["message"]["content"], prompt);
+        assert_eq!(
+            line["message"]["content"],
+            format!("{AGY_READ_ONLY_LINE}\n\n{prompt}")
+        );
     }
 
     #[test]

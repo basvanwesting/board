@@ -133,7 +133,7 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 ## Agents
 
-A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from. Whether it can write depends on the harness; see SPEC.md, Commands. Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
+A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from. Whether it can write depends on the harness; agy gets a read-only instruction before the prompt as a net against parallel writes. See SPEC.md, Commands. Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
 
 ```text
 # name       harness  model              effort  tier      supplier

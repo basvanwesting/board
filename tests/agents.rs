@@ -248,13 +248,11 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 "gemini-4-hydrogen",
                 "--effort",
                 "low",
-                "--settings",
-                r#"{"agentMode":"","permissions":{"allow":["command(git diff)","command(git log)","command(git show)","command(git status)"]}}"#,
             ]
             .map(str::to_owned)
             .to_vec(),
             concat!(
-                r#"{"event":"user","message":{"content":"Review the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n","role":"user"}}"#,
+                r#"{"event":"user","message":{"content":"This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.\n\nReview the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n","role":"user"}}"#,
                 "\n"
             )
             .to_owned(),
