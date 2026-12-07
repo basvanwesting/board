@@ -31,13 +31,13 @@ The global policy calls for autonomy in routine repo work and enforceable bounda
 
 | Codex process | What is configured or proposed |
 | --- | --- |
-| Interactive planner | Separate launch decision. This session could read board-data but needed approval for writes through the sandbox boundary. Talk `t26` holds the options. |
+| Interactive planner | The owner selects Approve for me in the session when needed. The filed decision in `t26` calls for no dotfiles change. |
 | Worker via `board run` | `src/harness.rs` already passes `codex exec --approve-for-me` on start and resume and enables network access in workspace-write. A proposed rollout to workers would duplicate what the adapter already does. |
 | One-off via `board agent` or `board review` | The Codex adapter runs an ephemeral, read-only `codex exec` without `--approve-for-me`. Fresh reads and diff reviews need code access and a response. |
 
 These are source observations. This session did not run a worker or test an automatic approval. The planner's launch flag does not configure the child processes Board starts. Codex Auto-review handles eligible approval requests while ordinary permitted actions proceed directly. Claude Code Auto classifies most actions, so the modes serve a similar purpose with different review scope.
 
-Codex's published reviewer policy treats `AGENTS.md` as evidence of authorization. The specific Board sync exception helps more than a general preference for fewer prompts. An escalation should name the board item, the intended write and the expected sync. Auto-review still evaluates the proposed action. A narrow local `.rules` allowlist can authorize selected Board command prefixes outside the sandbox without prompts, if the launcher honors that rule layer. The user-level rules directory affects other local sessions too. Adding all of board-data as a writable directory grants broader file access and leaves network permissions to configure separately. Keep the alternatives in `t26` and harness-specific invocation details in the adapter or launcher.
+Codex's published reviewer policy treats `AGENTS.md` as evidence of authorization. The specific Board sync exception helps more than a general preference for fewer prompts. An escalation should name the board item, the intended write and the expected sync. Auto-review still evaluates the proposed action. The owner filed `t26` keeping the existing worker and one-off settings and choosing interactive Auto-review in the session. That decision supersedes the earlier suggestions for a launcher profile or narrow Board command rules. Keep harness-specific arguments in the adapter or launcher.
 
 ## Consolidation priorities
 
