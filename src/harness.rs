@@ -138,9 +138,9 @@ impl Harness {
             // with `--output` writes a file because agy's rules cannot deny
             // that flag after another argument (brief 65), and `write_file`
             // succeeds under `/tmp` but is denied under home (brief 72).
-            // The owner accepts the latter as a net against parallel writes,
-            // not a security feature; rejected: no git allow list, no agy
-            // one-offs.
+            // The owner accepts the `write_file` gap because read-only is a
+            // net against unintended parallel writes, not a security
+            // feature; rejected: no git allow list, no agy one-offs.
             Harness::Agy => {
                 for word in [
                     "--input-format",
