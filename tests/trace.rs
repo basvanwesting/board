@@ -5024,10 +5024,10 @@ fn report(result: Result<(), TestError<Vec<Step>>>) {
 
 // Both property runs below take well over the 5 s the owner set for the
 // plain `cargo test` (2026-12-03), so they are ignored there and run by
-// `--include-ignored`, before a push (CLAUDE.md). Fewer cases
+// `--include-ignored`, before a push (AGENTS.md). Fewer cases
 // instead would read as checked and prove little.
 #[test]
-#[ignore = "slow: runs before a push, see CLAUDE.md"]
+#[ignore = "slow: runs before a push, see AGENTS.md"]
 fn every_trace_keeps_the_invariants() {
     let mut runner = TestRunner::new(config(32));
     report(runner.run(&steps(), |steps| run_trace(&steps).map(drop)));
@@ -5036,7 +5036,7 @@ fn every_trace_keeps_the_invariants() {
 /// A trace that never reaches a mechanism proves nothing about it: a fixed
 /// seed, and every mechanism has to come up.
 #[test]
-#[ignore = "slow: runs before a push, see CLAUDE.md"]
+#[ignore = "slow: runs before a push, see AGENTS.md"]
 fn the_traces_get_deep() {
     let depth = RefCell::new(Depth::default());
     let mut runner = TestRunner::new_with_rng(

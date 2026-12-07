@@ -113,7 +113,7 @@ pub(crate) fn osc52(text: &str) -> Vec<u8> {
 }
 
 /// Standard base64 with padding: a dozen lines, where a crate would be one
-/// more thing to vet at every update (CLAUDE.md).
+/// more thing to vet at every update (AGENTS.md).
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
