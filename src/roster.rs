@@ -312,6 +312,9 @@ impl Roster {
                 .ask(&program, cwd, &agent.model, agent.effort.as_deref(), prompt)
             {
                 Ok(answer) => {
+                    if let Some(note) = answer.note {
+                        notes(format!("note: {}: {note}", agent.name));
+                    }
                     notes(match (fallback, pick) {
                         (
                             true,
@@ -326,7 +329,7 @@ impl Roster {
                         ),
                         _ => format!("answered by {}", agent.name),
                     });
-                    return Ok(answer);
+                    return Ok(answer.text);
                 }
                 Err(failed) => {
                     notes(format!("note: {} failed: {failed}", agent.name));

@@ -128,11 +128,13 @@ impl Harness {
             // headless denies; the allow list adds the git reads. Settings
             // for this session only, never saved. The prompt goes in only
             // as a stream-json line, which needs stream-json out.
-            // Read-only but for one gap: an allowed git command with `--output`
-            // writes a file, and agy's rules match command words, so no
-            // deny catches `--output` after another argument (brief 65's
-            // trial). Accepted (owner, 2026-12-07: "one-offs can write
-            // commits"); rejected: no git allow list, no agy one-offs.
+            // Read-only but for two accepted gaps: an allowed git command
+            // with `--output` writes a file because agy's rules cannot deny
+            // that flag after another argument (brief 65), and `write_file`
+            // succeeds under `/tmp` but is denied under home (brief 72).
+            // The owner accepts the latter as a net against parallel writes,
+            // not a security feature; rejected: no git allow list, no agy
+            // one-offs.
             Harness::Agy => {
                 for word in [
                     "--input-format",
@@ -172,24 +174,28 @@ impl Harness {
 
     /// The answer of a finished one-off, or why there is none.
     ///
-    /// An empty answer is a failure: agy ends a denied turn with an empty
-    /// response and exit 0 (brief 64, item 4), and a caller that took it
-    /// for an answer would report a review that never happened.
-    fn answer(self, output: &Output) -> Result<String, Failed> {
+    /// An empty answer is a failure, including when agy reports a denial
+    /// without having produced anything useful.
+    fn answer(self, output: &Output) -> Result<Answer, Failed> {
         let answer = match self {
             Harness::Claude | Harness::Codex => {
                 if !output.status.success() {
                     return Err(Failed::Exit(exited(output)));
                 }
-                String::from_utf8_lossy(&output.stdout).into_owned()
+                Answer {
+                    text: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    note: None,
+                }
             }
             Harness::Agy => agy_answer(output)?,
         };
-        let answer = answer.trim();
-        if answer.is_empty() {
+        if answer.text.trim().is_empty() {
             return Err(Failed::Empty);
         }
-        Ok(answer.to_owned())
+        Ok(Answer {
+            text: answer.text.trim().to_owned(),
+            note: answer.note,
+        })
     }
 
     /// Runs the one-off with `program` in `cwd`.
@@ -200,7 +206,7 @@ impl Harness {
         model: &str,
         effort: Option<&str>,
         prompt: &str,
-    ) -> Result<String, Failed> {
+    ) -> Result<Answer, Failed> {
         let call = self.one_off(model, effort, prompt);
         #[expect(
             clippy::disallowed_methods,
@@ -212,9 +218,9 @@ impl Harness {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // Kept, not shown: the harness's own noise (a banner, a
-            // transcript, a sign-in warning) is neither the answer nor
-            // `board`'s message. Only a failure quotes its last line.
+            // Usually kept, not shown: harness noise is neither the answer
+            // nor `board`'s message. An agy denial includes its stderr in
+            // the note, even when a partial answer is returned.
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|source| Failed::Start(source.to_string()))?;
@@ -505,6 +511,14 @@ pub(crate) struct Call {
     pub(crate) stdin: Vec<u8>,
 }
 
+/// An answer, with a diagnostic to put on stderr when the harness also
+/// reports a denied action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) text: String,
+    pub(crate) note: Option<String>,
+}
+
 /// Why a one-off gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failed {
@@ -525,13 +539,13 @@ impl fmt::Display for Failed {
             Failed::Start(why) => write!(f, "did not start: {why}"),
             Failed::Exit(why) => f.write_str(why),
             Failed::Empty => f.write_str("an empty answer"),
-            Failed::Denied(actions) => write!(f, "denied {actions}, so no answer"),
+            Failed::Denied(detail) => write!(f, "{detail}, so no answer"),
         }
     }
 }
 
 /// agy's answer: `result.response` of the last line of its stream-json.
-fn agy_answer(output: &Output) -> Result<String, Failed> {
+fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let last = stdout.lines().rev().find(|line| !line.trim().is_empty());
     let result = last
@@ -549,11 +563,78 @@ fn agy_answer(output: &Output) -> Result<String, Failed> {
         .as_array()
         .filter(|denied| !denied.is_empty())
     {
-        let actions: Vec<String> = denied
+        let detail = serde_json::to_string(denied).unwrap_or_else(|_| "[]".to_owned());
+        let message = result["error"].as_str().unwrap_or("");
+        let mut details = vec![format!("denied actions: {detail}")];
+        if !message.is_empty() {
+            details.push(format!("agy error: {}", diagnostic_string(message)));
+        }
+        let denied_actions = denied
             .iter()
-            .map(|action| action["action"].as_str().unwrap_or("?").to_owned())
-            .collect();
-        return Err(Failed::Denied(actions.join(", ")));
+            .filter_map(|action| action["action"].as_str())
+            .collect::<Vec<_>>();
+        let mut matched: Vec<(&str, Option<Value>)> = Vec::new();
+        for name in denied_actions {
+            if !matched.iter().any(|(found, _)| *found == name) {
+                matched.push((name, None));
+            }
+        }
+        // A denial ends agy's turn, so the latest active call for each
+        // denied action name is the call whose arguments matter.
+        for line in stdout.lines().rev() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let step = &event["step_update"];
+            if event["event"] != "step_update"
+                || step["step_type"] != "tool"
+                || step["state"] != "ACTIVE"
+            {
+                continue;
+            }
+            let Some(info) = step["tool_info"].as_object() else {
+                continue;
+            };
+            let Some(name) = info.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some((_, found)) = matched
+                .iter_mut()
+                .find(|(denied, found)| *denied == name && found.is_none())
+            {
+                *found = Some(Value::Object(info.clone()));
+            }
+            if matched.iter().all(|(_, found)| found.is_some()) {
+                break;
+            }
+        }
+        let tool_info: Vec<Value> = matched.into_iter().filter_map(|(_, found)| found).collect();
+        if !tool_info.is_empty() {
+            let tool_info = serde_json::to_string(&tool_info).unwrap_or_else(|_| "[]".to_owned());
+            details.push(format!(
+                "agy matching tool info (latest active call per denied action name): {tool_info}"
+            ));
+        }
+        details.push(format!("agy result status: {}", result["status"]));
+        details.push(format!("process exited with {}", output.status));
+        if !output.stderr.is_empty() {
+            details.push(format!("agy stderr: {}", diagnostic_bytes(&output.stderr)));
+        }
+        let mut note = String::new();
+        for (index, detail) in details.iter().enumerate() {
+            if index > 0 {
+                note.push_str("; ");
+            }
+            append_one_line(&mut note, detail);
+        }
+        let response = result["response"].as_str().unwrap_or_default().to_owned();
+        if response.trim().is_empty() {
+            return Err(Failed::Denied(note));
+        }
+        return Ok(Answer {
+            text: response,
+            note: Some(note),
+        });
     }
     if !output.status.success() || result["status"] != "SUCCESS" {
         let error = result["error"]
@@ -562,7 +643,51 @@ fn agy_answer(output: &Output) -> Result<String, Failed> {
             .unwrap_or_else(|| exited(output));
         return Err(Failed::Exit(error));
     }
-    Ok(result["response"].as_str().unwrap_or_default().to_owned())
+    Ok(Answer {
+        text: result["response"].as_str().unwrap_or_default().to_owned(),
+        note: None,
+    })
+}
+
+fn diagnostic_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"<unavailable>\"".to_owned())
+}
+
+fn diagnostic_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => diagnostic_string(text),
+        Err(_) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut output = String::with_capacity(4 + bytes.len() * 2);
+            output.push_str("hex:");
+            for byte in bytes {
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0xf) as usize] as char);
+            }
+            output
+        }
+    }
+}
+
+/// Keeps harness diagnostics on the board's own stderr line structure.
+fn append_one_line(output: &mut String, text: &str) {
+    for character in text.chars() {
+        if character == '\u{2028}' {
+            output.push_str("\\u2028");
+        } else if character == '\u{2029}' {
+            output.push_str("\\u2029");
+        } else if character.is_control() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let code = character as u32;
+            output.push_str("\\u");
+            output.push(HEX[((code >> 12) & 0xf) as usize] as char);
+            output.push(HEX[((code >> 8) & 0xf) as usize] as char);
+            output.push(HEX[((code >> 4) & 0xf) as usize] as char);
+            output.push(HEX[(code & 0xf) as usize] as char);
+        } else {
+            output.push(character);
+        }
+    }
 }
 
 /// The exit status and the last line the harness said: stdout first, where
@@ -606,6 +731,13 @@ mod tests {
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
         harness.one_off("m1", effort, "p").args
+    }
+
+    #[test]
+    fn invalid_utf8_diagnostics_keep_distinct_bytes() {
+        assert_eq!(diagnostic_bytes(&[0x80]), "hex:80");
+        assert_eq!(diagnostic_bytes(&[0x81]), "hex:81");
+        assert_eq!(diagnostic_bytes(b"valid"), "\"valid\"");
     }
 
     #[test]

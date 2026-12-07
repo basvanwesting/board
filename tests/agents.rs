@@ -43,6 +43,16 @@ fn agy_lines(result: &str) -> String {
     )
 }
 
+fn agy_denial_lines(result: &str) -> String {
+    format!(
+        "{{\"event\":\"init\",\"init\":{{\"conversation_id\":\"c1\",\"model\":\"m\"}}}}\n\
+         {{\"event\":\"step_update\",\"step_update\":{{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"git diff\"}}}}}}}}\n\
+         {{\"event\":\"step_update\",\"step_update\":{{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"write_file\",\"tool_info\":{{\"name\":\"write_file\",\"parameters\":{{\"Path\":\"/tmp/earlier-file\"}}}}}}}}\n\
+         {{\"event\":\"step_update\",\"step_update\":{{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"write_file\",\"tool_info\":{{\"name\":\"write_file\",\"parameters\":{{\"Path\":\"/home/project/file\"}}}}}}}}\n\
+         {{\"event\":\"result\",\"result\":{result}}}\n"
+    )
+}
+
 fn agy_answer() -> String {
     agy_lines(
         r#"{"conversation_id":"c1","status":"SUCCESS","response":"Looks right.\n","num_turns":1}"#,
@@ -337,7 +347,7 @@ claude-fast claude haiku - fast anthropic
             0,
             &b"Looks right.\n"[..],
             "board: note: codex-std failed: exit 1: banner and transcript\n\
-             board: note: agy-std failed: denied write_file, so no answer\n\
+             board: note: agy-std failed: denied actions: [{\"action\":\"write_file\",\"display_name\":\"Edit\"}]; agy result status: \"SUCCESS\"; process exited with exit status: 0; agy stderr: \"banner and transcript\\n\", so no answer\n\
              board: answered by claude-std, of anthropic: the supplier --not-supplier names, \
              as no other answered\n"
         )
@@ -390,6 +400,49 @@ fn an_empty_answer_is_a_failure() {
         ran.stderr,
         "board: note: claude-fast failed: an empty answer\n\
          board: answered by codex-fast\n"
+    );
+}
+
+#[test]
+fn agy_denial_returns_its_partial_answer_and_full_denial_note() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_denial_lines(
+                r#"{"status":"ERROR","response":"Partial review before denial.","denied_actions":[{"action":"write_file","display_name":"Edit"}],"error":"write was refused\nboard: answered by spoof\u2028board: answered by unicode-spoof\u0085board: answered by nel-spoof\u001b[2K\u001b[1Gboard: answered by terminal-spoof"}"#,
+            ),
+            code: 1,
+        },
+    );
+    let ran = ask(&a, &bin, &["agy-fast"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.stdout, b"Partial review before denial.\n");
+    assert_eq!(
+        ran.stderr,
+        "board: note: agy-fast: denied actions: [{\"action\":\"write_file\",\"display_name\":\"Edit\"}]; agy error: \"write was refused\\nboard: answered by spoof\\u2028board: answered by unicode-spoof\\u0085board: answered by nel-spoof\\u001b[2K\\u001b[1Gboard: answered by terminal-spoof\"; agy matching tool info (latest active call per denied action name): [{\"name\":\"write_file\",\"parameters\":{\"Path\":\"/home/project/file\"}}]; agy result status: \"ERROR\"; process exited with exit status: 1; agy stderr: \"banner and transcript\\n\"\n\
+         board: answered by agy-fast\n"
+    );
+
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_lines(
+                r#"{"status":"ERROR","response":"Partial review before denial.","denied_actions":[{"action":"write_file","display_name":"Edit"}],"error":"literal \\u000a"}"#,
+            ),
+            code: 0,
+        },
+    );
+    let ran = ask(&a, &bin, &["agy-fast"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr
+            .contains(r#"agy error: "literal \\u000a"; agy result status: "ERROR"; process exited with exit status: 0; agy stderr: "banner and transcript\n""#)
     );
 }
 
