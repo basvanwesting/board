@@ -26,6 +26,9 @@ const SECTIONS: &str = "# Fix it\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
                         ## Not doable by the worker\nn\n## Worker protocol\nw\n";
 
+const CODEX_RETRY: &str = " If the sandbox refuses a command, request approval and run the command again \
+     through automatic approval review.";
+
 fn prompt(id: u32) -> String {
     format!(
         "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is claimed \
@@ -338,13 +341,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         );
 
         let start = args(&bin, harness);
-        let agy_settings = serde_json::json!({
-            "permissions": {
-                "allow": ["command(*)", &format!("write_file({})", a.data().display())],
-                "deny": ["command(git push)"],
-            }
-        })
-        .to_string();
+        let agy_settings = r#"{"permissions":{"deny":["command(git push)"]}}"#;
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -374,7 +371,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "model_reasoning_effort=low",
                     "--json",
                 ]),
-                vec![prompt(1)],
+                vec![prompt(1) + CODEX_RETRY],
             ]
             .concat(),
             _ => [
@@ -384,8 +381,9 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
+                    "--dangerously-skip-permissions",
                     "--settings",
-                    &agy_settings,
+                    agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
@@ -442,8 +440,9 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
+                    "--dangerously-skip-permissions",
                     "--settings",
-                    &agy_settings,
+                    agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
@@ -748,6 +747,7 @@ fn restart_of_a_brief_claimed_by_next_uses_start_order_and_a_recovery_prompt() {
     );
     let recovery = started.last().unwrap();
     assert_ne!(recovery, &prompt(1));
+    assert!(!recovery.contains(CODEX_RETRY));
     for expected in [
         "git status",
         "git log",
@@ -806,6 +806,8 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         assert_eq!(header(&text, "agent").as_deref(), Some("other"));
         assert_eq!(header(&text, "run"), None);
         fs::remove_file(gate).unwrap();
+        let started = args(&bin, "codex");
+        assert!(started.last().unwrap().ends_with(CODEX_RETRY));
 
         if let Some((run, during)) = during {
             assert_eq!(run, "th-new");

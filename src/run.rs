@@ -15,7 +15,7 @@ use crate::board::Board;
 use crate::brief::{Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
-use crate::harness::{self, Work};
+use crate::harness::{self, Harness, Work};
 use crate::id::BriefId;
 use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster};
@@ -96,7 +96,7 @@ fn start(
     };
     // Launch from the round that reached the remote. Sync can discover
     // that an earlier push landed after retrying the assignment.
-    let (id, assigned, prompt) = match restart {
+    let (id, assigned, mut prompt) = match restart {
         Some(id) => (id, board.restart_run(id, &assign)?, restart_prompt(id)),
         None => match board.claim_run(&assign)? {
             RunClaim::Claimed(id, assigned) => (id, assigned, prompt(id)),
@@ -107,6 +107,15 @@ fn start(
         .roster
         .named(&assigned.agent)
         .expect("agent from this roster");
+    // Automatic approval reviews requests, but doesn't retry commands.
+    // Brief 78 left the board-data lock failure unresolved without this.
+    // All three trials of this prompt in brief 83 retried it and reported.
+    if agent.harness == Harness::Codex {
+        prompt.push_str(
+            " If the sandbox refuses a command, request approval and run the command again \
+             through automatic approval review.",
+        );
+    }
     go(
         board,
         setting,
@@ -200,7 +209,7 @@ fn go(
         }
         let args = agent
             .harness
-            .work(&agent.model, agent.effort.as_deref(), work, board.root())?;
+            .work(&agent.model, agent.effort.as_deref(), work);
         harness::work(&program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;

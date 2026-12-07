@@ -1,8 +1,7 @@
 //! What `board` knows of each agent harness it starts: the command's name,
 //! the arguments of a call, how the prompt goes in and how the answer is
-//! read out. One place per harness, so a new harness, or a new kind of
-//! call (the worker run's start and continue), is added here and nowhere
-//! else.
+//! read out. Keep invocation details in one place per harness. The
+//! instructions `board run` gives a worker are composed in `run.rs`.
 //!
 //! The facts are from trials of each harness's own command line: codex in
 //! brief 63, agy in brief 64, claude in brief 65 (their reports, on the
@@ -278,13 +277,7 @@ impl Harness {
     /// to their default model without them (briefs 63 and 64, item 3), and
     /// claude, which keeps them, takes the same flags, so every harness's
     /// continue is built the same way.
-    pub(crate) fn work(
-        self,
-        model: &str,
-        effort: Option<&str>,
-        work: Work<'_>,
-        board_root: &Path,
-    ) -> Result<Vec<String>, String> {
+    pub(crate) fn work(self, model: &str, effort: Option<&str>, work: Work<'_>) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
         let mut arg = |word: &str| args.push(word.to_owned());
         match self {
@@ -352,12 +345,10 @@ impl Harness {
                 }
             }
             // Brief 82: Auto is unavailable headless on the trial account.
-            // The session grants commands for any project's tools. When the
-            // sandbox blocks Git metadata, HTTPS, or nested review, Agy can
-            // retry the command outside it. Without the board root grant the
-            // sandbox could not see the clone. The deny matches the git push
-            // command prefix in either case. Programs can still push
-            // internally, as board does.
+            // The allow rules required a retry for sandboxed Git, HTTPS and
+            // review without adding automatic approval review.
+            // Brief 83 completed with just the deny rule beside the skip
+            // flag. The rule still refused a direct push on continuation.
             // Brief 64, item 1; `stream-json`, as this brief's trial showed
             // its first line, `init`, carries the conversation id with `-p`
             // too, where `json` has it only in the object at the end.
@@ -377,18 +368,10 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                let root = board_root
-                    .to_str()
-                    .ok_or("agy requires a UTF-8 path to the board-data clone")?;
-                let settings = json!({
-                    "permissions": {
-                        "allow": ["command(*)", &format!("write_file({root})")],
-                        "deny": ["command(git push)"],
-                    }
-                });
                 for word in [
+                    "--dangerously-skip-permissions",
                     "--settings",
-                    &settings.to_string(),
+                    r#"{"permissions":{"deny":["command(git push)"]}}"#,
                     "--output-format",
                     "stream-json",
                 ] {
@@ -396,7 +379,7 @@ impl Harness {
                 }
             }
         }
-        Ok(args)
+        args
     }
 
     /// The run id in the first line of a worker run's output, for a
@@ -800,15 +783,11 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Codex
-                .work("m", None, start, Path::new("/data"))
-                .unwrap(),
+            Harness::Codex.work("m", None, start),
             [&prefix[..], &["-m", "m", "--json", "build"]].concat(),
         );
         assert_eq!(
-            Harness::Codex
-                .work("m", None, resume, Path::new("/data"))
-                .unwrap(),
+            Harness::Codex.work("m", None, resume),
             [
                 &prefix[..],
                 &["resume", "-m", "m", "--json", "run-id", "continue"],
@@ -818,16 +797,15 @@ mod tests {
     }
 
     #[test]
-    fn agy_scopes_session_permissions_to_the_board_root_on_start_and_resume() {
-        let root = Path::new("/data/board \"trial\"");
-        let settings = r#"{"permissions":{"allow":["command(*)","write_file(/data/board \"trial\")"],"deny":["command(git push)"]}}"#;
+    fn agy_skips_permission_prompts_and_denies_direct_push_on_start_and_resume() {
         let suffix = [
             "--model",
             "m",
             "--effort",
             "low",
+            "--dangerously-skip-permissions",
             "--settings",
-            settings,
+            r#"{"permissions":{"deny":["command(git push)"]}}"#,
             "--output-format",
             "stream-json",
         ];
@@ -840,11 +818,11 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), start, root).unwrap(),
+            Harness::Agy.work("m", Some("low"), start),
             [&["-p", "build"][..], &suffix].concat(),
         );
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), resume, root).unwrap(),
+            Harness::Agy.work("m", Some("low"), resume),
             [&["-p", "continue", "--conversation", "run-id"][..], &suffix].concat(),
         );
     }
