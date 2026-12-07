@@ -1,19 +1,19 @@
 //! The roster and the one-offs through the binary: `board agents`, `board
-//! agent`, the roster in lint, and the roster synced between clones.
+//! agent`, `board review`, the roster in lint, and the roster synced between clones.
 //!
 //! The harnesses are fakes: scripts named `claude`, `codex` and `agy` in a
 //! directory that is the whole `PATH`, which record their arguments, stdin
 //! and working directory beside themselves and print what the real ones
-//! print (briefs 63, 64 and 65). The `PATH` holds nothing else, so the
-//! harnesses installed on the machine running the tests never answer.
+//! print (briefs 63, 64 and 65). The `PATH` holds only these fakes and Git
+//! for project lookup, so installed harnesses never answer.
 
 mod common;
 
-use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::{env, fs};
 
 use common::{Machine, Ran, World};
 
@@ -67,6 +67,15 @@ fn quoted(text: &str) -> String {
 fn bin(world: &World) -> PathBuf {
     let bin = world.dir().join("bin");
     fs::create_dir_all(&bin).unwrap();
+    let path = env::var_os("PATH").expect("PATH set");
+    let git = env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| {
+            fs::metadata(git)
+                .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+        })
+        .expect("git installed");
+    std::os::unix::fs::symlink(std::path::absolute(git).unwrap(), bin.join("git")).unwrap();
     bin
 }
 
@@ -366,6 +375,144 @@ claude-fast claude haiku - fast anthropic
     );
 }
 
+#[test]
+fn review_uses_the_builders_roster_tier_and_supplier() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "\
+agy-fast agy gemini - fast google
+codex-std codex gpt - standard openai
+claude-std claude sonnet - standard google
+codex-fast codex gpt-mini - fast openai
+",
+    );
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_answer(),
+            code: 0,
+        },
+    );
+    fake(&bin, "codex", &ANSWER);
+    fake(&bin, "claude", &ANSWER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nworker: fast\nagent: codex-std\n\n# Build\n",
+    );
+    let cwd = a.proj().join("subdir");
+    fs::create_dir(&cwd).unwrap();
+    let first = board(&a, &bin, &cwd, &["review", "1"], PROMPT);
+    assert_eq!(
+        (first.code, first.stdout.as_slice(), first.stderr.as_str()),
+        (
+            0,
+            ANSWER.stdout.as_bytes(),
+            "board: answered by claude-std\n"
+        )
+    );
+    assert_eq!(args(&bin, "agy"), None);
+    assert_eq!(args(&bin, "codex"), None);
+    assert_eq!(stdin(&bin, "claude"), PROMPT);
+    assert_eq!(
+        fs::read_to_string(bin.join("claude.cwd")).unwrap(),
+        format!("{}\n", cwd.display())
+    );
+    fs::remove_file(bin.join("claude.args")).unwrap();
+
+    a.write(
+        "proj/briefs/2-build.md",
+        "id: 2\nstatus: reported\nworker: fast\nagent: agy-fast\n\n# Build\n",
+    );
+    let second = board(&a, &bin, &cwd, &["review", "2"], PROMPT);
+    assert_eq!(
+        (
+            second.code,
+            second.stdout.as_slice(),
+            second.stderr.as_str()
+        ),
+        (
+            0,
+            ANSWER.stdout.as_bytes(),
+            "board: answered by codex-fast\n"
+        )
+    );
+    assert_eq!(args(&bin, "agy"), None);
+    assert_eq!(args(&bin, "claude"), None);
+    assert_eq!(stdin(&bin, "codex"), PROMPT);
+    assert!(!a.data().join(".git/board.lock").exists());
+}
+
+#[test]
+fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "claude-fast claude haiku - fast anthropic\ncodex-fast codex gpt - fast openai\n",
+    );
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+    );
+    let failure = Fake {
+        stdout: "",
+        code: 1,
+    };
+    fake(&bin, "claude", &failure);
+    fake(&bin, "codex", &ANSWER);
+    let review = || board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+    let ran = review();
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            ANSWER.stdout.as_bytes(),
+            "board: note: claude-fast failed: exit 1: banner and transcript\n\
+          board: answered by codex-fast, of openai: review by the builder's own supplier, \
+          a fallback to report as no other answered\n"
+        )
+    );
+    fake(&bin, "codex", &failure);
+    assert_eq!(
+        review().failed(4),
+        "board: note: claude-fast failed: exit 1: banner and transcript\n\
+         board: note: codex-fast failed: exit 1: banner and transcript\n\
+         board: review 1: no agent answered (claude-fast: failed; codex-fast: failed)\n"
+    );
+}
+
+#[test]
+fn review_refuses_a_brief_without_a_builder_in_the_roster() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "codex", &ANSWER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\n\n# Build\n",
+    );
+    a.write(
+        "proj/briefs/2-build.md",
+        "id: 2\nstatus: started\nagent: gone\n\n# Build\n",
+    );
+    let review = |id| board(&a, &bin, &a.proj(), &["review", id], PROMPT);
+    assert_eq!(
+        review("1").failed(1),
+        "board: review 1: its header has no `agent:`; use `board agent` to choose a reviewer\n"
+    );
+    assert_eq!(
+        review("2").failed(1),
+        "board: review 2: agent gone is no longer in the roster\n"
+    );
+    assert_eq!(args(&bin, "codex"), None);
+}
+
 /// An empty answer is no answer, from any harness: agy's denied turn ends
 /// with exit 0 and an empty response.
 #[test]
@@ -518,6 +665,11 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
     let a = world.a();
     let bin = bin(&world);
     fake(&bin, "codex", &ANSWER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+    );
+    let review = || board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     let file = a.data().join("agents.md");
     let missing = format!(
         "board: no roster at {}: one agent per line, \
@@ -529,6 +681,7 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
         missing
     );
     assert_eq!(ask(&a, &bin, &["codex-fast"]).failed(1), missing);
+    assert_eq!(review().failed(1), missing);
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
 
     a.write(
@@ -546,11 +699,12 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
         refused
     );
     assert_eq!(ask(&a, &bin, &["codex-fast"]).failed(1), refused);
+    assert_eq!(review().failed(1), refused);
     assert_eq!(args(&bin, "codex"), None);
     let findings = "agents.md:2: name `codex-fast` is line 1's too; names are unique; \
-                    `board agent` and `board agents` are refused until it is fixed\n\
+                    `board agent`, `board agents` and `board review` are refused until it is fixed\n\
                     agents.md:3: tier `huge` is not fast, standard or deep; \
-                    `board agent` and `board agents` are refused until it is fixed\n";
+                    `board agent`, `board agents` and `board review` are refused until it is fixed\n";
     assert_eq!(a.board(&["lint"]).out(1), findings);
     // Every project's lint, as the roster is every project's.
     assert_eq!(a.board(&["--board", "other", "lint"]).out(1), findings);

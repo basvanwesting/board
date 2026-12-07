@@ -151,6 +151,8 @@ $ git diff | board agent --tier deep --not-supplier anthropic
 
 On stderr it says who answered (`board: answered by agy-deep`) and who was passed over or failed before. Exit 0 with an answer, 4 when no agent answered, 1 for a roster that is missing or has a line `board lint` reports. Both commands need no project: they run anywhere, the board-data clone included. The roster is a board file: edit it by hand and the next write commits it.
 
+From the project's checkout, use `board review <id>` to review a brief built by `board run`. It reads the brief's `agent:` and uses that entry in the current roster to prefer another supplier at the builder's tier or above. Pipe the review prompt to stdin. Stdout carries the answer and stderr names the reviewer, including when the builder's own supplier answered as a fallback. It uses the same exit codes as a one-off. For a brief without `agent:`, pick a reviewer with `board agent <name>`.
+
 The worker runs on the roster too. `board run`, in the project's checkout, claims the next brief as `board next` does and starts its worker on the first installed agent of the tier the brief asks for, or of the next tier above: `board queue <id> --worker deep` (or `board park <id> --worker deep`) sets the tier, and without it a light brief asks for `fast` and any other for `standard`. The run works unattended with full access. The brief's header gets `agent:` with the claim and `run:` with the harness's run id as soon as it is known; `board run` waits for the run to end and prints what became of the brief, with the file its output went to:
 
 ```sh

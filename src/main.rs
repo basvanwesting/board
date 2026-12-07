@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use board::roster::{Pick, Roster, Tier};
+use board::roster::{OneOff, Pick, Roster, Tier};
 use board::run::{Asked, Setting, state_dir};
 use board::talk::TalkStatus;
 use board::{
@@ -246,6 +246,13 @@ enum Command {
         /// (an adversarial review by another supplier)
         #[arg(long, requires = "tier", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
+    },
+    /// Ask for a brief's review in this directory, at the builder's tier
+    /// or above, with other suppliers first. Stdin is the prompt, stdout
+    /// the answer alone, stderr the notes. Writes nothing on the board
+    Review {
+        /// The brief's number, like 128
+        id: BriefId,
     },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
@@ -516,14 +523,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
                 (None, Some(tier)) => Pick::Tier { tier, not_supplier },
                 (None, None) => unreachable!("clap requires one of the two"),
             };
-            let prompt = stdin_bytes()?;
-            let prompt = String::from_utf8(prompt)
-                .map_err(|_| Error::Usage("agent: the prompt on stdin is not UTF-8".to_owned()))?;
-            if prompt.trim().is_empty() {
-                return Err(no_text("agent"));
-            }
-            Run::Agent(pick, prompt)
+            Run::Agent(pick, stdin_prompt("agent")?)
         }
+        Some(Command::Review { id }) => Run::Review(id, stdin_prompt("review")?),
     };
     // A note is written as it comes, before the command goes on: `waiting
     // for lock` has to show while the command waits.
@@ -551,9 +553,14 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Agent(pick, prompt) => {
             let roster = Roster::load(&root)?;
-            let answer = roster.ask(&pick, &prompt, &env.cwd, path.as_deref(), &|note| {
-                complain(&note);
-            })?;
+            let answer = roster.ask(
+                OneOff::Agent,
+                &pick,
+                &prompt,
+                &env.cwd,
+                path.as_deref(),
+                &|note| complain(&note),
+            )?;
             return line(answer);
         }
         _ => {}
@@ -571,6 +578,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
+        Run::Review(id, prompt) => {
+            line(board.review(id, &prompt, path.as_deref(), &|note| complain(&note))?)
+        }
         Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
         Run::Queue(id, closes, after, first, worker) => line(board.queue(
             id,
@@ -701,6 +711,7 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Lint) => writes_nothing("lint"),
         Some(Command::Agents) => writes_nothing("agents"),
         Some(Command::Agent { .. }) => writes_nothing("agent"),
+        Some(Command::Review { .. }) => writes_nothing("review"),
         Some(Command::New {
             item: NewItem::Brief { .. },
         }) => needs_remote("new brief"),
@@ -796,6 +807,7 @@ enum Run {
     Migrate,
     Agents,
     Agent(Pick, String),
+    Review(BriefId, String),
 }
 
 /// `retitle`: what the command line alone rules out is a usage error, before
@@ -924,6 +936,15 @@ fn stdin_body(wanted: bool, what: &str) -> Result<Body, Error> {
 /// command more than once.
 fn stdin_text(what: &str) -> Result<Text, Error> {
     Text::new(&stdin_bytes()?).map_err(|EmptyText| no_text(what))
+}
+
+fn stdin_prompt(what: &str) -> Result<String, Error> {
+    let prompt = String::from_utf8(stdin_bytes()?)
+        .map_err(|_| Error::Usage(format!("{what}: the prompt on stdin is not UTF-8")))?;
+    if prompt.trim().is_empty() {
+        return Err(no_text(what));
+    }
+    Ok(prompt)
 }
 
 fn stdin_bytes() -> Result<Vec<u8>, Error> {
@@ -1441,7 +1462,8 @@ mod docs {
 
     /// The review by another supplier, as the worker calls it, and the
     /// fresh read, as the planner does.
-    const REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
+    const REVIEW: &str = "board review <id>";
+    const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
     const FRESH_READ: &str = "board agent --tier deep --not-supplier <supplier>";
     /// A codex run ends its subagents at its exit (brief 63).
     const WAIT: &str = "Wait for your own subagents before you report";
@@ -1471,7 +1493,7 @@ mod docs {
                 "light template: wait",
             ),
         ] {
-            if !names(template, REVIEW) {
+            if !names(template, REVIEW) || names(template, MANUAL_REVIEW) {
                 missing.push(review);
             }
             if !template.contains(WAIT) {

@@ -141,7 +141,7 @@ impl fmt::Display for Problem {
             ),
             Problem::Roster(problem) => write!(
                 f,
-                "{problem}; `board agent` and `board agents` are refused until it is fixed"
+                "{problem}; `board agent`, `board agents` and `board review` are refused until it is fixed"
             ),
         }
     }

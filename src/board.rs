@@ -1,6 +1,7 @@
 //! One project's board: a method per command.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -19,7 +20,7 @@ use crate::ops::{self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore,
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
-use crate::roster::{self, Tier};
+use crate::roster::{self, OneOff, Pick, Roster, Tier};
 use crate::sync::{self, Fetched, Note};
 use crate::talk::{TalkFile, TalkStatus};
 
@@ -224,6 +225,37 @@ impl Board {
                 .map(|file| file.talk.to_bytes())
                 .map_err(|why| refused(ops::no_talk(talk, why))),
         }
+    }
+
+    pub fn review(
+        &self,
+        id: BriefId,
+        prompt: &str,
+        path: Option<&OsStr>,
+        notes: &dyn Fn(String),
+    ) -> Result<String, Error> {
+        let command = OneOff::Review(id);
+        let refused = |why: String| Error::Refused(format!("{command}: {why}"));
+        let name = self
+            .brief(id, &command.to_string())?
+            .brief
+            .agent()
+            .ok_or_else(|| {
+                refused(
+                    "its header has no `agent:`; use `board agent` to choose a reviewer".to_owned(),
+                )
+            })?;
+        // A claim can promote the worker above the brief's requested tier.
+        // Look up that worker in today's roster so the claim only needs its name.
+        let roster = Roster::load(&self.root)?;
+        let builder = roster
+            .named(&name)
+            .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
+        let pick = Pick::Tier {
+            tier: builder.tier,
+            not_supplier: Some(builder.supplier.clone()),
+        };
+        roster.ask(command, &pick, prompt, &self.cwd, path, notes)
     }
 
     /// The findings of this project, then the roster's, which is every

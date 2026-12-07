@@ -23,6 +23,7 @@ use std::str::FromStr;
 
 use crate::error::Error;
 use crate::harness::{Failed, Harness, find};
+use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
 
@@ -293,6 +294,7 @@ impl Roster {
     /// is the one that answered.
     pub fn ask(
         &self,
+        command: OneOff,
         pick: &Pick,
         prompt: &str,
         cwd: &Path,
@@ -315,19 +317,18 @@ impl Roster {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));
                     }
-                    notes(match (fallback, pick) {
-                        (
-                            true,
-                            Pick::Tier {
-                                not_supplier: Some(supplier),
-                                ..
-                            },
-                        ) => format!(
-                            "answered by {}, of {supplier}: the supplier --not-supplier names, \
+                    notes(match (fallback, command) {
+                        (true, OneOff::Agent) => format!(
+                            "answered by {}, of {}: the supplier --not-supplier names, \
                              as no other answered",
-                            agent.name
+                            agent.name, agent.supplier
                         ),
-                        _ => format!("answered by {}", agent.name),
+                        (true, OneOff::Review(_)) => format!(
+                            "answered by {}, of {}: review by the builder's own supplier, \
+                             a fallback to report as no other answered",
+                            agent.name, agent.supplier
+                        ),
+                        (false, _) => format!("answered by {}", agent.name),
                     });
                     return Ok(answer.text);
                 }
@@ -338,9 +339,25 @@ impl Roster {
             }
         }
         Err(Error::Harness(format!(
-            "agent: no agent answered ({})",
+            "{command}: no agent answered ({})",
             failures.join("; ")
         )))
+    }
+}
+
+/// Which command reports the result of a one-off.
+#[derive(Clone, Copy)]
+pub enum OneOff {
+    Agent,
+    Review(BriefId),
+}
+
+impl fmt::Display for OneOff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Agent => f.write_str("agent"),
+            Self::Review(id) => write!(f, "review {id}"),
+        }
     }
 }
 
