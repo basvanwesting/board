@@ -169,9 +169,14 @@ impl World {
 
     /// A file of the remote's `main`; `None` when it has none.
     pub fn remote_file(&self, file: &str) -> Option<Vec<u8>> {
+        self.remote_file_at("main", file)
+    }
+
+    /// A file of the remote's commit `rev`; `None` when it has none.
+    pub fn remote_file_at(&self, rev: &str, file: &str) -> Option<Vec<u8>> {
         let output = self.git_output(
             &self.remote(),
-            ["cat-file", "blob", &format!("main:{file}")],
+            ["cat-file", "blob", &format!("{rev}:{file}")],
         );
         output.status.success().then_some(output.stdout)
     }

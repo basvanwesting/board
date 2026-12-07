@@ -11,7 +11,7 @@ use std::fmt;
 use crate::after;
 use crate::brief::BadStatus;
 use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
-use crate::project::{FileOf, Project};
+use crate::project::{FileOf, Place, Project};
 use crate::roster::LineProblem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,10 @@ pub enum Problem {
     /// An `.md` file below `briefs/`, `chores/`, `backlog/` or `talks/` that is not
     /// named as the board names its files.
     Misnamed,
+    /// An open brief's `worker:` that is no tier, as `Brief::worker` says
+    /// it: `run` refuses the claim while that brief is first in the queue,
+    /// so a typo by hand is said at the next write, not at the next run.
+    Worker(String),
     /// The local version of a brief, item, talk or the roster that lost to
     /// the remote's in a merge.
     LocalCopy(FileOf),
@@ -123,6 +127,10 @@ impl fmt::Display for Problem {
                 found.escape_debug()
             ),
             Problem::Wait(why) => write!(f, "after: {why}"),
+            Problem::Worker(why) => write!(
+                f,
+                "{why}; `board run` refuses the queue while this brief is first in it"
+            ),
             Problem::Misnamed => f.write_str(
                 "not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, \
                  chores/c<id>.md, backlog/b<id>.md, talks/[done/]t<id>.md), so it is not synced",
@@ -268,6 +276,11 @@ fn briefs(project: &Project, findings: &mut Vec<Finding>) {
         }
         if let Some(problem) = wait(project, ItemId::Brief(number), file.brief.get(after::KEY)) {
             finding(problem);
+        }
+        if file.place != Place::Done
+            && let Err(why) = file.brief.worker()
+        {
+            finding(Problem::Worker(why));
         }
         // A brief without an `id:` line is fine: the file name has the
         // number, and an archived brief has no header at all.

@@ -266,6 +266,27 @@ impl Roster {
         }
     }
 
+    /// The agent of a worker run (`board run`): the first entry in file
+    /// order, installed, of `tier`, else of the next tier above. Never one
+    /// below: a brief asks for at least that tier (planner, talk t17). No
+    /// second try once it is picked: a run is not a one-off, and an agent
+    /// that fails mid-run has the brief in some state only the board tells.
+    pub fn worker(&self, tier: Tier, path: Option<&OsStr>) -> Option<&Agent> {
+        Tier::ALL
+            .into_iter()
+            .filter(|above| *above >= tier)
+            .find_map(|tier| {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.tier == tier && agent.installed(path))
+            })
+    }
+
+    /// The entry with this name.
+    pub fn named(&self, name: &str) -> Option<&Agent> {
+        self.agents.iter().find(|agent| agent.name == name)
+    }
+
     /// Asks `prompt` of the first entry of [`Roster::order`] that answers,
     /// in `cwd`. `find` says where a harness's command is, `None` when it is
     /// not installed. Each entry passed over or failed is a note, and so

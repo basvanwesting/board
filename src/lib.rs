@@ -19,6 +19,7 @@ mod ops;
 pub mod project;
 mod raw;
 pub mod roster;
+pub mod run;
 mod sync;
 pub mod talk;
 pub mod tui;

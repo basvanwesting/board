@@ -19,7 +19,7 @@ use crate::ops::{self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore,
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
-use crate::roster;
+use crate::roster::{self, Tier};
 use crate::sync::{self, Fetched, Note};
 use crate::talk::{TalkFile, TalkStatus};
 
@@ -411,13 +411,14 @@ impl Board {
         id: BriefId,
         closes: Option<&[BacklogId]>,
         after: Option<ItemId>,
+        worker: Option<Tier>,
     ) -> Result<String, Error> {
         let now = now()?;
         self.local_first("park", &|tx| {
             if let Some(target) = after {
                 tx.require_given(&format!("park {id}"), target)?;
             }
-            let parked = ops::park(&mut tx.project, id, closes, after, now)?;
+            let parked = ops::park(&mut tx.project, id, closes, after, worker, now)?;
             Ok((parked.clone(), parked))
         })
     }
@@ -469,6 +470,52 @@ impl Board {
             Claim::Claimed(_, path) => Next::Claimed(self.path(&path)),
             other => Next::Nothing(other.to_string()),
         })
+    }
+
+    /// `board run`'s claim ([`ops::claim_run`]): `next`'s, with the agent
+    /// `assign` picks for the brief's tier written in the same commit.
+    pub(crate) fn claim_run(
+        &self,
+        assign: &dyn Fn(Tier) -> Result<ops::Assigned, String>,
+    ) -> Result<RunClaim, Error> {
+        let now = now()?;
+        let claim = self.refereed("run", &|tx| {
+            tx.require_remote()?;
+            let claim = ops::claim_run(&mut tx.project, now, assign)?;
+            let subject = match &claim {
+                Claim::Claimed(..) => claim.to_string(),
+                Claim::Empty | Claim::Waiting(..) => String::new(),
+            };
+            Ok((claim, subject))
+        })?;
+        Ok(match claim {
+            Claim::Claimed(number, path) => RunClaim::Claimed(number, self.path(&path)),
+            other => RunClaim::Nothing(other.to_string()),
+        })
+    }
+
+    /// Writes the harness's run id into the brief `board run` started.
+    pub(crate) fn set_run(&self, id: BriefId, run: &str) -> Result<(), Error> {
+        self.local_first("run", &|tx| {
+            let said = ops::set_run(&mut tx.project, id, run)?;
+            Ok(((), said))
+        })
+    }
+
+    /// The brief with this number, as its file and place hold it now;
+    /// `what` names the command in a refusal.
+    pub(crate) fn brief(&self, id: BriefId, what: &str) -> Result<BriefFile, Error> {
+        self.load()?
+            .find_brief(id)
+            .cloned()
+            .map_err(|why| Error::Refused(format!("{what}: {}", ops::no_brief(id, why))))
+    }
+
+    /// Where the command runs, and so where a run builds: the project's
+    /// checkout, or with `--board` whatever directory that is (SPEC, `board
+    /// run`).
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     /// Blocks a started brief on a question, which goes under
@@ -768,6 +815,15 @@ pub enum Next {
     Claimed(PathBuf),
     /// Nothing claimed, as said: `queue empty`, or `queue empty, 2 waiting
     /// on c9` when the queued briefs all wait.
+    Nothing(String),
+}
+
+/// What `board run`'s claim did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunClaim {
+    /// The brief it claimed, and its path.
+    Claimed(BriefId, PathBuf),
+    /// Nothing claimed, as `next` says it.
     Nothing(String),
 }
 

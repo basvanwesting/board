@@ -15,11 +15,14 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -229,6 +232,267 @@ impl Harness {
         self.answer(&output)
     }
 }
+
+/// A worker run: started on a prompt, or an ended run continued with one
+/// more line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work<'a> {
+    /// `run` is the run id `board` picks, for the harness that takes one
+    /// ([`Harness::picks_run_id`]); `None` for the others.
+    Start {
+        prompt: &'a str,
+        run: Option<&'a str>,
+    },
+    Continue {
+        run: &'a str,
+        line: &'a str,
+    },
+}
+
+impl Harness {
+    /// Whether `board` picks the run's id and hands it to the harness at
+    /// the start (claude, `--session-id`), rather than reading the one the
+    /// harness makes from the first line of its output (codex and agy:
+    /// briefs 63 and 64, item 2, no flag sets it).
+    pub fn picks_run_id(self) -> bool {
+        matches!(self, Harness::Claude)
+    }
+
+    /// The arguments of a worker run, unattended with full access (owner,
+    /// 2026-12-07, talk t17: "full access, otherwise thay cannot fullfill
+    /// all roles"), on `model` at `effort` (`None`: no flag), its output
+    /// a line of JSON per event where the harness has that, so the run id
+    /// is in the first line.
+    ///
+    /// A continue repeats the model and the effort: codex and agy fall back
+    /// to their default model without them (briefs 63 and 64, item 3), and
+    /// claude, which keeps them, takes the same flags, so every harness's
+    /// continue is built the same way.
+    pub(crate) fn work(self, model: &str, effort: Option<&str>, work: Work<'_>) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        let mut arg = |word: &str| args.push(word.to_owned());
+        match self {
+            // `my-run`'s Worker call (skill/my-run.SKILL.md): auto mode, a
+            // JSON result, the session id ours.
+            Harness::Claude => {
+                arg("-p");
+                if let Work::Continue { run, .. } = work {
+                    arg("--resume");
+                    arg(run);
+                }
+                arg("--model");
+                arg(model);
+                if let Some(effort) = effort {
+                    arg("--effort");
+                    arg(effort);
+                }
+                for word in ["--permission-mode", "auto", "--output-format", "json"] {
+                    arg(word);
+                }
+                match work {
+                    Work::Start { prompt, run } => {
+                        if let Some(run) = run {
+                            arg("--session-id");
+                            arg(run);
+                        }
+                        arg(prompt);
+                    }
+                    Work::Continue { line, .. } => arg(line),
+                }
+            }
+            // Brief 63: the bypass flag, as `-s danger-full-access` alone
+            // leaves approvals on request, which exec rejects (item 1);
+            // `--json`, whose first line is `thread.started` (item 2).
+            // The flags before the positionals of `resume`.
+            Harness::Codex => {
+                arg("exec");
+                if let Work::Continue { .. } = work {
+                    arg("resume");
+                }
+                arg("-m");
+                arg(model);
+                if let Some(effort) = effort {
+                    arg("-c");
+                    arg(&format!("model_reasoning_effort={effort}"));
+                }
+                arg("--dangerously-bypass-approvals-and-sandbox");
+                arg("--json");
+                match work {
+                    Work::Start { prompt, .. } => arg(prompt),
+                    Work::Continue { run, line } => {
+                        arg(run);
+                        arg(line);
+                    }
+                }
+            }
+            // Brief 64, item 1; `stream-json`, as this brief's trial showed
+            // its first line, `init`, carries the conversation id with `-p`
+            // too, where `json` has it only in the object at the end.
+            Harness::Agy => {
+                arg("-p");
+                match work {
+                    Work::Start { prompt, .. } => arg(prompt),
+                    Work::Continue { run, line } => {
+                        arg(line);
+                        arg("--conversation");
+                        arg(run);
+                    }
+                }
+                arg("--model");
+                arg(model);
+                if let Some(effort) = effort {
+                    arg("--effort");
+                    arg(effort);
+                }
+                for word in [
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                ] {
+                    arg(word);
+                }
+            }
+        }
+        args
+    }
+
+    /// The run id in the first line of a worker run's output, for a
+    /// harness whose id `board` does not pick.
+    pub(crate) fn run_id(self, first_line: &[u8]) -> Option<String> {
+        let line: Value = serde_json::from_slice(first_line).ok()?;
+        let id = match self {
+            Harness::Claude => return None,
+            Harness::Codex if line["type"] == "thread.started" => &line["thread_id"],
+            Harness::Agy if line["event"] == "init" => &line["conversation_id"],
+            Harness::Codex | Harness::Agy => return None,
+        };
+        id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    }
+}
+
+/// Runs `program` with `args` in `cwd` to its end, its stdin empty, its
+/// stdout copied to `out` and its stderr to `err`; `first_line` gets the
+/// first line of its stdout while it still runs (or what it printed
+/// before it ended without one). Gives how it ended, with why its output
+/// was not copied whole if it was not, or why it did not start.
+///
+/// The harness ends with `board`, however `board` ends (a session stops a
+/// run by ending `board run`): it is started by a shell that holds the
+/// read end of a pipe whose only write end is `board`'s. When `board`
+/// ends, by a signal it cannot catch too, the kernel closes that end, the
+/// shell's read returns, and it ends the harness. The same on Linux and
+/// macOS with nothing but `/bin/sh`. Rejected: Linux's parent-death signal
+/// (not on macOS), a signal handler in `board` (none for SIGKILL), and a
+/// process group (a session may end the one process alone).
+pub(crate) fn work(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    mut out: File,
+    err: File,
+    first_line: &dyn Fn(&[u8]),
+) -> Result<(ExitStatus, Option<io::Error>), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a harness, never git: see the module"
+    )]
+    let mut command = Command::new("/bin/sh");
+    let mut child = command
+        .arg("-c")
+        .arg(WATCH)
+        .arg("sh")
+        .arg(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(err)
+        .spawn()
+        .map_err(|source| source.to_string())?;
+    // Held, never written, until the shell has ended: its close is the
+    // signal.
+    let watch = child.stdin.take().expect("stdin was piped");
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let (send, events) = mpsc::channel::<Event>();
+    // The copy on a thread, so the output keeps going to its file while
+    // the first line's caller writes the board, which may wait on the
+    // remote; the wait on another, so the run's end is seen even while a
+    // process the harness left behind still holds its stdout open.
+    let copier = send.clone();
+    thread::spawn(move || {
+        let copied = (|| -> io::Result<()> {
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line)?;
+            out.write_all(&line)?;
+            let _ = copier.send(Event::First(line));
+            io::copy(&mut reader, &mut out)?;
+            out.flush()
+        })();
+        let _ = copier.send(Event::Copied(copied));
+    });
+    thread::spawn(move || {
+        let _ = send.send(Event::Ended(child.wait()));
+    });
+    let mut status = None;
+    let mut copied = None;
+    while status.is_none() || copied.is_none() {
+        // Once the run has ended, the rest of its output gets a grace:
+        // elapsed time is the subject here, as nothing announces that a
+        // process the harness left will never close the pipe.
+        let event = match status {
+            None => events.recv().expect("the waiter sends the end"),
+            Some(_) => match events.recv_timeout(GRACE) {
+                Ok(event) => event,
+                Err(_) => {
+                    copied = Some(Err(io::Error::other(
+                        "a process the harness left still holds its output open",
+                    )));
+                    break;
+                }
+            },
+        };
+        match event {
+            Event::First(line) => first_line(line.trim_ascii_end()),
+            Event::Ended(ended) => status = Some(ended.map_err(|source| source.to_string())),
+            Event::Copied(result) => copied = Some(result),
+        }
+    }
+    drop(watch);
+    let status = status.expect("the loop ends after the end")?;
+    Ok((status, copied.and_then(Result::err)))
+}
+
+/// How long the rest of a run's output is waited for once the run ended.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// What the threads of [`work`] say.
+enum Event {
+    /// The first line of the harness's stdout, or what it printed before
+    /// it ended without one.
+    First(Vec<u8>),
+    /// The shell, and so the harness, ended.
+    Ended(io::Result<ExitStatus>),
+    /// The output is copied whole, or why not.
+    Copied(io::Result<()>),
+}
+
+/// The shell that starts a worker run: the harness in the background with
+/// an empty stdin, a watcher that ends it when the pipe on the shell's
+/// stdin closes, and the harness's exit status as the shell's. The watcher
+/// gets the pipe as fd 3, as a background command's stdin is `/dev/null`;
+/// the harness does not get it.
+const WATCH: &str = r#"exec 3<&0
+"$@" </dev/null 3<&- &
+harness=$!
+{ read -r _ <&3; kill -TERM "$harness" 2>/dev/null; } &
+watcher=$!
+exec 3<&-
+wait "$harness"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"#;
 
 /// The git commands a one-off may run: what a review or an exploration of
 /// a change reads.

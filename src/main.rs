@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use board::roster::{Pick, Roster, Tier};
+use board::run::{Asked, Setting, state_dir};
 use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
@@ -64,7 +65,7 @@ enum Command {
         id: Option<BriefId>,
         /// Every parked brief of the project, in one commit; no id and no
         /// other flag
-        #[arg(long, conflicts_with_all = ["id", "closes", "after", "first"])]
+        #[arg(long, conflicts_with_all = ["id", "closes", "after", "first", "worker"])]
         parked: bool,
         /// The backlog items the brief resolves, deleted when it is filed
         #[arg(long, value_name = "IDS", value_delimiter = ',')]
@@ -77,6 +78,10 @@ enum Command {
         /// queued already, alone. The latest --first wins
         #[arg(long)]
         first: bool,
+        /// The tier of agent `board run` starts it on: fast, standard or
+        /// deep. Without it fast for a light brief, else standard
+        #[arg(long, value_name = "TIER")]
+        worker: Option<Tier>,
     },
     /// Park a written draft in briefs/parked/ until the owner's word queues
     /// it (`queue <id>`, or `queue --parked` for all)
@@ -89,11 +94,28 @@ enum Command {
         /// What it waits on, as for `queue`
         #[arg(long, value_name = "ID")]
         after: Option<ItemId>,
+        /// The tier of agent it asks for, as for `queue`
+        #[arg(long, value_name = "TIER")]
+        worker: Option<Tier>,
     },
     /// Claim the first queued brief that waits on nothing; prints its path,
     /// or `queue empty` (with what the queued briefs wait on, if any).
     /// Refused while a brief is started or blocked: one run at a time
     Next,
+    /// Claim as `next` does and start the brief's worker on the first
+    /// installed agent of the roster of the tier it asks for, or above; wait
+    /// for the run to end, then print `<id> reported`, `<id> blocked` or
+    /// `<id> started: the run ended without a report (exit <n>)`, and the
+    /// file the run's output went to. The run ends with this command
+    Run {
+        /// Continue the run of this started brief (its `agent:` and `run:`)
+        /// with LINE, in place of a claim
+        #[arg(long = "continue", value_name = "ID", requires = "line")]
+        resume: Option<BriefId>,
+        /// With --continue: the line the run is continued with
+        #[arg(requires = "resume")]
+        line: Option<String>,
+    },
     /// Stop on a started brief with a question, put under ## Questions
     Block {
         /// Like 128
@@ -407,10 +429,25 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             closes,
             after,
             first,
+            worker,
             ..
-        }) => Run::Queue(id, closes, after, first),
-        Some(Command::Park { id, closes, after }) => Run::Park(id, closes, after),
+        }) => Run::Queue(id, closes, after, first, worker),
+        Some(Command::Park {
+            id,
+            closes,
+            after,
+            worker,
+        }) => Run::Park(id, closes, after, worker),
         Some(Command::Next) => Run::Next,
+        Some(Command::Run { resume, line }) => match (resume, line) {
+            (None, _) => Run::Worker(None),
+            (Some(id), Some(line)) if !line.trim().is_empty() => Run::Worker(Some((id, line))),
+            (Some(id), _) => {
+                return Err(Error::Usage(format!(
+                    "run --continue {id}: the line is empty; it is what the run is continued with"
+                )));
+            }
+        },
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
@@ -497,6 +534,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
     // nothing they read.
     let root = env.cwd.join(&env.root);
     let path = std::env::var_os("PATH");
+    let state = state_dir(&env.home);
     match command {
         Run::Agents => {
             let roster = Roster::load(&root)?;
@@ -533,16 +571,34 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
         Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
-        Run::Queue(id, closes, after, first) => line(board.queue(
+        Run::Queue(id, closes, after, first, worker) => line(board.queue(
             id,
             Queueing {
                 closes: closes.as_deref(),
                 after,
                 first,
+                worker,
             },
         )?),
         Run::QueueParked => line(board.queue_parked()?),
-        Run::Park(id, closes, after) => line(board.park(id, closes.as_deref(), after)?),
+        Run::Park(id, closes, after, worker) => {
+            line(board.park(id, closes.as_deref(), after, worker)?)
+        }
+        Run::Worker(resume) => {
+            let roster = Roster::load(&root)?;
+            let setting = Setting {
+                roster: &roster,
+                path: path.as_deref(),
+                state: &state,
+                notes: &|note| complain(&note),
+            };
+            let asked = match &resume {
+                None => Asked::Next,
+                Some((id, line)) => Asked::Continue { id: *id, line },
+            };
+            let (said, exit) = board::run::run(&board, &setting, asked)?;
+            Ok((format!("{said}\n").into_bytes(), exit))
+        }
         Run::Next => match board.next()? {
             Next::Claimed(path) => Ok((path_line(&path), Exit::Ok)),
             Next::Nothing(said) => line(said),
@@ -657,6 +713,8 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
             item: AddItem::Talk { .. },
         }) => needs_remote("add talk"),
         Some(Command::Next) => needs_remote("next"),
+        Some(Command::Run { resume: None, .. }) => needs_remote("run"),
+        Some(Command::Run { .. }) => hands_off("run --continue"),
         Some(Command::Sync) => Err(Error::Usage(
             "sync --local: sync is the command that publishes what --local left on the clone; \
              run it without --local"
@@ -699,10 +757,23 @@ enum Run {
     Show(ItemId),
     Lint,
     NewBrief(Slug, bool),
-    Queue(BriefId, Option<Vec<BacklogId>>, Option<ItemId>, bool),
+    Queue(
+        BriefId,
+        Option<Vec<BacklogId>>,
+        Option<ItemId>,
+        bool,
+        Option<Tier>,
+    ),
     QueueParked,
-    Park(BriefId, Option<Vec<BacklogId>>, Option<ItemId>),
+    Park(
+        BriefId,
+        Option<Vec<BacklogId>>,
+        Option<ItemId>,
+        Option<Tier>,
+    ),
     Next,
+    /// `None`: claim; else continue that brief's run with the line.
+    Worker(Option<(BriefId, String)>),
     Block(BriefId, Text),
     Amend(BriefId, Text),
     AmendItem(ListId, Body, bool),
@@ -1098,6 +1169,7 @@ mod docs {
             "<name>" => vec!["shop"],
             "<tier>" => vec!["fast", "standard", "deep"],
             "<supplier>" => vec!["openai"],
+            "<line>" => vec!["The answer is in brief 128 under Amendments."],
             placeholder if placeholder.starts_with('<') && placeholder.ends_with('>') => {
                 panic!("no sample value for {placeholder}: add one here")
             }
@@ -1321,8 +1393,8 @@ mod docs {
     fn a_misnamed_command_in_the_readme_fails_the_check() {
         for (from, to, wrong) in [
             (
-                "`board next`, `board amend <id>`",
-                "`board nxt`, `board amend <id>`",
+                "`board next`, `board run`, `board amend <id>`",
+                "`board nxt`, `board run`, `board amend <id>`",
                 "board nxt",
             ),
             (

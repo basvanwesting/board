@@ -18,6 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::doc::{Doc, EntryText, Section, Text};
 use crate::id::{BacklogId, BriefId, ItemId, ListKind};
+use crate::roster::Tier;
+
+/// The header keys of a brief's run: the tier it asks for, and the agent
+/// and the harness's run id `board run` writes.
+const WORKER: &str = "worker";
+const AGENT: &str = "agent";
+const RUN: &str = "run";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
@@ -341,6 +348,58 @@ impl Brief {
         self.get("light") == Some(b"true")
     }
 
+    /// The tier of agent the brief asks for (`worker:`, written by `queue`
+    /// and `park` with `--worker`); without the key `fast` for a light
+    /// brief and `standard` for any other (owner, 2026-12-07, talk t17:
+    /// "the goal for light was fast as that is achievable for simple
+    /// changes"). A value that is no tier is an error, not the default: a
+    /// typo would hand a deep brief to a fast model without a word.
+    pub fn worker(&self) -> Result<Tier, String> {
+        match self.get(WORKER) {
+            None if self.light() => Ok(Tier::Fast),
+            None => Ok(Tier::Standard),
+            Some(value) => String::from_utf8_lossy(value)
+                .parse()
+                .map_err(|why| format!("worker: {why}")),
+        }
+    }
+
+    /// Writes `worker: <tier>`, after `light` where the header has it,
+    /// else after `base`: beside the other mark of what the brief asks of
+    /// its run.
+    pub(crate) fn set_worker(&mut self, tier: Tier) {
+        self.doc
+            .header
+            .set_after(WORKER, tier.word(), &["id", "status", "base", "light"]);
+    }
+
+    /// The agent of the roster that runs it (`agent:`), written by `board
+    /// run` in its claim.
+    pub fn agent(&self) -> Option<String> {
+        self.text(AGENT)
+    }
+
+    /// The harness's id of its run (`run:`), by which `board run
+    /// --continue` continues it.
+    pub fn run(&self) -> Option<String> {
+        self.text(RUN)
+    }
+
+    pub(crate) fn set_agent(&mut self, name: &str) {
+        self.set(AGENT, name);
+    }
+
+    pub(crate) fn set_run(&mut self, id: &str) {
+        self.set(RUN, id);
+    }
+
+    /// A header value as text; an empty one is none.
+    fn text(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .filter(|value| !value.is_empty())
+    }
+
     /// Never fails: a file without header lines (an archived brief placed by
     /// hand) is all body.
     pub fn parse(bytes: &[u8]) -> Brief {
@@ -377,7 +436,7 @@ impl Brief {
             Some(target) => self.doc.header.set_after(
                 crate::after::KEY,
                 &target.to_string(),
-                &["id", "status", "base", "light", "closes"],
+                &["id", "status", "base", "light", WORKER, "closes"],
             ),
             None => self.doc.header.remove(crate::after::KEY),
         }
@@ -389,7 +448,15 @@ impl Brief {
         self.doc.header.set_after(
             crate::project::FIRST,
             &counter.to_string(),
-            &["id", "status", "base", "light", "closes", crate::after::KEY],
+            &[
+                "id",
+                "status",
+                "base",
+                "light",
+                WORKER,
+                "closes",
+                crate::after::KEY,
+            ],
         );
     }
 
@@ -958,6 +1025,41 @@ mod tests {
         for other in ["light:\n", "light: yes\n", "light: false\n", "id: 1\n"] {
             assert!(!Brief::parse(other.as_bytes()).light(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_tier_a_brief_asks_for_is_its_worker_key_else_by_its_light_mark() {
+        let created = stamp("2026-11-20T16:31:07Z");
+        let plain = Brief::new(BriefId::new(1), "86743aa8", created, false);
+        let mut light = Brief::new(BriefId::new(2), "86743aa8", created, true);
+        assert_eq!(plain.worker(), Ok(Tier::Standard));
+        assert_eq!(light.worker(), Ok(Tier::Fast));
+        light.set_worker(Tier::Deep);
+        light.set_after(Some("c9".parse().unwrap()));
+        assert_eq!(light.worker(), Ok(Tier::Deep));
+        assert_eq!(
+            utf8(&light.to_bytes()),
+            "id: 2\nstatus: draft\nbase: 86743aa8\nlight: true\nworker: deep\nafter: c9\n\
+             created: 2026-11-20T16:31:07Z\n\n"
+        );
+        // Without the light mark it follows `base`.
+        let mut plain = plain;
+        plain.set_worker(Tier::Fast);
+        assert!(
+            utf8(&plain.to_bytes())
+                .starts_with("id: 1\nstatus: draft\nbase: 86743aa8\nworker: fast\n")
+        );
+        assert_eq!(
+            Brief::parse(b"id: 3\nworker: quick\n").worker(),
+            Err("worker: `quick` is no tier: fast, standard or deep".to_owned())
+        );
+        // `agent:` and `run:` go at the end of the header; an empty value is none.
+        plain.set_agent("codex-std");
+        plain.set_run("t-1");
+        assert_eq!(plain.agent().as_deref(), Some("codex-std"));
+        assert_eq!(plain.run().as_deref(), Some("t-1"));
+        assert!(utf8(&plain.to_bytes()).ends_with("agent: codex-std\nrun: t-1\n\n"));
+        assert_eq!(Brief::parse(b"id: 3\nrun:\n").run(), None);
     }
 
     #[test]

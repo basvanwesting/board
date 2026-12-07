@@ -16,6 +16,7 @@ use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom,
 use crate::item::{self, Body, Item};
 use crate::list::{FindError, Line};
 use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
+use crate::roster::Tier;
 use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
 
 /// The sections a brief needs text in before it is queued: what the worker
@@ -62,6 +63,8 @@ pub struct Queueing<'a> {
     pub after: Option<ItemId>,
     /// Put it first in the queue (`--first`).
     pub first: bool,
+    /// The tier of agent it asks for (`--worker`).
+    pub worker: Option<Tier>,
 }
 
 /// Queues a draft whose required sections hold text, writing the backlog
@@ -81,6 +84,7 @@ pub(crate) fn queue(
         closes,
         after,
         first,
+        worker,
     } = asked;
     let refused = |why: String| Error::Refused(format!("queue {number}: {why}"));
     let file = project
@@ -89,10 +93,10 @@ pub(crate) fn queue(
     match file.status() {
         Ok(Status::Draft) => {}
         Ok(Status::Queued) if first => {
-            if closes.is_some() || after.is_some() {
+            if closes.is_some() || after.is_some() || worker.is_some() {
                 return Err(refused(
-                    "it is queued, so --first stands alone: its --closes was fixed when it was \
-                     queued, and `board after` changes what it waits on"
+                    "it is queued, so --first stands alone: its --closes and --worker were fixed \
+                     when it was queued, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
@@ -124,10 +128,10 @@ pub(crate) fn queue(
             )));
         }
         Ok(Status::Parked) => {
-            if closes.is_some() || after.is_some() {
+            if closes.is_some() || after.is_some() || worker.is_some() {
                 return Err(refused(
-                    "it is parked: its --closes and --after were set at `park`, and `board \
-                     after` changes what it waits on"
+                    "it is parked: its --closes, --after and --worker were set at `park`, and \
+                     `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
@@ -162,6 +166,9 @@ pub(crate) fn queue(
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
+    if let Some(tier) = worker {
+        file.brief.set_worker(tier);
+    }
     if let Some(closes) = &closes {
         file.brief.set_closes(closes);
     }
@@ -240,6 +247,7 @@ pub(crate) fn park(
     number: BriefId,
     closes: Option<&[BacklogId]>,
     after: Option<ItemId>,
+    worker: Option<Tier>,
     now: Stamp,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("park {number}: {why}"));
@@ -255,6 +263,9 @@ pub(crate) fn park(
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
+    if let Some(tier) = worker {
+        file.brief.set_worker(tier);
+    }
     if let Some(closes) = &closes {
         file.brief.set_closes(closes);
     }
@@ -363,7 +374,12 @@ impl fmt::Display for Claim {
 /// A refusal, not a third answer beside `queue empty`: a run that reads
 /// a line on stdout with exit 0 could take it for a claim.
 pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
-    let refused = |why: String| Error::Refused(format!("next: {why}"));
+    claim(project, now, "next")
+}
+
+/// [`next`], its refusals said as `what`'s.
+fn claim(project: &mut Project, now: Stamp, what: &str) -> Result<Claim, Error> {
+    let refused = |why: String| Error::Refused(format!("{what}: {why}"));
     if let Some((number, status)) = project
         .briefs()
         .iter()
@@ -408,6 +424,65 @@ pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
     file.transition(Transition::Claim, now)
         .map_err(|error| refused(not_moved(&error, Status::Queued)))?;
     Ok(Claim::Claimed(number, file.path(&name)))
+}
+
+/// The agent a claim of `board run` hands the brief to: its name in the
+/// roster, and the run id when `board` picks it (claude's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Assigned {
+    pub(crate) agent: String,
+    pub(crate) run: Option<String>,
+}
+
+/// `board run`'s claim: [`next`]'s, every refusal and answer of it
+/// included, and in the same write the agent `assign` picks for the tier
+/// the brief asks for ([`Brief::worker`]), as `agent:`, with `run:` when
+/// the run id is known before the start. Refused, nothing claimed, when
+/// `assign` finds none (its reason) or the brief's `worker:` is no tier:
+/// a brief claimed with no agent to run it would wait as `started` with
+/// nobody on it.
+pub(crate) fn claim_run(
+    project: &mut Project,
+    now: Stamp,
+    assign: &dyn Fn(Tier) -> Result<Assigned, String>,
+) -> Result<Claim, Error> {
+    let claim = claim(project, now, "run")?;
+    let Claim::Claimed(number, _) = &claim else {
+        return Ok(claim);
+    };
+    let refused = |why: String| Error::Refused(format!("run: brief {number}: {why}"));
+    let file = project
+        .brief_mut(*number)
+        .map_err(|why| refused(no_brief(*number, why)))?;
+    let tier = file.brief.worker().map_err(refused)?;
+    let Assigned { agent, run } = assign(tier).map_err(refused)?;
+    file.brief.set_agent(&agent);
+    if let Some(run) = run {
+        file.brief.set_run(&run);
+    }
+    Ok(claim)
+}
+
+/// Writes the harness's run id into a brief `board run` started, once the
+/// harness has said it. Any status from `started` on: the run may have
+/// blocked or reported before the id was written, and the id is still
+/// what continues it.
+pub(crate) fn set_run(project: &mut Project, number: BriefId, run: &str) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("run {number}: {why}"));
+    let file = project
+        .find_brief(number)
+        .map_err(|why| refused(no_brief(number, why)))?;
+    match file.status() {
+        Ok(Status::Started | Status::Blocked | Status::Reported) => {}
+        Ok(status) => return Err(refused(format!("it is {status}, not started"))),
+        Err(bad) => return Err(refused(bad_status(&bad))),
+    }
+    project
+        .brief_mut(number)
+        .map_err(|why| refused(no_brief(number, why)))?
+        .brief
+        .set_run(run);
+    Ok(format!("run {number}: {run}"))
 }
 
 /// Makes `id` wait on `target`, or on nothing (`None`); gives what `after`
@@ -723,7 +798,7 @@ fn not_moved(error: &TransitionError, wanted: Status) -> String {
     }
 }
 
-fn bad_status(bad: &BadStatus) -> String {
+pub(crate) fn bad_status(bad: &BadStatus) -> String {
     match bad {
         BadStatus::Missing => "it has no `status:` line".to_owned(),
         BadStatus::Unknown(found) => format!("its status `{}` is unknown", found.escape_debug()),

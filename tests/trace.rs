@@ -39,8 +39,10 @@
 //! - every id a command printed is on the remote with its token, and
 //!   nothing refused or never pushed is anywhere; a brief `new brief`
 //!   printed is on the remote under its number, and the remote has as many
-//!   more claimed briefs as `next` printed paths; the line `block`, `amend`
-//!   or `report` wrote is in its brief, and one they refused is in none; a
+//!   more claimed briefs as `next` printed paths and `run` claims (`run`:
+//!   `next`'s claim, its refusals named as `run`'s, then a fake worker
+//!   that ends without a word, so its line says `started` with exit 1);
+//!   the line `block`, `amend` or `report` wrote is in its brief, and one they refused is in none; a
 //!   brief `file` printed is in `done/` there, without the items it says it
 //!   closed; an item named by a `group` write that no other write met
 //!   carries that group where the write was the last change, and a refused
@@ -83,6 +85,7 @@ mod common;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 
 use common::{Machine, World, pre_push, quote};
@@ -186,6 +189,9 @@ enum Op {
         target: Option<(u8, Index)>,
     },
     Next,
+    /// `run`: `next`'s claim, then a fake worker that ends without a word,
+    /// so the brief stays `started`.
+    Run,
     /// A started brief of the clone or the remote, picked when the step
     /// runs.
     Block(Index),
@@ -359,6 +365,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => ((0..4u8, any::<Index>()), prop::option::weighted(0.8, (0..4u8, any::<Index>())))
             .prop_map(|(item, target)| Op::After { item, target }),
         2 => Just(Op::Next),
+        1 => Just(Op::Run),
         2 => any::<Index>().prop_map(Op::Block),
         2 => any::<Index>().prop_map(Op::Amend),
         2 => any::<Index>().prop_map(Op::Report),
@@ -392,6 +399,7 @@ fn local_op() -> impl Strategy<Value = Op> {
                 | Op::AddTalk(_)
                 | Op::NewBrief
                 | Op::Next
+                | Op::Run
                 | Op::Queue { .. }
                 | Op::First(_)
                 | Op::Park { .. }
@@ -628,9 +636,9 @@ fn rounds_ended() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
-/// A brief queued to wait on a chore, the queue drained by `next` until it
-/// says the rest waits, the chore done, and `next` again; at times put
-/// first meanwhile. Left to chance, a wait is seldom what holds the queue,
+/// A brief queued to wait on a chore, the queue drained by `next` (or
+/// `run`) until it says the rest waits, the chore done, and `next` again;
+/// at times put first meanwhile. Left to chance, a wait is seldom what holds the queue,
 /// and seldom over before the trace ends.
 fn waited() -> impl Strategy<Value = Vec<Step>> {
     (
@@ -639,8 +647,10 @@ fn waited() -> impl Strategy<Value = Vec<Step>> {
         any::<Index>(),
         any::<bool>(),
         1..4usize,
+        any::<bool>(),
     )
-        .prop_map(|(who, chore, brief, first, drains)| {
+        .prop_map(|(who, chore, brief, first, drains, run)| {
+            let claim = if run { Op::Run } else { Op::Next };
             let cmd = |op| Step::Cmd {
                 who,
                 op,
@@ -665,9 +675,9 @@ fn waited() -> impl Strategy<Value = Vec<Step>> {
             // Each claim reported, as a run does: a started brief holds up
             // every `next` after it.
             for _ in 0..drains {
-                steps.extend([cmd(Op::Next), cmd(Op::Report(brief))]);
+                steps.extend([cmd(claim.clone()), cmd(Op::Report(brief))]);
             }
-            steps.extend([cmd(Op::First(brief)), cmd(Op::Done(chore)), cmd(Op::Next)]);
+            steps.extend([cmd(Op::First(brief)), cmd(Op::Done(chore)), cmd(claim)]);
             steps
         })
 }
@@ -1189,7 +1199,8 @@ enum Subject {
     QueueParked,
     /// `after <id> …`: the id.
     After(String),
-    Next,
+    /// A claim: `next`, or `run` (`true`).
+    Next(bool),
     /// The brief, and the token of the line the command writes into it.
     Block(u32, String),
     Amend(u32, String),
@@ -1226,7 +1237,7 @@ impl Subject {
             | Subject::Release(_)
             | Subject::QueueParked
             | Subject::After(_)
-            | Subject::Next
+            | Subject::Next(_)
             | Subject::File(..)
             | Subject::AddTalk(..)
             | Subject::Talk(..)
@@ -1248,7 +1259,7 @@ impl Subject {
             | Subject::Release(_)
             | Subject::QueueParked
             | Subject::After(_)
-            | Subject::Next
+            | Subject::Next(_)
             | Subject::Block(..)
             | Subject::Amend(..)
             | Subject::Report(..)
@@ -1275,7 +1286,7 @@ impl Subject {
             | Subject::Release(_)
             | Subject::QueueParked
             | Subject::After(_)
-            | Subject::Next
+            | Subject::Next(_)
             | Subject::Block(..)
             | Subject::Amend(..)
             | Subject::Report(..)
@@ -1308,7 +1319,7 @@ impl Subject {
             | Subject::Release(_)
             | Subject::QueueParked
             | Subject::After(_)
-            | Subject::Next
+            | Subject::Next(_)
             | Subject::File(..)
             | Subject::Talk(TalkWrite::File, ..)
             | Subject::RetitleTalk(..) => None,
@@ -1431,6 +1442,8 @@ struct Depth {
     claimed_after_wait: u32,
     /// `next` refused while a brief was started or blocked.
     next_refused: u32,
+    /// Briefs claimed by `run`, its worker started.
+    runs_claimed: u32,
     /// `next` with only waiting briefs queued.
     queue_waiting: u32,
     briefs_put_first: u32,
@@ -1520,6 +1533,7 @@ impl Depth {
         self.briefs_claimed += other.briefs_claimed;
         self.claimed_after_wait += other.claimed_after_wait;
         self.next_refused += other.next_refused;
+        self.runs_claimed += other.runs_claimed;
         self.queue_waiting += other.queue_waiting;
         self.briefs_put_first += other.briefs_put_first;
         self.briefs_parked += other.briefs_parked;
@@ -1668,6 +1682,8 @@ impl Snapshot {
 
 struct Oracle<'w> {
     world: &'w World,
+    /// The `PATH` of its commands ([`worker`]).
+    path: std::ffi::OsString,
     tokens: u32,
     /// A, B and the remote.
     places: [Place; 3],
@@ -1759,9 +1775,10 @@ struct Oracle<'w> {
 }
 
 impl<'w> Oracle<'w> {
-    fn new(world: &'w World) -> Oracle<'w> {
+    fn new(world: &'w World, path: std::ffi::OsString) -> Oracle<'w> {
         Oracle {
             world,
+            path,
             tokens: 0,
             places: Default::default(),
             owners: BTreeMap::new(),
@@ -2194,7 +2211,8 @@ impl<'w> Oracle<'w> {
                 }
                 (args, Subject::File(number, self.closes_of(who, number)))
             }
-            Op::Next => (owned(&["next"]), Subject::Next),
+            Op::Next => (owned(&["next"]), Subject::Next(false)),
+            Op::Run => (owned(&["run"]), Subject::Next(true)),
             Op::AddTalk(from) => {
                 let (title, words) = (self.token(), self.token());
                 let mut args = owned(&["add", "talk", &title]);
@@ -2869,6 +2887,7 @@ impl<'w> Oracle<'w> {
             | Op::First(_)
             | Op::After { .. }
             | Op::Next
+            | Op::Run
             | Op::AddTalk(_) => return Ok(()),
             // An open talk to write to, made as the owner's words would.
             Op::Talk(..) | Op::RetitleTalk(_) => {
@@ -3019,7 +3038,7 @@ impl<'w> Oracle<'w> {
             machine.main(),
         );
         let mut command = machine.command();
-        command.args(&args);
+        command.env("PATH", &self.path).args(&args);
         if let Some(input) = subject.input() {
             let file = self.world.dir().join("input");
             fs::write(&file, input).unwrap();
@@ -3134,11 +3153,13 @@ impl<'w> Oracle<'w> {
         // whether its push landed may have claimed one more.
         let runs = std::iter::once((&subject, &run))
             .chain(window_run.as_ref().map(|(subject, run)| (subject, run)))
-            .filter(|(subject, _)| matches!(subject, Subject::Next));
+            .filter(|(subject, _)| matches!(subject, Subject::Next(_)));
         let (mut printed, mut unsure) = (0, 0);
         for (_, run) in runs {
             match run.code {
-                Some(0) if !run.stdout.starts_with("queue empty") => printed += 1,
+                // `run` prints its claim's line with exit 1 too: its
+                // worker ends without a report.
+                Some(0 | 1) if claim_printed(run) => printed += 1,
                 Some(0 | 1) => {}
                 Some(_) | None => unsure += 1,
             }
@@ -3253,6 +3274,12 @@ impl<'w> Oracle<'w> {
                     "a lint finding the trace does not make: {run:?}"
                 );
             } else if line.starts_with("board: retry ") {
+            } else if line
+                .strip_prefix("board: run ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
+            {
+                // The run id `run` notes as it starts its worker.
             } else if line.starts_with("board: not pushed: ")
                 || line.starts_with("board: not pushed yet: ")
             {
@@ -3317,7 +3344,7 @@ impl<'w> Oracle<'w> {
                             | Subject::Release(_)
                             | Subject::After(_)
                             | Subject::File(..)
-                            | Subject::Next
+                            | Subject::Next(_)
                             | Subject::Talk(..)
                             | Subject::RetitleTalk(..)
                     ) || subject.brief_line().is_some(),
@@ -3339,7 +3366,7 @@ impl<'w> Oracle<'w> {
                         Subject::Add(..)
                             | Subject::AddTalk(..)
                             | Subject::NewBrief(_)
-                            | Subject::Next
+                            | Subject::Next(_)
                     ),
                     "{run:?}"
                 );
@@ -3690,7 +3717,7 @@ impl<'w> Oracle<'w> {
                 }
                 Some(_) | None => {}
             },
-            Subject::Next => {
+            Subject::Next(run_) => {
                 // One run at a time in a checkout: refused if and only if a
                 // brief is started or blocked in the state the claim applies
                 // to, which is the clone's after the step: the fetch merged
@@ -3698,9 +3725,10 @@ impl<'w> Oracle<'w> {
                 // top. A claim pushes that state with the claim, so the
                 // remote then has the claimed brief in flight and no other.
                 let applied = in_flight(&self.briefs(who.slot()));
-                if run.code == Some(1) {
+                let what = if *run_ { "run" } else { "next" };
+                if run.code == Some(1) && !claim_printed(run) {
                     let named = run.stderr.lines().last().and_then(|line| {
-                        let rest = line.strip_prefix("board: next: brief ")?;
+                        let rest = line.strip_prefix(&format!("board: {what}: brief "))?;
                         let (number, rest) = rest.split_once(" is ")?;
                         let status = rest.strip_suffix(": one run at a time in a checkout")?;
                         Some((number.parse::<u32>().ok()?, status.to_owned()))
@@ -3719,7 +3747,7 @@ impl<'w> Oracle<'w> {
                     }
                     return Ok(());
                 }
-                if run.code != Some(0) {
+                if !matches!(run.code, Some(0 | 1)) {
                     return Ok(());
                 }
                 let remote = self.briefs(2);
@@ -3755,9 +3783,29 @@ impl<'w> Oracle<'w> {
                     .stdout
                     .strip_prefix(&dir)
                     .and_then(|name| name.strip_suffix('\n'));
+                let number = run_number(run);
+                if *run_ {
+                    // The worker ended without a word: the brief stays
+                    // `started`, and the line says so with exit 1.
+                    prop_assert!(
+                        run.code == Some(1)
+                            && run
+                                .stdout
+                                .contains(" started: the run ended without a report (exit 0)  "),
+                        "{:?}",
+                        run
+                    );
+                }
                 let claimed: Vec<&BriefSeen> = remote
                     .iter()
-                    .filter(|brief| Some(brief.name.as_str()) == name && !brief.filed)
+                    .filter(|brief| {
+                        !brief.filed
+                            && if *run_ {
+                                Some(brief.number) == number
+                            } else {
+                                Some(brief.name.as_str()) == name
+                            }
+                    })
                     .collect();
                 prop_assert!(
                     claimed.len() == 1
@@ -3807,6 +3855,7 @@ impl<'w> Oracle<'w> {
                     self.depth.claimed_after_wait += 1;
                 }
                 self.depth.briefs_claimed += 1;
+                self.depth.runs_claimed += u32::from(*run_);
             }
             Subject::Block(number, token)
             | Subject::Amend(number, token)
@@ -4908,10 +4957,40 @@ impl<'w> Oracle<'w> {
     }
 }
 
+/// Whether a claim's run printed a claim: `next` its path, `run` its
+/// line (`<n> started: …`), rather than nothing or `queue empty`.
+fn claim_printed(run: &Run) -> bool {
+    !run.stdout.is_empty() && !run.stdout.starts_with("queue empty")
+}
+
+/// The brief `run`'s line names: `<n> <status>…`.
+fn run_number(run: &Run) -> Option<u32> {
+    run.stdout.split_once(' ')?.0.parse().ok()
+}
+
+/// The `PATH` of the trace's commands: a fake `claude` first, the worker
+/// `run` starts, which ends at once without a word; the roster that names
+/// it, on the remote and both clones. A `run` in a push's window runs in a
+/// hook of the step's command and has its `PATH`.
+fn worker(world: &World) -> std::ffi::OsString {
+    let bin = world.dir().join("worker");
+    fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let (a, b) = (world.a(), world.b());
+    a.write("agents.md", "w claude m - deep x\n");
+    a.commit_and_push("roster");
+    b.git(&b.data(), ["pull", "-q"]);
+    let path = std::env::var_os("PATH").expect("PATH");
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap()
+}
+
 /// Runs one trace in a fresh world; gives how deep it went.
 fn run_trace(steps: &[Step]) -> Result<Depth, TestCaseError> {
     let world = World::new();
-    let mut oracle = Oracle::new(&world);
+    let path = worker(&world);
+    let mut oracle = Oracle::new(&world, path);
     for step in steps {
         oracle.step(step)?;
     }
@@ -4995,6 +5074,7 @@ fn the_traces_get_deep() {
     assert!(depth.briefs_claimed > 0, "{depth:?}");
     assert!(depth.claimed_after_wait > 0, "{depth:?}");
     assert!(depth.next_refused > 0, "{depth:?}");
+    assert!(depth.runs_claimed > 0, "{depth:?}");
     assert!(depth.queue_waiting > 0, "{depth:?}");
     assert!(depth.briefs_put_first > 0, "{depth:?}");
     assert!(depth.briefs_parked > 0, "{depth:?}");
@@ -5073,8 +5153,9 @@ fn first() -> Index {
 /// [`run_trace`] on a world it gives back, for a test to look at after.
 fn run_example_in(steps: &[Step]) -> (Depth, World) {
     let world = World::new();
+    let path = worker(&world);
     let depth = {
-        let mut oracle = Oracle::new(&world);
+        let mut oracle = Oracle::new(&world, path);
         let run = steps
             .iter()
             .try_for_each(|step| oracle.step(step))
@@ -5146,6 +5227,32 @@ fn one_brief_number_made_by_hand_on_both_clones() {
         },
     ]);
     assert!(depth.kill_after_push_healed > 0, "{depth:?}");
+}
+
+/// `run` claims as `next` does, and its fake worker leaves the brief
+/// `started`, which holds up the other clone's `run`.
+#[test]
+fn run_claims_and_holds_up_the_next_run() {
+    let depth = run_example(&[
+        cmd(Who::A, Op::NewBrief),
+        cmd(
+            Who::A,
+            Op::Queue {
+                pick: first(),
+                write: true,
+                closes: None,
+                after: None,
+                first: false,
+            },
+        ),
+        cmd(Who::A, Op::Run),
+        cmd(Who::B, Op::Run),
+    ]);
+    assert_eq!(
+        (depth.runs_claimed, depth.next_refused),
+        (1, 1),
+        "{depth:?}"
+    );
 }
 
 /// The other clone claims with `next` while `queue` pushes.
