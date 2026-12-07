@@ -338,6 +338,13 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         );
 
         let start = args(&bin, harness);
+        let agy_settings = serde_json::json!({
+            "permissions": {
+                "allow": ["command(*)", &format!("write_file({})", a.data().display())],
+                "deny": ["command(git push)"],
+            }
+        })
+        .to_string();
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -377,7 +384,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
-                    "--dangerously-skip-permissions",
+                    "--settings",
+                    &agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
@@ -434,7 +442,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
-                    "--dangerously-skip-permissions",
+                    "--settings",
+                    &agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
