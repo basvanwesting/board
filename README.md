@@ -18,7 +18,7 @@ Four kinds of item, one board per project:
 
 - **Talks** (`t7`): a feature under discussion between the user and the planner, before it is a brief: the user's words and the planner's questions with their answers, each an entry the tool heads with its time and who spoke. A talk waits on you while it is `asked`, so a question is not lost in the planner's transcript. The planner also opens one with its question about a brief's report or a backlog item, for the same reason: a question only in the conversation gets lost. It never becomes a brief: it ends filed in `talks/done/`, with what became of it (the briefs it yielded, the backlog item it was set aside as, or that it was dropped).
 - **Briefs** (`126`): one markdown file per piece of work: the planner's design, then the worker's questions and report. Numbered per project. Written by the planner, moved along by both; it ends filed.
-- **Chores** (`c12`): an action of the user's that a brief leaves behind (a deploy, an edit on production, something to judge by eye). A file of its own with a title, a group, and when the title does not show how to see it is done, a check: a chore expires unannounced, and the check is how to see it did. It ends deleted, by the user or the planner.
+- **Chores** (`c12`): an additional action the user must take after a brief (a deploy or an edit on production). Seeing that the built feature works where it runs is not a chore. A file of its own with a title, a group, and when the title does not show how to see it is done, a check: a chore expires unannounced, and the check is how to see it did. It ends deleted, by the user or the planner.
 - **Backlog** (`b41`): an unrefined item for later, a file of its own with a title and a group. Added on the user's word or from a worker's out-of-scope findings; it ends deleted, closed by the brief that resolves it or dropped.
 
 An item is listed as one line, its ID first (`b41 Dark mode  (from 126)`), so it copies and greps cleanly; a chore's, backlog item's or talk's file is named by the ID (`backlog/b41.md`, `talks/t7.md`). Header lines hold what the board needs (`id`, `group`, a chore's `check`, `from`, `created`), then the `# ` title and, when there is one, the body: Markdown, kept as written, so a query or a list reads and copies whole. A body is written from stdin with `board add backlog "<text>" --body`, added to with `board amend <id>` and rewritten with `board amend <id> --replace`, or edited by hand; `board show <id>`, the TUI's preview and `yy` show the whole file, header included, as they do a brief's. Items have no order: both lists show by group, then by ID, which is the order they were made in. An item added without a group (`board add backlog "<text>"`) goes to `Default`, and `board group c1 b4 --to "<name>"` moves items, chores and backlog items alike, into a group in one commit; the groups are the planner's to keep few and balanced. Git history is the archive of everything deleted.
@@ -109,7 +109,7 @@ amended 1, resumed
 # the worker commits with the trailer "Brief: 1"
 $ echo "All green; deploy not done." | board report 1
 reported 1
-$ board add chore "Deploy the login fix" --group deploy --check "log in with a long password on production" --from 1
+$ board add chore "Deploy the login fix" --group deploy --from 1
 c1
 $ board file 1
 filed 1 (1 commit) closed b1

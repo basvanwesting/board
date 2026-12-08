@@ -50,7 +50,7 @@ Add backlog items only on the user's word or from a worker's out-of-scope findin
 
 ### Chores, groups and waits
 
-- At filing, every action the worker could not do becomes a chore. Titles fit a row. If completion isn't obvious, give the command or place to check in one line. Long checks point to the body, since chores can expire unnoticed. Edit in place to keep IDs: `board retitle <id> "<text>"`, `board retitle <id> --check "<check>"` or `board retitle <id> --check ""`.
+- At filing, chores are additional user steps left by the build (deploy, install, production edit, outside wait), not routine judgment that a feature works where it runs. Keep unrun checks in the report and commit body. Titles fit a row. If completion isn't obvious, give the command or place to check in one line. Long checks point to the body; chores can expire unnoticed. Edit in place to keep IDs: `board retitle <id> "<text>"`, `board retitle <id> --check "<check>"` or `board retitle <id> --check ""`.
 - Read `board ls backlog`. Add plain items with `board add backlog "<text>"` or `board add chore … --group …`. For Markdown bodies use stdin of `board add backlog "<text>" --body` or `board add chore … --group … --body`. Append with `board amend <id>`, rewrite with `board amend <id> --replace` and the whole body.
 - Sort the Default inbox at a pause. Choose a few lasting names by when, where or kind. Rebalance when one group dominates or singles pile up. Items list by ID within groups. Pass all moved IDs together (chores and backlog alike) to `board group <id> --to "<name>"`. Leave Spinoff and existing Spinoff-prefixed groups out of regrouping. New decisions go to `Spinoff` exactly. Changing a user's sorting or adding a topic suffix takes their word.
 - For a commit or chore dependency use `board queue <id> --after <target>`. The brief waits until the target is reported or the item gone. On the user's word use `board queue <id> --first` (latest wins). Item waits are display only: `board add chore "<text>" --after <target>`, `board after <id> <target>`, `board after <id> --none`. Put event waits such as a push in the group or title.
@@ -146,7 +146,7 @@ Full brief (`board new brief <slug>` writes the header):
 <focused tests, lint>
 
 ## Not doable by the worker
-<PROD checks and the like; goes in report and commit body>
+<Unrun checks go in report and commit body; chores are additional user steps, not routine judgment of the built feature.>
 
 ## Worker protocol
 - Start: `board run` claimed this brief for you. `git status` is clean and the premises hold at HEAD; otherwise block (Blocked line below) and don't improvise.
@@ -188,7 +188,7 @@ Nothing named by the planner.
 The worker's: focused tests for touched code plus the project's green checks.
 
 ## Not doable by the worker
-<PROD checks if known; else `None known.`>
+<Unrun checks if known, else `None known.` Chores are additional user steps, not routine judgment of the built feature.>
 
 ## Worker protocol
 - Start: `board run` claimed this brief for you. `git status` is clean, otherwise block (Blocked line below).
