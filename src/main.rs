@@ -1113,6 +1113,19 @@ mod docs {
     const RUN: &str = include_str!("../skill/my-run.SKILL.md");
     const README: &str = include_str!("../README.md");
 
+    #[test]
+    fn each_skill_is_at_most_24000_bytes() {
+        // A slash command silently lost the tail of a worker template around
+        // 25 KB. Count all source bytes, including the frontmatter.
+        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
+            assert!(
+                skill.len() <= 24_000,
+                "{name} is {} bytes, over the 24,000-byte skill budget",
+                skill.len()
+            );
+        }
+    }
+
     /// The code in a markdown text: inline spans, and the lines of a fenced
     /// block. A `markdown` fence (the brief template) is prose again.
     fn code(text: &str) -> Vec<&str> {
