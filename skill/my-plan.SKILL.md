@@ -71,7 +71,7 @@ Use these definitions when giving a draft its fresh read.
 | Direct chat / plain talk | `owner` entries stating the need | `owner, <date>[, talk t7]:` | Talk (`board show <id>`) or verbatim messages + Q&A |
 | Talk with `from:` (a brief) | That brief's report finding/deviation (`board show <id>`) + any need-stating user answer | `a worker's finding in the report of brief 5, talk t9:` | Talk + full `board show <id>` of the brief |
 | Talk with `from:` (owner-authored light brief reported not built) | Carry the light brief's original `Task` verbatim + any newly stated user need from the talk | Original attribution (+ `owner, <date>, talk t9:` for any new need) | Talk + full `board show <id>` of the light brief (including its report) |
-| Talk with `from:` (a `Spinoff`) | Report of the brief named by the Spinoff's `from:` + any need-stating user answer | Same, naming report + talk | Talk + full `board show <id>` of the source brief |
+| Talk with `from:` (a `Spinoff`) | Spinoff body verbatim + need-stating answer | `a worker's finding in report of brief 5 (backlog b3), talk t9:` | Talk + Spinoff item; source report if available |
 | Talk with `from:` (user item set aside from a talk) | That filed talk's `owner` entries (and follow its `from:` chain recursively) | Names source talk/report + current talk | Talk + every record in the `from:` chain |
 | Talk with `from:` (user item with no `from:`) | Ask user for one sentence stating the need (Loop step 1) | `owner, <date>, talk t9:` | Talk (holds the user's sentence) |
 
@@ -85,7 +85,7 @@ Use these definitions when giving a draft its fresh read.
 3. **Parked briefs.**
    - **Release (on user's word):** `board queue --parked` or `board queue <id>` (add `my-run` note as in step 2).
    - **Write from ready findings** (at filing in `my-run`, or on `Spinoff` cleanup of one item or the group when the user asks): batch findings touching the same code into one brief; use the parked Start line, run `Fresh read` (or use the light template for a simple finding, without a fresh read), then `board park <id>` (use `board park <id> --closes b41,b52` for items it resolves). If Fresh read flags a user decision, move that finding to `Spinoff` (delete the draft by hand if empty). Queued/running briefs touching the same code don't block parking — `Premises` guard against drift.
-   - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** triage each item from the report its `from:` names — ready -> parked brief closing it; noise -> `board drop <id>` (list ID + title to user); decision -> if missing, prepend `Decision:` to the whole existing body on stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in the one filing line.
+   - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding; its `from:` gives attribution (read source report if available) — ready -> park a brief closing it; noise -> `board drop <id>` (list ID + title); decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in one filing line.
 
 ## Light brief
 
