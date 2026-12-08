@@ -19,7 +19,7 @@ Four kinds of item, one board per project:
 - **Talks** (`t7`): a feature under discussion between the user and the planner, before it is a brief: the user's words and the planner's questions with their answers, each an entry the tool heads with its time and who spoke. A talk waits on you while it is `asked`, so a question is not lost in the planner's transcript. The planner also opens one with its question about a brief's report or a backlog item, for the same reason: a question only in the conversation gets lost. It never becomes a brief: it ends filed in `talks/done/`, with what became of it (the briefs it yielded, the backlog item it was set aside as, or that it was dropped).
 - **Briefs** (`126`): one markdown file per piece of work: the planner's design, then the worker's questions and report. Numbered per project. Written by the planner, moved along by both; it ends filed.
 - **Chores** (`c12`): an additional action the user must take after a brief (a deploy or an edit on production). Seeing that the built feature works where it runs is not a chore. A file of its own with a title, a group, and when the title does not show how to see it is done, a check: a chore expires unannounced, and the check is how to see it did. It ends deleted, by the user or the planner.
-- **Backlog** (`b41`): an unrefined item for later, a file of its own with a title and a group. Added on the user's word or from a worker's out-of-scope findings; it ends deleted, closed by the brief that resolves it or dropped.
+- **Backlog** (`b41`): an unrefined item for later, a file of its own with a title and a group. Added on the user's word or from a worker's out-of-scope findings. The planner uses `board drop <id>` when all briefs covering the item are queued or parked and any waits on it are retargeted, or when the item is dropped. A partially covered item stays open with its remaining scope.
 
 An item is listed as one line, its ID first (`b41 Dark mode  (from 126)`), so it copies and greps cleanly; a chore's, backlog item's or talk's file is named by the ID (`backlog/b41.md`, `talks/t7.md`). Header lines hold what the board needs (`id`, `group`, a chore's `check`, `from`, `created`), then the `# ` title and, when there is one, the body: Markdown, kept as written, so a query or a list reads and copies whole. A body is written from stdin with `board add backlog "<text>" --body`, added to with `board amend <id>` and rewritten with `board amend <id> --replace`, or edited by hand; `board show <id>`, the TUI's preview and `yy` show the whole file, header included, as they do a brief's. Items have no order: both lists show by group, then by ID, which is the order they were made in. An item added without a group (`board add backlog "<text>"`) goes to `Default`, and `board group c1 b4 --to "<name>"` moves items, chores and backlog items alike, into a group in one commit; the groups are the planner's to keep few and balanced. Git history is the archive of everything deleted.
 
@@ -44,7 +44,7 @@ draft → parked → queued
 
 `board new brief <slug> --light` makes a light brief: one the planner writes with your words alone, without a design of its own and without the fresh read, for a change simple enough that the worker does the impact analysis itself. Its header says `light: true` and its line `(light)` after the slug (`128 queued fix-typo  (light)`), so you see which briefs skipped the planner's checks. Nothing else differs: the worker reviews, commits and reports as for any brief.
 
-`board queue <id> --closes b41,b52` names the backlog items the brief resolves. `board queue <id> --after <id>` makes it wait: `board next` skips it until that brief is reported or filed, or that chore or backlog item is gone, and says what the queue waits on when nothing else is left (`queue empty, 1 waiting on c9`). `board next` claims nothing while a brief is started or blocked: it is refused, naming that brief, as a checkout takes one worker run at a time; unflagged `board run` follows the same claim rules. `board park <id>` parks a finished brief in `briefs/parked/` instead of queueing it, for briefs the planner wrote from a report that wait for your word; `board queue <id>` releases one, `board queue --parked` all, and `Q` in the TUI one, asked first. `board file <id> --not-built` files a brief that built nothing because a premise failed, and keeps the backlog items it closes. `board queue <id> --first` puts a queued brief before the others (the latest one put first wins). Chores and backlog items can wait too (`board add chore "<text>" --after <id>`, or later `board after <id> <id>`, `board after <id> --none`), shown at the end of their line (`c3 Clean  after c9`) and never enforced. `board file <id>` checks the repository it runs in, also when the board is named (`board file <id> --board shop`), for commits carrying the trailer `Brief: <id>` on a line of their own (a rebase keeps it, where it would change every SHA), refuses a brief with none (`board file <id> --no-commits` for one that changed no code, such as an investigation), deletes the backlog items it closes and moves the brief to `briefs/done/`. `board amend <id>` adds to a queued, started or blocked brief without changing who has it; only on a blocked one does it resume the work.
+`board queue <id> --after <id>` makes it wait: `board next` skips it until that brief is reported or filed, or that chore or backlog item is gone, and says what the queue waits on when nothing else is left (`queue empty, 1 waiting on c9`). `board next` claims nothing while a brief is started or blocked: it is refused, naming that brief, as a checkout takes one worker run at a time; unflagged `board run` follows the same claim rules. `board park <id>` parks a finished brief in `briefs/parked/` instead of queueing it, for briefs the planner wrote from a report that wait for your word; `board queue <id>` releases one, `board queue --parked` all, and `Q` in the TUI one, asked first. `board file <id> --not-built` files a brief that built nothing because a premise failed and prints `filed <id> (not built)`. `board queue <id> --first` puts a queued brief before the others (the latest one put first wins). Chores and backlog items can wait too (`board add chore "<text>" --after <id>`, or later `board after <id> <id>`, `board after <id> --none`), shown at the end of their line (`c3 Clean  after c9`) and never enforced. `board file <id>` checks the repository it runs in, also when the board is named (`board file <id> --board shop`), for commits carrying the trailer `Brief: <id>` on a line of their own (a rebase keeps it, where it would change every SHA), refuses a brief with none (`board file <id> --no-commits` for one that changed no code, such as an investigation), and moves the brief to `briefs/done/`. `board amend <id>` adds to a queued, started or blocked brief without changing who has it; only on a blocked one does it resume the work.
 
 ## The life of a talk
 
@@ -97,8 +97,10 @@ b1
 $ board new brief fix-login
 ~/Work/board-data/shop/briefs/1-fix-login.md
 # the planner writes the brief's sections into that file
-$ board queue 1 --closes b1
+$ board queue 1
 queued 1
+$ board drop b1
+dropped b1
 # `board run` claims the brief and starts the worker on it; the claim alone, by hand:
 $ board next
 ~/Work/board-data/shop/briefs/1-fix-login.md
@@ -112,7 +114,7 @@ reported 1
 $ board add chore "Deploy the login fix" --group deploy --from 1
 c1
 $ board file 1
-filed 1 (1 commit) closed b1
+filed 1 (1 commit)
 $ board done c1
 done c1
 ```

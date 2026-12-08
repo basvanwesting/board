@@ -15,7 +15,7 @@
 //! - I2: an id never carries two tokens, in any place or copy, over the
 //!   whole trace;
 //! - I3: an id that was in a place and then was not never comes back there;
-//! - I4: a token that left a place was closed (`done`, `drop`, `file`, a
+//! - I4: a token that left a place was closed (`done`, `drop`, a
 //!   file deleted by hand): no item is lost but by a delete, and a delete
 //!   wins over an edit made on the other side;
 //! - I5: no run exits 4, both clones stay on `main`, and nothing the board
@@ -158,12 +158,10 @@ enum Op {
     NewBrief,
     /// A draft of the clone or the remote, picked when the step runs.
     /// `write`: its sections are written by hand first when the clone's file
-    /// has none, as the planner does before it queues. `closes`: a backlog
-    /// item of the clone or the remote it closes, when there is one.
+    /// has none, as the planner does before it queues.
     Queue {
         pick: Index,
         write: bool,
-        closes: Option<Index>,
         /// `--after`: an item of the board of this kind (0 a brief, 1 a
         /// chore, 2 a backlog item, 3 a talk).
         after: Option<(u8, Index)>,
@@ -172,11 +170,8 @@ enum Op {
     /// `queue <id> --first` on a queued brief of the clone or the remote.
     First(Index),
     /// `park` of a draft of the clone or the remote, its sections written
-    /// first, closing a backlog item when there is one.
-    Park {
-        pick: Index,
-        closes: Option<Index>,
-    },
+    /// first.
+    Park(Index),
     /// `queue <id>` on a parked brief of the clone or the remote.
     Release(Index),
     /// `queue --parked`.
@@ -353,13 +348,12 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (any::<bool>(), any::<Index>(), any::<bool>(), any::<bool>())
             .prop_map(|(backlog, item, text, check)| Op::Retitle { backlog, item, text, check }),
         2 => Just(Op::NewBrief),
-        3 => (any::<Index>(), prop::bool::weighted(0.8), prop::option::of(any::<Index>()))
-            .prop_map(|(pick, write, closes)| Op::Queue { pick, write, closes, after: None, first: false }),
+        3 => (any::<Index>(), prop::bool::weighted(0.8))
+            .prop_map(|(pick, write)| Op::Queue { pick, write, after: None, first: false }),
         2 => (any::<Index>(), prop::option::of((0..4u8, any::<Index>())), any::<bool>())
-            .prop_map(|(pick, after, first)| Op::Queue { pick, write: true, closes: None, after, first }),
+            .prop_map(|(pick, after, first)| Op::Queue { pick, write: true, after, first }),
         1 => any::<Index>().prop_map(Op::First),
-        2 => (any::<Index>(), prop::option::of(any::<Index>()))
-            .prop_map(|(pick, closes)| Op::Park { pick, closes }),
+        2 => any::<Index>().prop_map(Op::Park),
         1 => any::<Index>().prop_map(Op::Release),
         1 => Just(Op::ReleaseAll),
         2 => ((0..4u8, any::<Index>()), prop::option::weighted(0.8, (0..4u8, any::<Index>())))
@@ -402,7 +396,7 @@ fn local_op() -> impl Strategy<Value = Op> {
                 | Op::Run
                 | Op::Queue { .. }
                 | Op::First(_)
-                | Op::Park { .. }
+                | Op::Park(_)
                 | Op::Release(_)
                 | Op::ReleaseAll
                 | Op::Block(_)
@@ -667,7 +661,6 @@ fn waited() -> impl Strategy<Value = Vec<Step>> {
                 cmd(Op::Queue {
                     pick: brief,
                     write: true,
-                    closes: None,
                     after: Some((1, chore)),
                     first,
                 }),
@@ -682,7 +675,7 @@ fn waited() -> impl Strategy<Value = Vec<Step>> {
         })
 }
 
-/// A brief parked to close a backlog item, released with the others by
+/// A parked brief alongside a backlog item, released with the others by
 /// `queue --parked`, claimed, at times blocked and resumed, reported and
 /// filed: left to chance, a parked
 /// brief is seldom released whole, let alone filed.
@@ -694,12 +687,9 @@ fn parked_through() -> impl Strategy<Value = Vec<Step>> {
             fault: None,
         };
         let mut steps = vec![cmd(Op::AddBacklog), cmd(Op::NewBrief)];
-        steps.push(cmd(Op::Park {
-            pick,
-            closes: Some(pick),
-        }));
+        steps.push(cmd(Op::Park(pick)));
         if two {
-            steps.extend([cmd(Op::NewBrief), cmd(Op::Park { pick, closes: None })]);
+            steps.extend([cmd(Op::NewBrief), cmd(Op::Park(pick))]);
         }
         steps.extend([cmd(Op::ReleaseAll), cmd(Op::Next)]);
         // At times the worker stops on a question, and the answer resumes it.
@@ -1205,9 +1195,8 @@ enum Subject {
     Block(u32, String),
     Amend(u32, String),
     Report(u32, String),
-    /// The brief, and the backlog ids its `closes:` named when the step
-    /// began.
-    File(u32, Vec<Id>),
+    /// The brief being filed.
+    File(u32),
     /// `add talk`: the title token, the token of its first entry, and
     /// whether it came `--from` a brief or item (the planner's question).
     AddTalk(String, String, bool),
@@ -1264,32 +1253,6 @@ impl Subject {
             | Subject::Amend(..)
             | Subject::Report(..)
             | Subject::File(..)
-            | Subject::AddTalk(..)
-            | Subject::Talk(..)
-            | Subject::RetitleTalk(..) => Vec::new(),
-        }
-    }
-
-    /// The items the command deletes.
-    fn closes(&self) -> Vec<Id> {
-        match self {
-            Subject::Close(id) => vec![*id],
-            Subject::File(_, closes) => closes.clone(),
-            Subject::Add(..)
-            | Subject::Body(..)
-            | Subject::Group(..)
-            | Subject::Retitle(..)
-            | Subject::NewBrief(_)
-            | Subject::Queue(..)
-            | Subject::First(_)
-            | Subject::Park(_)
-            | Subject::Release(_)
-            | Subject::QueueParked
-            | Subject::After(_)
-            | Subject::Next(_)
-            | Subject::Block(..)
-            | Subject::Amend(..)
-            | Subject::Report(..)
             | Subject::AddTalk(..)
             | Subject::Talk(..)
             | Subject::RetitleTalk(..) => Vec::new(),
@@ -1458,7 +1421,6 @@ struct Depth {
     briefs_resumed: u32,
     briefs_reported: u32,
     briefs_filed: u32,
-    closed_by_file: u32,
     /// Items a `group` run was judged to have put into its group.
     items_grouped: u32,
     groups_not_pushed: u32,
@@ -1545,7 +1507,6 @@ impl Depth {
         self.briefs_resumed += other.briefs_resumed;
         self.briefs_reported += other.briefs_reported;
         self.briefs_filed += other.briefs_filed;
-        self.closed_by_file += other.closed_by_file;
         self.items_grouped += other.items_grouped;
         self.groups_not_pushed += other.groups_not_pushed;
         self.group_met += other.group_met;
@@ -1694,9 +1655,9 @@ struct Oracle<'w> {
     /// Tokens of adds that were refused, not pushed or killed before their
     /// push, and of content a refused command wrote: never anywhere.
     never: BTreeSet<String>,
-    /// Tokens of items deleted, by `done`, `drop`, `file` or by hand.
+    /// Tokens of items deleted by `done`, `drop` or by hand.
     closed: BTreeSet<String>,
-    /// Tokens of a `done`, `drop` or `file` that was killed: closed or not.
+    /// Tokens of a `done` or `drop` that was killed: closed or not.
     maybe_closed: BTreeSet<String>,
     /// Lines written into briefs: token, writer, brief number.
     brief_lines: Vec<(String, Who, u32)>,
@@ -2102,7 +2063,6 @@ impl<'w> Oracle<'w> {
             }
             Op::Queue {
                 pick: draft,
-                closes,
                 after,
                 first,
                 ..
@@ -2115,14 +2075,6 @@ impl<'w> Oracle<'w> {
                     *draft.get(&drafts)
                 };
                 let mut args = owned(&["queue", &number.to_string()]);
-                // An item the clone or the remote has; none when neither
-                // has one.
-                if let Some(index) = closes {
-                    let (_, item) = pick(self, 'b', index);
-                    if item != 999_999 {
-                        args.extend(["--closes".to_owned(), format!("b{item}")]);
-                    }
-                }
                 if let Some(target) = after {
                     args.extend(["--after".to_owned(), self.target(who, *target)]);
                 }
@@ -2131,24 +2083,14 @@ impl<'w> Oracle<'w> {
                 }
                 (args, Subject::Queue(number, *first))
             }
-            Op::Park {
-                pick: draft,
-                closes,
-            } => {
+            Op::Park(draft) => {
                 let drafts = self.drafts(who);
                 let number = if drafts.is_empty() {
                     999_999
                 } else {
                     *draft.get(&drafts)
                 };
-                let mut args = owned(&["park", &number.to_string()]);
-                if let Some(index) = closes {
-                    let (_, item) = pick(self, 'b', index);
-                    if item != 999_999 {
-                        args.extend(["--closes".to_owned(), format!("b{item}")]);
-                    }
-                }
-                (args, Subject::Park(number))
+                (owned(&["park", &number.to_string()]), Subject::Park(number))
             }
             Op::Release(index) => {
                 let numbers = self.open_with(who, &["parked"]);
@@ -2209,7 +2151,7 @@ impl<'w> Oracle<'w> {
                 } else {
                     args.push("--no-commits".to_owned());
                 }
-                (args, Subject::File(number, self.closes_of(who, number)))
+                (args, Subject::File(number))
             }
             Op::Next => (owned(&["next"]), Subject::Next(false)),
             Op::Run => (owned(&["run"]), Subject::Next(true)),
@@ -2296,30 +2238,6 @@ impl<'w> Oracle<'w> {
                 (args, subject)
             }
         }
-    }
-
-    /// The backlog ids the `closes:` line of a brief names, in the clone's
-    /// file and the remote's.
-    fn closes_of(&self, who: Who, number: u32) -> Vec<Id> {
-        let ids: BTreeSet<Id> = [who.slot(), 2]
-            .into_iter()
-            .flat_map(|place| self.briefs(place))
-            .filter(|brief| brief.number == number)
-            .flat_map(|brief| {
-                let closes = brief
-                    .text
-                    .lines()
-                    .take_while(|line| !line.is_empty())
-                    .find_map(|line| line.strip_prefix("closes: "))
-                    .unwrap_or_default()
-                    .to_owned();
-                closes
-                    .split(", ")
-                    .filter_map(|word| id_of('b', word))
-                    .collect::<Vec<Id>>()
-            })
-            .collect();
-        ids.into_iter().collect()
     }
 
     /// The numbers of the open briefs of the clone and the remote that have
@@ -2758,7 +2676,7 @@ impl<'w> Oracle<'w> {
             }
             _ => prop_assert!(false, "unexpected exit of sync: {run:?}"),
         }
-        self.conflicts_stay(who, &conflicts, &[])?;
+        self.conflicts_stay(who, &conflicts, None)?;
         self.check_everywhere()
     }
 
@@ -2790,10 +2708,10 @@ impl<'w> Oracle<'w> {
         &self,
         who: Who,
         conflicts: &[Id],
-        closes: &[Id],
+        deleted: Option<Id>,
     ) -> Result<(), TestCaseError> {
         let snapshot = self.read(who.slot());
-        for id in conflicts.iter().filter(|id| !closes.contains(id)) {
+        for id in conflicts.iter().filter(|id| Some(**id) != deleted) {
             prop_assert!(
                 snapshot.items.contains_key(id),
                 "a conflict of {:?} noted on {:?}, and the item is gone",
@@ -2814,7 +2732,7 @@ impl<'w> Oracle<'w> {
     ) -> Result<(), TestCaseError> {
         let number = match (op, subject) {
             (Op::Queue { write: true, .. }, Subject::Queue(number, _))
-            | (Op::Park { .. }, Subject::Park(number)) => number,
+            | (Op::Park(_), Subject::Park(number)) => number,
             _ => return Ok(()),
         };
         let unwritten = self
@@ -2882,7 +2800,7 @@ impl<'w> Oracle<'w> {
             | Op::Drop(_)
             | Op::NewBrief
             | Op::Queue { .. }
-            | Op::Park { .. }
+            | Op::Park(_)
             | Op::ReleaseAll
             | Op::First(_)
             | Op::After { .. }
@@ -2917,21 +2835,16 @@ impl<'w> Oracle<'w> {
                 if self.drafts(who).is_empty() {
                     Op::NewBrief
                 } else {
-                    Op::Park {
-                        pick: first(),
-                        closes: None,
-                    }
+                    Op::Park(first())
                 }
             } else if !self.open_with(who, &["started"]).is_empty() {
                 Op::Report(first())
             } else if !self.open_with(who, &["queued"]).is_empty() {
                 Op::Next
             } else if !self.drafts(who).is_empty() {
-                // Closing the first item there is, so that `file` closes one.
                 Op::Queue {
                     pick: first(),
                     write: true,
-                    closes: Some(first()),
                     after: None,
                     first: false,
                 }
@@ -3394,7 +3307,11 @@ impl<'w> Oracle<'w> {
         // during the push.
         let met = !window && matches!(fault, Some(Fault::WindowOp(_) | Fault::WindowEdit(_)));
         if !met {
-            self.conflicts_stay(who, &conflicts, &subject.closes())?;
+            let deleted = match subject {
+                Subject::Close(id) => Some(*id),
+                _ => None,
+            };
+            self.conflicts_stay(who, &conflicts, deleted)?;
         }
         match subject {
             Subject::Add(token, body) => {
@@ -3862,8 +3779,8 @@ impl<'w> Oracle<'w> {
             | Subject::Report(number, token) => {
                 self.judge_brief_line(who, subject, run, pushed, (*number, token))?;
             }
-            Subject::File(number, closes) => {
-                self.judge_file(who, run, pushed, *number, closes)?;
+            Subject::File(number) => {
+                self.judge_file(who, run, pushed, *number)?;
             }
             Subject::AddTalk(title, words, from) => {
                 self.judge_add_talk(who, run, (offline, fault), (title, words, *from))?;
@@ -4166,14 +4083,13 @@ impl<'w> Oracle<'w> {
     }
 
     /// A `file` run: what it printed, the brief filed in the place it wrote
-    /// to, and the items it says it closed gone from there.
+    /// to.
     fn judge_file(
         &mut self,
         who: Who,
         run: &Run,
         pushed: bool,
         number: u32,
-        closes: &[Id],
     ) -> Result<(), TestCaseError> {
         match run.code {
             Some(0) => {
@@ -4181,7 +4097,7 @@ impl<'w> Oracle<'w> {
                     .stdout
                     .strip_suffix('\n')
                     .and_then(|line| line.strip_prefix(&format!("filed {number} (")));
-                let Some((commits, closed)) = rest.and_then(|rest| rest.split_once(')')) else {
+                let Some(commits) = rest.and_then(|rest| rest.strip_suffix(')')) else {
                     return Err(TestCaseError::fail(format!("file printed {run:?}")));
                 };
                 prop_assert!(
@@ -4190,20 +4106,6 @@ impl<'w> Oracle<'w> {
                             .strip_suffix(" commits")
                             .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 1)),
                     "{:?}",
-                    run
-                );
-                let closed: Vec<Id> = match closed.strip_prefix(" closed ") {
-                    Some(ids) => ids.split(' ').filter_map(|id| id_of('b', id)).collect(),
-                    None => {
-                        prop_assert_eq!(closed, "", "{:?}", run);
-                        Vec::new()
-                    }
-                };
-                prop_assert!(
-                    closed.iter().all(|id| closes.contains(id)),
-                    "file closed {:?}, its brief names {:?}: {:?}",
-                    closed,
-                    closes,
                     run
                 );
                 let place = if pushed { 2 } else { who.slot() };
@@ -4220,31 +4122,7 @@ impl<'w> Oracle<'w> {
                     run,
                     found
                 );
-                let left = self.ids_in(place, 'b');
-                for id in &closed {
-                    prop_assert!(
-                        !left.contains(&id.1),
-                        "{:?} is still there after {:?}",
-                        id,
-                        run
-                    );
-                    let token = self.owners.get(id).cloned();
-                    self.closed.extend(token.clone());
-                    self.closed_in_step[who.slot()].extend(token);
-                }
-                // And none it names is left open unsaid: ids are never
-                // reused, so a named id still there is one `file` skipped.
-                for id in closes {
-                    prop_assert!(
-                        !left.contains(&id.1),
-                        "{:?}, named by brief {}, is still there after {:?}",
-                        id,
-                        number,
-                        run
-                    );
-                }
                 self.depth.briefs_filed += 1;
-                self.depth.closed_by_file += u32::try_from(closed.len()).unwrap();
             }
             Some(1) => {
                 let last = run.stderr.lines().last().unwrap_or_default();
@@ -4254,12 +4132,7 @@ impl<'w> Oracle<'w> {
                     run
                 );
             }
-            // Killed: the items it closes are closed or not.
-            Some(_) | None => {
-                for id in closes {
-                    self.maybe_closed.extend(self.owners.get(id).cloned());
-                }
-            }
+            Some(_) | None => {}
         }
         Ok(())
     }
@@ -4822,7 +4695,7 @@ impl<'w> Oracle<'w> {
             if std::mem::take(&mut self.healing[who.slot()]) {
                 self.depth.kill_after_push_healed += 1;
             }
-            self.conflicts_stay(who, &conflicts, &[])?;
+            self.conflicts_stay(who, &conflicts, None)?;
             self.check_everywhere()?;
         }
         let remote_main = self.world.remote_main();
@@ -5086,7 +4959,6 @@ fn the_traces_get_deep() {
     assert!(depth.briefs_resumed > 0, "{depth:?}");
     assert!(depth.briefs_reported > 0, "{depth:?}");
     assert!(depth.briefs_filed > 0, "{depth:?}");
-    assert!(depth.closed_by_file > 0, "{depth:?}");
     assert!(depth.items_grouped > 0, "{depth:?}");
     assert!(depth.group_met > 0, "{depth:?}");
     assert!(depth.grouped_both_kinds > 0, "{depth:?}");
@@ -5240,7 +5112,6 @@ fn run_claims_and_holds_up_the_next_run() {
             Op::Queue {
                 pick: first(),
                 write: true,
-                closes: None,
                 after: None,
                 first: false,
             },
@@ -5274,7 +5145,6 @@ fn next_runs_while_queue_pushes() {
                 op: Op::Queue {
                     pick: first(),
                     write,
-                    closes: None,
                     after: None,
                     first: false,
                 },
@@ -5299,7 +5169,6 @@ fn next_after_a_queue_whose_brief_was_saved_during_the_push() {
             op: Op::Queue {
                 pick: first(),
                 write: false,
-                closes: None,
                 after: None,
                 first: false,
             },

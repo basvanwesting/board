@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::after;
-use crate::brief::{BadStatus, Brief, NotABacklogId, Stamp, Status, Transition, TransitionError};
+use crate::brief::{BadStatus, Brief, Stamp, Status, Transition, TransitionError};
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::Oid;
@@ -56,9 +56,7 @@ pub(crate) fn new_brief(
 
 /// What `queue` is asked besides the brief.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Queueing<'a> {
-    /// The backlog items it closes (`--closes`).
-    pub closes: Option<&'a [BacklogId]>,
+pub struct Queueing {
     /// What it waits on (`--after`).
     pub after: Option<ItemId>,
     /// Put it first in the queue (`--first`).
@@ -67,21 +65,20 @@ pub struct Queueing<'a> {
     pub worker: Option<Tier>,
 }
 
-/// Queues a draft whose required sections hold text, writing the backlog
-/// items it closes, what it waits on and its place first in the queue when
-/// asked; or puts a queued brief first. Gives what `queue` prints.
+/// Queues a draft whose required sections hold text, writing the requested wait,
+/// queue priority and worker tier, or puts a queued brief first.
+/// Gives what `queue` prints.
 ///
 /// `--first` on a queued brief stands alone (planner, 2026-11-26): its
-/// `closes` was fixed when it was queued, and what it waits on has its own
+/// worker tier was fixed when it was queued, and what it waits on has its own
 /// command. Its `queued:` time stays: the counter is what puts it first.
 pub(crate) fn queue(
     project: &mut Project,
     number: BriefId,
-    asked: Queueing<'_>,
+    asked: Queueing,
     now: Stamp,
 ) -> Result<String, Error> {
     let Queueing {
-        closes,
         after,
         first,
         worker,
@@ -93,9 +90,9 @@ pub(crate) fn queue(
     match file.status() {
         Ok(Status::Draft) => {}
         Ok(Status::Queued) if first => {
-            if closes.is_some() || after.is_some() || worker.is_some() {
+            if after.is_some() || worker.is_some() {
                 return Err(refused(
-                    "it is queued, so --first stands alone: its --closes and --worker were fixed \
+                    "it is queued, so --first stands alone: its --worker was fixed \
                      when it was queued, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
@@ -128,16 +125,16 @@ pub(crate) fn queue(
             )));
         }
         Ok(Status::Parked) => {
-            if closes.is_some() || after.is_some() || worker.is_some() {
+            if after.is_some() || worker.is_some() {
                 return Err(refused(
-                    "it is parked: its --closes, --after and --worker were set at `park`, and \
+                    "it is parked: its --after and --worker were set at `park`, and \
                      `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
             // What `park` asked of it, asked again: a parked brief is edited
             // or placed by hand, and is built with nobody watching.
-            written(project, number, None, None).map_err(refused)?;
+            written(project, number, None).map_err(refused)?;
             let counter = first.then(|| next_first(project));
             let file = project
                 .brief_mut(number)
@@ -161,16 +158,13 @@ pub(crate) fn queue(
         Ok(status) => return Err(refused(format!("it is {status}, not draft or parked"))),
         Err(bad) => return Err(refused(bad_status(&bad))),
     }
-    let closes = written(project, number, closes, after).map_err(refused)?;
+    written(project, number, after).map_err(refused)?;
     let counter = first.then(|| next_first(project));
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
     if let Some(tier) = worker {
         file.brief.set_worker(tier);
-    }
-    if let Some(closes) = &closes {
-        file.brief.set_closes(closes);
     }
     if after.is_some() {
         file.brief.set_after(after);
@@ -188,15 +182,8 @@ pub(crate) fn queue(
 }
 
 /// A draft as `queue` and `park` take it: text in every required section,
-/// the backlog items it closes there (each once), and a wait a write may
-/// make (the `--after` given, else the file's, checked against the
-/// `closes` it gets now too). Gives the `closes` to write, or why not.
-fn written(
-    project: &Project,
-    number: BriefId,
-    closes: Option<&[BacklogId]>,
-    after: Option<ItemId>,
-) -> Result<Option<Vec<BacklogId>>, String> {
+/// and a valid wait (the given `--after` or the file's existing wait).
+fn written(project: &Project, number: BriefId, after: Option<ItemId>) -> Result<(), String> {
     let file = project
         .find_brief(number)
         .map_err(|why| no_brief(number, why))?;
@@ -211,41 +198,23 @@ fn written(
             REQUIRED_SECTIONS.join(", ")
         ));
     }
-    // An id given twice is one item.
-    let closes = closes.map(|ids| {
-        let mut unique: Vec<BacklogId> = Vec::with_capacity(ids.len());
-        for id in ids {
-            if !unique.contains(id) {
-                unique.push(*id);
-            }
-        }
-        unique
-    });
-    for id in closes.iter().flatten() {
-        project
-            .list(ListKind::Backlog)
-            .find(id.get())
-            .map_err(|why| format!("closes {id}: {}", not_one(ListKind::Backlog, id.get(), why)))?;
-    }
     let id = ItemId::Brief(number);
     if let Some(target) = after.or_else(|| after::target_of(project, id))
-        && let Some(why) = after::refusal(project, id, target, closes.as_deref())
+        && let Some(why) = after::refusal(project, id, target)
     {
         return Err(why);
     }
-    Ok(closes)
+    Ok(())
 }
 
 /// Parks a draft whose required sections hold text: `briefs/parked/`,
-/// `status: parked`, with the backlog items it closes and what it waits
-/// on, until the owner's word queues it. Gives what `park` prints.
+/// `status: parked`, with its wait and worker tier, until the owner's word queues it. Gives what `park` prints.
 ///
 /// The refusals of `queue`, as it is the same brief, written whole: a
 /// parked brief is built with nobody watching when released.
 pub(crate) fn park(
     project: &mut Project,
     number: BriefId,
-    closes: Option<&[BacklogId]>,
     after: Option<ItemId>,
     worker: Option<Tier>,
     now: Stamp,
@@ -259,15 +228,12 @@ pub(crate) fn park(
         Ok(status) => return Err(refused(format!("it is {status}, not draft"))),
         Err(bad) => return Err(refused(bad_status(&bad))),
     }
-    let closes = written(project, number, closes, after).map_err(refused)?;
+    written(project, number, after).map_err(refused)?;
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
     if let Some(tier) = worker {
         file.brief.set_worker(tier);
-    }
-    if let Some(closes) = &closes {
-        file.brief.set_closes(closes);
     }
     if after.is_some() {
         file.brief.set_after(after);
@@ -294,7 +260,7 @@ pub(crate) fn queue_parked(project: &mut Project, now: Stamp) -> Result<String, 
     // All or none, as `done` and `drop` are: one that `park` would refuse
     // now (edited or placed by hand) is named, and none is released.
     for number in &numbers {
-        written(project, *number, None, None)
+        written(project, *number, None)
             .map_err(|why| Error::Refused(format!("queue --parked: {number}: {why}")))?;
     }
     for number in &numbers {
@@ -561,7 +527,7 @@ pub(crate) fn set_after(
         }
     }
     if let Some(target) = target
-        && let Some(why) = after::refusal(project, id, target, None)
+        && let Some(why) = after::refusal(project, id, target)
     {
         return Err(refused(why));
     }
@@ -671,8 +637,7 @@ pub(crate) fn report(
 pub enum Commits {
     /// `--no-commits`: the brief changed nothing in the repository.
     Skipped,
-    /// `--not-built`: the brief built nothing, as a premise failed; what
-    /// it closes is not resolved and stays.
+    /// `--not-built`: the brief built nothing, as a premise failed.
     NotBuilt,
     /// The commits reachable from `HEAD` of `repository` that carry the
     /// brief's trailer.
@@ -682,15 +647,12 @@ pub enum Commits {
     NoRepository { at: PathBuf, said: String },
 }
 
-/// What `file` did; prints as `filed 128 (3 commits) closed b41 b52`.
+/// What `file` did; prints as `filed 128 (3 commits)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filed {
     pub number: BriefId,
-    /// `None` for a brief filed with `--no-commits`. Never zero: a brief
-    /// without a commit is not filed.
+    /// Counted commits, or `None` when the commit check was waived.
     pub commits: Option<NonZeroUsize>,
-    /// The backlog items whose files were deleted.
-    pub closed: Vec<BacklogId>,
     /// Filed with `--not-built`.
     pub not_built: bool,
 }
@@ -704,24 +666,14 @@ impl fmt::Display for Filed {
             Some(n) if n.get() == 1 => f.write_str("1 commit")?,
             Some(n) => write!(f, "{n} commits")?,
         }
-        f.write_str(")")?;
-        if !self.closed.is_empty() {
-            let ids: Vec<String> = self.closed.iter().map(BacklogId::to_string).collect();
-            write!(f, " closed {}", ids.join(" "))?;
-        }
-        Ok(())
+        f.write_str(")")
     }
 }
 
-/// Files a reported brief: deletes the backlog items its `closes:` names,
-/// stamps it filed and moves it to `briefs/done/`, all in one commit.
+/// Files a reported brief: stamps it filed and moves it to `briefs/done/`, all in one commit.
 ///
 /// The commits are checked after the status, so a brief that is not
 /// reported says so rather than that it has no commits.
-///
-/// An item `closes:` names that is gone already (dropped meanwhile, or
-/// deleted by hand) is skipped: the brief is what is filed, and the item is
-/// closed either way.
 pub(crate) fn file(
     project: &mut Project,
     number: BriefId,
@@ -758,25 +710,8 @@ pub(crate) fn file(
             )));
         }
     };
-    let closes = file.brief.closes().map_err(|NotABacklogId(word)| {
-        refused(format!(
-            "its `closes:` names `{}`, which is no backlog id; fix the header first",
-            word.escape_debug()
-        ))
-    })?;
-    // A brief not built resolved nothing: what it names stays, for the
-    // planner to add the premise that failed to (planner, 2026-11-26).
-    // `--no-commits` still closes them: a brief that changed nothing in
-    // the repository, an investigation, is done.
-    let closed: Vec<BacklogId> = closes
-        .into_iter()
-        .filter(|_| !not_built)
-        .filter(|id| project.list(ListKind::Backlog).get(id.get()).is_some())
-        .collect();
-    for id in &closed {
-        project.list_mut(ListKind::Backlog).remove(id.get());
-        project.touched(ListId::Backlog(*id));
-    }
+    // A backlog item can span several briefs, so the planner drops it once
+    // all covering briefs are queued or parked. Filing only changes the brief.
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
@@ -785,7 +720,6 @@ pub(crate) fn file(
     Ok(Filed {
         number,
         commits,
-        closed,
         not_built,
     })
 }
@@ -1545,13 +1479,6 @@ mod tests {
 
     // ---- briefs ----
 
-    fn closing(closes: Option<&[BacklogId]>) -> Queueing<'_> {
-        Queueing {
-            closes,
-            ..Queueing::default()
-        }
-    }
-
     const SECTIONS: &str = "# Title\n## Task\nt\n## Design\nd\n## Premises\np\n## Out of scope\no\n\
                             ## Verification\nv\n## Not doable by the worker\nn\n## Worker protocol\nw\n";
 
@@ -1617,12 +1544,11 @@ mod tests {
     fn queue_stamps_a_draft_with_text_in_every_required_section() {
         let draft = format!("id: 1\nstatus: draft\n\n{SECTIONS}");
         let mut shop = with_briefs(&[("briefs/1-a.md", &draft)], &[41, 52]);
-        let closes = [backlog(52), backlog(41), backlog(52)];
         assert_eq!(
             queue(
                 &mut shop,
                 BriefId::new(1),
-                closing(Some(&closes)),
+                Queueing::default(),
                 at("2026-11-20T16:40:12Z")
             )
             .unwrap(),
@@ -1630,23 +1556,9 @@ mod tests {
         );
         assert_eq!(
             text_of(&shop, "briefs/1-a.md"),
-            format!(
-                "id: 1\nstatus: queued\ncloses: b52, b41\nqueued: 2026-11-20T16:40:12Z\n\n{SECTIONS}"
-            )
+            format!("id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\n\n{SECTIONS}")
         );
         assert_eq!(changed(&shop), ["shop/briefs/1-a.md"]);
-
-        // Without --closes a `closes:` written by hand stays.
-        let by_hand = format!("id: 2\nstatus: draft\ncloses: b9\n\n{SECTIONS}");
-        let mut shop = with_briefs(&[("briefs/2-b.md", &by_hand)], &[]);
-        queue(
-            &mut shop,
-            BriefId::new(2),
-            Queueing::default(),
-            at("2026-11-20T16:40:12Z"),
-        )
-        .unwrap();
-        assert!(text_of(&shop, "briefs/2-b.md").contains("\ncloses: b9\n"));
     }
 
     #[test]
@@ -1682,33 +1594,27 @@ mod tests {
                 ("briefs/done/3-a.md", &full("draft")),
                 ("briefs/4-a.md", SECTIONS),
                 ("briefs/5-a.md", &full("wip")),
-                ("briefs/6-a.md", &full("draft")),
             ],
             &[1],
         );
         let now = at("2026-11-20T16:40:12Z");
-        let mut queue_one = |number: u32, closes: Option<&[BacklogId]>| {
-            refused(queue(&mut shop, BriefId::new(number), closing(closes), now))
+        let mut queue_one = |number: u32| {
+            refused(queue(
+                &mut shop,
+                BriefId::new(number),
+                Queueing::default(),
+                now,
+            ))
         };
+        assert_eq!(queue_one(1), "queue 1: it is queued, not draft or parked");
         assert_eq!(
-            queue_one(1, None),
-            "queue 1: it is queued, not draft or parked"
-        );
-        assert_eq!(
-            queue_one(2, None),
+            queue_one(2),
             "queue 2: 2 is on 2 files; fix the duplicate first"
         );
-        assert_eq!(
-            queue_one(3, None),
-            "queue 3: it is filed, not draft or parked"
-        );
-        assert_eq!(queue_one(4, None), "queue 4: it has no `status:` line");
-        assert_eq!(queue_one(5, None), "queue 5: its status `wip` is unknown");
-        assert_eq!(queue_one(7, None), "queue 7: no such brief");
-        assert_eq!(
-            queue_one(6, Some(&[backlog(2)])),
-            "queue 6: closes b2: no such backlog item"
-        );
+        assert_eq!(queue_one(3), "queue 3: it is filed, not draft or parked");
+        assert_eq!(queue_one(4), "queue 4: it has no `status:` line");
+        assert_eq!(queue_one(5), "queue 5: its status `wip` is unknown");
+        assert_eq!(queue_one(7), "queue 7: no such brief");
         assert_eq!(changed(&shop), Vec::<String>::new());
     }
 
@@ -2018,41 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn file_closes_the_backlog_items_and_moves_the_brief_to_done() {
-        let reported = "id: 1\nstatus: reported\ncloses: b41, b9, b52\n\n# T\n";
-        let mut shop = with_briefs(&[("briefs/1-a.md", reported)], &[41, 52, 60]);
-        let filed = file(&mut shop, BriefId::new(1), &counted(3), at(T)).unwrap();
-        // b9 was dropped since the brief was queued: skipped.
-        assert_eq!(filed.to_string(), "filed 1 (3 commits) closed b41 b52");
-        // A closed item's file is deleted, as on `drop`.
-        assert_eq!(file_text(&shop, "b41"), None);
-        assert_eq!(file_text(&shop, "b52"), None);
-        assert_eq!(file_text(&shop, "b60").unwrap(), backlog_file(60, "x"));
-        assert_eq!(
-            paths(&shop),
-            [
-                "shop/backlog/b41.md",
-                "shop/backlog/b52.md",
-                "shop/briefs/1-a.md",
-                "shop/briefs/done/1-a.md"
-            ]
-        );
-        assert_eq!(
-            shop.bytes(&BoardPath::parse("shop/briefs/1-a.md").unwrap()),
-            None
-        );
-        assert_eq!(
-            text_of(&shop, "briefs/done/1-a.md"),
-            format!("id: 1\nstatus: filed\ncloses: b41, b9, b52\nfiled: {T}\n\n# T\n")
-        );
-        assert_eq!(
-            shop.find_brief(BriefId::new(1)).unwrap().status(),
-            Ok(Status::Filed)
-        );
-    }
-
-    #[test]
-    fn file_without_closes_leaves_the_backlog_alone() {
+    fn file_prints_the_commit_count_and_moves_the_brief() {
         let mut shop = with_briefs(&[("briefs/1-a.md", "status: reported\n")], &[]);
         let filed = file(&mut shop, BriefId::new(1), &Commits::Skipped, at(T)).unwrap();
         assert_eq!(filed.to_string(), "filed 1 (no commits)");
@@ -2071,7 +1943,6 @@ mod tests {
         let files = [
             ("briefs/1-a.md", "status: started\n"),
             ("briefs/2-a.md", "status: reported\n"),
-            ("briefs/3-a.md", "status: reported\ncloses: b4l\n"),
             ("briefs/done/5-a.md", "status: filed\n"),
             ("briefs/6-a.md", "status: reported\n"),
             ("briefs/done/6-b.md", ""),
@@ -2081,7 +1952,6 @@ mod tests {
         let refusals: Vec<String> = [
             (1, counted(2)),
             (2, counted(0)),
-            (3, counted(1)),
             (5, counted(1)),
             (6, counted(1)),
             (7, counted(1)),
@@ -2102,7 +1972,6 @@ mod tests {
                 "file 2: no commit reachable from HEAD in /w/shop has the trailer `Brief: 2`; \
                  the worker puts it on every commit of the brief (--no-commits files a brief \
                  that changed nothing there)",
-                "file 3: its `closes:` names `b4l`, which is no backlog id; fix the header first",
                 "file 5: it is filed, not reported",
                 "file 6: 6 is on 2 files; fix the duplicate first",
                 "file 7: it has no `status:` line",

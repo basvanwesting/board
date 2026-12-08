@@ -13,7 +13,7 @@
 //! planner's to keep going, and nothing claims it.
 
 use crate::brief::Status;
-use crate::id::{BacklogId, ItemId, ListId};
+use crate::id::{ItemId, ListId};
 use crate::project::Project;
 use crate::talk::TalkStatus;
 
@@ -52,7 +52,7 @@ pub(crate) fn target_of(project: &Project, id: ItemId) -> Option<ItemId> {
 
 /// Whether a wait on `target` is over: a brief that is reported or filed, a
 /// talk that is filed, or no file with that id on the board (a chore done,
-/// a backlog item dropped or closed, a brief or talk deleted by hand, or an
+/// a backlog item dropped, a brief or talk deleted by hand, or an
 /// id never given: a hand-written `after:` the write-time check never saw,
 /// which so holds nothing up). One rule for every kind of target.
 pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
@@ -85,34 +85,10 @@ pub(crate) fn waits_on(project: &Project, id: ItemId) -> Option<ItemId> {
 
 /// Why `id` may not wait on `target`, the file aside: itself, or a target
 /// whose own chain of `after:` leads back to `id`, which would never be
-/// claimed, and for a brief a backlog item its `closes:` names, which goes
-/// only when the brief is filed: the `closes` it is about to get (a
-/// `queue --closes`), else what its file says. `None` when it may.
-pub(crate) fn refusal(
-    project: &Project,
-    id: ItemId,
-    target: ItemId,
-    closes: Option<&[BacklogId]>,
-) -> Option<String> {
+/// claimed. `None` when it may.
+pub(crate) fn refusal(project: &Project, id: ItemId, target: ItemId) -> Option<String> {
     if target == id {
         return Some(format!("{id} cannot wait on itself"));
-    }
-    if let (ItemId::Brief(number), ItemId::Backlog(item)) = (id, target) {
-        let closed = match closes {
-            Some(closes) => closes.contains(&item),
-            None => project
-                .briefs()
-                .iter()
-                .filter(|file| file.name.number() == number)
-                .any(|file| {
-                    file.brief
-                        .closes()
-                        .is_ok_and(|closes| closes.contains(&item))
-                }),
-        };
-        if closed {
-            return Some(closing(id, target));
-        }
     }
     let mut seen = vec![target];
     let mut at = target;
@@ -133,12 +109,6 @@ pub(crate) fn refusal(
         at = next;
     }
     None
-}
-
-/// Why a brief may not wait on a backlog item it closes: the item goes only
-/// when the brief is filed, so the wait would never be over.
-fn closing(id: ItemId, target: ItemId) -> String {
-    format!("{id} closes {target}, which goes only when {id} is filed, so it would wait for ever")
 }
 
 /// A chore's or backlog item's id as the lists take it.

@@ -27,7 +27,7 @@ pub mod tui;
 pub use board::{
     Board, BriefRow, CommitCheck, Fetcher, ListRow, Next, Shown, Snapshot, TalkRow, UnknownShown,
 };
-pub use brief::{BadStatus, Brief, NotABacklogId, Stamp, Status, Transition, TransitionError};
+pub use brief::{BadStatus, Brief, Stamp, Status, Transition, TransitionError};
 pub use doc::{EmptyText, EntryText, Section, SplitsSection, Text};
 pub use error::{Error, Exit};
 pub use id::{BacklogId, BriefId, ChoreId, InvalidId, ItemId, ListId, ListKind, TalkFrom, TalkId};

@@ -423,10 +423,9 @@ impl Board {
         Ok(self.path(&path))
     }
 
-    /// Queues a draft, writing what `asked` gives (the backlog items it
-    /// closes, what it waits on, first in the queue), or puts a queued brief
-    /// first; gives what it did, as `queued 128`.
-    pub fn queue(&self, id: BriefId, asked: Queueing<'_>) -> Result<String, Error> {
+    /// Queues a draft, writing the options in `asked`, or puts a queued
+    /// brief first. Gives what it did, as `queued 128`.
+    pub fn queue(&self, id: BriefId, asked: Queueing) -> Result<String, Error> {
         let now = now()?;
         self.local_first("queue", &|tx| {
             if let Some(target) = asked.after {
@@ -441,7 +440,6 @@ impl Board {
     pub fn park(
         &self,
         id: BriefId,
-        closes: Option<&[BacklogId]>,
         after: Option<ItemId>,
         worker: Option<Tier>,
     ) -> Result<String, Error> {
@@ -450,7 +448,7 @@ impl Board {
             if let Some(target) = after {
                 tx.require_given(&format!("park {id}"), target)?;
             }
-            let parked = ops::park(&mut tx.project, id, closes, after, worker, now)?;
+            let parked = ops::park(&mut tx.project, id, after, worker, now)?;
             Ok((parked.clone(), parked))
         })
     }
@@ -581,8 +579,7 @@ impl Board {
         })
     }
 
-    /// Files a reported brief: the backlog items it closes are deleted, and
-    /// it moves to `briefs/done/`, in one commit.
+    /// Files a reported brief by moving it to `briefs/done/` in one commit.
     ///
     /// The commits are counted before the write, in the repository the
     /// command runs in: they are the worker's, not the board's, and a write
@@ -801,7 +798,7 @@ pub enum CommitCheck {
     Trailer,
     /// `--no-commits`: the brief changed nothing in the repository.
     Skip,
-    /// `--not-built`: no commits looked for, and nothing it closes deleted.
+    /// `--not-built`: the brief built nothing, so no commits are looked for.
     NotBuilt,
 }
 

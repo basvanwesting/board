@@ -248,20 +248,14 @@ fn a_brief_of_the_root_commit_counts_whatever_log_show_root_says() {
 // ---- queue ----
 
 #[test]
-fn queue_stamps_the_draft_and_writes_what_it_closes() {
+fn queue_stamps_the_draft() {
     let world = World::new();
     let a = world.a();
-    a.board(&["add", "backlog", "one"]).ok();
-    a.board(&["add", "backlog", "two"]).ok();
     new_brief(&a, "x");
     write_sections(&a, "proj/briefs/1-x.md");
-    assert_eq!(
-        a.board(&["queue", "1", "--closes", "b2,b1"]).ok(),
-        "queued 1\n"
-    );
+    assert_eq!(a.board(&["queue", "1"]).ok(), "queued 1\n");
     let file = "proj/briefs/1-x.md";
     assert_eq!(header(&world, file, "status").as_deref(), Some("queued"));
-    assert_eq!(header(&world, file, "closes").as_deref(), Some("b2, b1"));
     a_stamp(header(&world, file, "queued"));
     assert!(text(world.remote_file(file)).ends_with(SECTIONS));
     // The sections written by hand are committed first.
@@ -285,10 +279,6 @@ fn queue_refuses_what_is_not_a_written_draft() {
          needs a line\n"
     );
     write_sections(&a, "proj/briefs/1-x.md");
-    assert_eq!(
-        a.board(&["queue", "1", "--closes", "b4"]).failed(1),
-        "board: queue 1: closes b4: no such backlog item\n"
-    );
     a.board(&["queue", "1"]).ok();
     assert_eq!(
         a.board(&["queue", "1"]).failed(1),
@@ -298,14 +288,23 @@ fn queue_refuses_what_is_not_a_written_draft() {
         a.board(&["queue", "2"]).failed(1),
         "board: queue 2: no such brief\n"
     );
-    for args in [
-        &["queue", "b1"][..],
-        &["queue", "1", "--closes", "c1"],
-        &["queue"],
-    ] {
+    for args in [&["queue", "b1"][..], &["queue"]] {
         a.board(args).failed(2);
     }
     assert_eq!(world.remote_log()[0], "proj: queued 1");
+}
+
+#[test]
+fn queue_and_park_reject_the_removed_closes_flag() {
+    let world = World::new();
+    let a = world.a();
+    a.board(&["add", "backlog", "one"]).ok();
+    new_brief(&a, "x");
+    write_sections(&a, "proj/briefs/1-x.md");
+    for command in ["queue", "park"] {
+        let said = a.board(&[command, "1", "--closes", "b1"]).failed(2);
+        assert!(said.contains("unexpected argument '--closes'"), "{said}");
+    }
 }
 
 /// Offline a queue is committed on the clone, and the next write that
@@ -799,15 +798,17 @@ fn commit(machine: &Machine, message: &str) {
 }
 
 #[test]
-fn file_counts_the_trailer_closes_the_backlog_and_moves_the_brief() {
+fn file_counts_the_trailer_and_preserves_a_legacy_header_and_backlog() {
     let world = World::new();
     let a = world.a();
-    for item in ["one", "two", "three"] {
-        a.board(&["add", "backlog", item]).ok();
-    }
-    reported(&a, 1, "x", &["--closes", "b1,b3"]);
-    // b3 goes before the brief is filed: skipped.
-    a.board(&["drop", "b3"]).ok();
+    a.board(&["add", "backlog", "one"]).ok();
+    reported(&a, 1, "x", &[]);
+    let path = "proj/briefs/1-x.md";
+    let reported = text(a.file(path));
+    let legacy = "closes:  b1, arbitrary text  \r\n";
+    a.write(path, reported.replacen("\n\n", &format!("\n{legacy}\n"), 1));
+    let backlog = world.remote_blobs("proj/backlog");
+    assert_eq!(backlog.len(), 1);
     // Counted: the trailer on a line of its own, trailing blanks allowed.
     commit(&a, "Fix the login\n\nBrief: 1");
     commit(&a, "Fix the logout\n\nCo-Authored-By: x\nBrief: 1  ");
@@ -817,18 +818,18 @@ fn file_counts_the_trailer_closes_the_backlog_and_moves_the_brief() {
     commit(&a, "Other\n\nBrief: 1, 2");
     // The user's grep settings do not change what is counted.
     a.git(&a.proj(), ["config", "grep.patternType", "fixed"]);
+    a.board(&["sync"]).ok();
     let log = world.remote_log();
 
-    assert_eq!(
-        a.board(&["file", "1"]).ok(),
-        "filed 1 (2 commits) closed b1\n"
-    );
+    assert_eq!(a.board(&["file", "1"]).ok(), "filed 1 (2 commits)\n");
     assert_eq!(world.remote_file("proj/briefs/1-x.md"), None);
     let file = "proj/briefs/done/1-x.md";
     assert_eq!(header(&world, file, "status").as_deref(), Some("filed"));
     a_stamp(header(&world, file, "filed"));
-    assert!(text(world.remote_file(file)).ends_with("## Report\nDone.\n"));
-    assert_eq!(world.remote_files("proj/backlog"), ["proj/backlog/b2.md"]);
+    let filed = text(world.remote_file(file));
+    assert!(filed.contains(&format!("\n{legacy}")));
+    assert!(filed.ends_with("## Report\nDone.\n"));
+    assert_eq!(world.remote_blobs("proj/backlog"), backlog);
     // One commit.
     assert_eq!(world.remote_log()[..2], ["proj: filed 1", &log[0][..]]);
     in_step(&world, &a);
@@ -918,13 +919,13 @@ fn file_offline_waits_on_the_clone() {
     let world = World::new();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
-    reported(&a, 1, "x", &["--closes", "b1"]);
+    reported(&a, 1, "x", &[]);
     commit(&a, "Fix\n\nBrief: 1");
     a.set_online(false);
     let ran = a.board(&["file", "1"]);
     assert_eq!(
         (ran.code, ran.stdout.as_slice()),
-        (0, &b"filed 1 (1 commit) closed b1\n"[..])
+        (0, &b"filed 1 (1 commit)\n"[..])
     );
     assert!(
         ran.stderr.starts_with("board: not pushed: 1 commit ("),
@@ -946,19 +947,22 @@ fn file_offline_waits_on_the_clone() {
     );
     assert_eq!(world.remote_file("proj/briefs/1-x.md"), None);
     assert!(world.remote_file("proj/briefs/done/1-x.md").is_some());
-    assert_eq!(world.remote_files("proj/backlog"), ["proj/backlog/b2.md"]);
+    assert_eq!(
+        world.remote_files("proj/backlog"),
+        ["proj/backlog/b1.md", "proj/backlog/b2.md"]
+    );
     in_step(&world, &a);
 }
 
-/// The other clone drops an item the brief closes while `file` pushes:
-/// `file` is made again on what the remote has then, and skips the item.
+/// The other clone drops a backlog item while `file` pushes. Both writes
+/// land when filing retries on the new remote tip.
 #[test]
-fn an_item_dropped_while_file_pushes_is_skipped() {
+fn an_item_drop_and_a_concurrent_file_both_land() {
     let world = World::new();
     let (a, b) = (world.a(), world.b());
     a.board(&["add", "backlog", "one"]).ok();
     a.board(&["add", "backlog", "two"]).ok();
-    reported(&a, 1, "x", &["--closes", "b1,b2"]);
+    reported(&a, 1, "x", &[]);
     commit(&a, "Fix\n\nBrief: 1");
     b.board(&["sync"]).ok();
     a.hook_once(
@@ -968,11 +972,11 @@ fn an_item_dropped_while_file_pushes_is_skipped() {
     let ran = a.board(&["file", "1"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(ran.stderr.ends_with("board: retry 2/2\n"), "{ran:?}");
-    assert_eq!(ran.stdout, b"filed 1 (1 commit) closed b2\n");
+    assert_eq!(ran.stdout, b"filed 1 (1 commit)\n");
     let window = |name: &str| fs::read_to_string(world.dir().join(name)).unwrap();
     assert_eq!(window("window.code"), "0\n");
     assert_eq!(window("window.out"), "dropped b1\n");
-    assert_eq!(world.remote_files("proj/backlog"), Vec::<String>::new());
+    assert_eq!(world.remote_files("proj/backlog"), ["proj/backlog/b2.md"]);
     assert!(world.remote_file("proj/briefs/done/1-x.md").is_some());
     in_step(&world, &a);
 }
@@ -984,12 +988,12 @@ fn a_file_that_landed_unheard_is_not_made_twice() {
     let world = World::new();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
-    reported(&a, 1, "x", &["--closes", "b1"]);
+    reported(&a, 1, "x", &[]);
     commit(&a, "Fix\n\nBrief: 1");
     a.hook_once("pre-push", pre_push::LOST_ACK);
     let ran = a.board(&["file", "1"]);
     assert_eq!(ran.code, 0, "{ran:?}");
-    assert_eq!(ran.stdout, b"filed 1 (1 commit) closed b1\n");
+    assert_eq!(ran.stdout, b"filed 1 (1 commit)\n");
     assert!(!a.has_hook("pre-push"));
     assert_eq!(
         world

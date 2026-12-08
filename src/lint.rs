@@ -49,8 +49,8 @@ pub enum Problem {
     NoTitle,
     /// An `after:` that is no id, as found: it holds nothing up.
     BadAfter(String),
-    /// An `after:` a write would refuse: the item itself, a loop, or a
-    /// backlog item the brief closes, none of which would ever be over
+    /// An `after:` a write would refuse: the item itself or a loop,
+    /// either of which would wait forever
     /// (`after::refusal`). The highest id ever given
     /// is not checked: only a write reads history, and an `after:` to an id
     /// never given has no file, so it holds nothing up.
@@ -248,7 +248,7 @@ fn wait(project: &Project, id: ItemId, value: Option<&[u8]>) -> Option<Problem> 
         None => Some(Problem::BadAfter(
             String::from_utf8_lossy(value).into_owned(),
         )),
-        Some(target) => after::refusal(project, id, target, None).map(Problem::Wait),
+        Some(target) => after::refusal(project, id, target).map(Problem::Wait),
     }
 }
 

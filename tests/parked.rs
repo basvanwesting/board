@@ -64,16 +64,11 @@ fn header(file: &str, key: &str) -> Option<String> {
 fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
     let world = World::new();
     let a = world.a();
-    a.board(&["add", "backlog", "Fix the typo"]).ok();
     a.board(&["add", "chore", "Deploy"]).ok();
     draft(&a, 1);
     let before = text(world.remote_file("proj/briefs/1-b.md"));
     let commits = world.remote_log().len();
-    assert_eq!(
-        a.board(&["park", "1", "--closes", "b1", "--after", "c1"])
-            .ok(),
-        "parked 1\n"
-    );
+    assert_eq!(a.board(&["park", "1", "--after", "c1"]).ok(), "parked 1\n");
     assert_eq!(world.remote_log().len(), commits + 1);
     assert_eq!(world.remote_file("proj/briefs/1-b.md"), None);
     assert_eq!(
@@ -86,13 +81,12 @@ fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
         header(&file, "parked").is_some_and(|at| at.ends_with('Z')),
         "{file}"
     );
-    assert_eq!(header(&file, "closes").as_deref(), Some("b1"));
     assert_eq!(header(&file, "after").as_deref(), Some("c1"));
     // The rest byte for byte.
     let rest = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|line| {
-                !["status: ", "parked: ", "closes: ", "after: "]
+                !["status: ", "parked: ", "after: "]
                     .iter()
                     .any(|key| line.starts_with(key))
             })
@@ -127,10 +121,6 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
         (
             &["park", "3", "--after", "3"],
             "board: park 3: 3 cannot wait on itself\n",
-        ),
-        (
-            &["park", "3", "--closes", "b9"],
-            "board: park 3: closes b9: no such backlog item\n",
         ),
     ] {
         assert_eq!(a.board(args).failed(1), why, "{args:?}");
@@ -177,12 +167,12 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
     let mut rest = [take(&a), take(&a)];
     rest.sort();
     assert_eq!(rest, ["1-b.md", "3-b.md"]);
-    // --closes and --after were set at `park`: refused, nothing moved.
+    // --after and --worker were set at `park`: refused, nothing moved.
     a.board(&["add", "backlog", "x"]).ok();
     parked(&a, 4, &[]);
     let files = world.remote_blobs("proj");
     for args in [
-        &["queue", "4", "--closes", "b1"][..],
+        &["queue", "4", "--worker", "deep"][..],
         &["queue", "4", "--after", "b1"],
     ] {
         let said = a.board(args).failed(1);
@@ -224,7 +214,7 @@ fn queue_parked_releases_all_in_one_commit() {
     for args in [
         &["queue", "4", "--parked"][..],
         &["queue", "--parked", "--first"],
-        &["queue", "--parked", "--closes", "b1"],
+        &["queue", "--parked", "--worker", "deep"],
         &["queue"],
     ] {
         let said = a.board(args).failed(2);
@@ -295,16 +285,12 @@ fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
 }
 
 #[test]
-fn file_not_built_keeps_what_the_brief_closes() {
+fn file_not_built_has_its_own_outcome_and_conflicts_with_no_commits() {
     let world = World::new();
     let a = world.a();
-    for item in ["one", "two"] {
-        a.board(&["add", "backlog", item]).ok();
-    }
-    for (number, closes) in [(1, "b1"), (2, "b2")] {
+    for number in [1, 2] {
         draft(&a, number);
-        a.board(&["queue", &number.to_string(), "--closes", closes])
-            .ok();
+        a.board(&["queue", &number.to_string()]).ok();
         a.board(&["next"]).ok();
         a.board_with_input(&["report", &number.to_string()], b"Not built: p failed.\n")
             .ok();
@@ -313,13 +299,11 @@ fn file_not_built_keeps_what_the_brief_closes() {
         a.board(&["file", "1", "--not-built"]).ok(),
         "filed 1 (not built)\n"
     );
-    assert!(world.remote_file("proj/backlog/b1.md").is_some());
     assert!(world.remote_file("proj/briefs/done/1-b.md").is_some());
     assert_eq!(
         a.board(&["file", "2", "--no-commits"]).ok(),
-        "filed 2 (no commits) closed b2\n"
+        "filed 2 (no commits)\n"
     );
-    assert_eq!(world.remote_file("proj/backlog/b2.md"), None);
     let said = a
         .board(&["file", "2", "--no-commits", "--not-built"])
         .failed(2);

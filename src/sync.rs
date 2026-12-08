@@ -409,7 +409,7 @@ impl Tx<'_> {
 ///
 /// History is the counter: one past this, past the files there now and
 /// past [`list_mark`] is the next id. A deleted item would otherwise free
-/// its id, and a `closes b41` or a note somewhere would then name a new
+/// its id, and an `after: b41` or a note somewhere would then name a new
 /// item. Rejected: a counter file, which a hand edit makes stale and which
 /// says again what history says. A path is read by the one path grammar.
 fn item_mark(

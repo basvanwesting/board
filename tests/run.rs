@@ -893,7 +893,7 @@ fn a_run_that_cannot_start_blocks_its_brief() {
 }
 
 /// `--worker` on `queue` and `park`; refused on a parked brief's release,
-/// as `--closes` and `--after` are, and a usage error for what is no tier.
+/// as `--after` is, and a usage error for what is no tier.
 #[test]
 fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     let world = World::new();
@@ -914,7 +914,7 @@ fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     assert_eq!(header(&parked, "worker").as_deref(), Some("fast"));
     assert_eq!(
         a.board(&["queue", "2", "--worker", "deep"]).failed(1),
-        "board: queue 2: it is parked: its --closes, --after and --worker were set at `park`, \
+        "board: queue 2: it is parked: its --after and --worker were set at `park`, \
          and `board after` changes what it waits on\n"
     );
     assert_eq!(a.board(&["queue", "--parked", "--worker", "deep"]).code, 2);

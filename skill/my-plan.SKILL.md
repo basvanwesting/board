@@ -28,18 +28,18 @@ Run from the project directory, including for sweeps. Nested projects have their
 
 ### Briefs and parked briefs
 
-The planner owns Design. The worker records its status and report through `board`. Park finished briefs for unattended builds on the user's release. Edit parked files by hand like drafts. `board run` skips them and `board ls briefs` omits them. Use `board ls briefs --status parked`.
-- On rejection, if the brief closes backlog items, leave them open and append the rejection to each with `board amend <id>`. Otherwise add `board add backlog "<text>" --group "Spinoff" --from <id> --body`, stdin the outstanding `Decision:` line followed by the Task. Then delete the parked file by hand.
+The planner owns Design. The worker reports through `board`. Park finished briefs for unattended builds on the user's release. Edit them like drafts. `board run` skips them. List them with `board ls briefs --status parked`.
+- On rejection, add `board add backlog "<text>" --group "Spinoff" --from <id> --body`, stdin the outstanding `Decision:` line followed by the Task. Then delete the parked file by hand.
 - Filed briefs awaiting the user's push appear with open briefs. `board ls briefs --status unpushed` selects that git label.
 
 ### Talks
 
-Give an open design question an ID before conversation moves on. `board ls talks` lists open talks, `board ls talks --status asked` the longest-waiting questions first.
+Give each design question an ID. `board ls talks` shows open talks and `board ls talks --status asked` shows oldest questions first.
 - From the user's words, use `board add talk "<text>"`, stdin their verbatim need, and name the ID in your reply. A brief queued this turn is already the pointer. A plain request to add a backlog item goes straight there.
-- When the user takes up backlog, or you ask about an item/report finding/deviation, use `board add talk "<text>" --from <id>`. Stdin quotes the source as a question. It starts asked. Never enter source text as the user's words. It stays open until closed or dropped.
+- When the user takes up backlog, or you ask about an item/report finding/deviation, use `board add talk "<text>" --from <id>`. Stdin quotes the source as a question. It starts asked. Never enter source text as the user's words. The backlog item stays open until exhausted into briefs or dropped.
 - Before the turn ends, put each question (including a proposed design) and its options verbatim on stdin of `board ask <id>`. Record answers and further user words verbatim via `board amend <id>`. Re-ask open questions. Enter only questions as planner: a summary can look like an unmade decision. The tool attributes entries.
 - Use `board retitle <id> "<text>"` as scope changes. A user-created discussing talk you neither added nor were asked to add is their TODO. In a later session the owner entries look alike: leave discussing talks alone until raised.
-- Approved: write the briefs, then `board file <id> "<text>"` naming them. Never put a talk in `closes:`. On the user's word, set aside via `board add backlog "<text>" --group "<name>" --from <id>` in a user group and file the talk naming the item. On their word, file a dropped talk with the reason or one kept as built saying so. Filed records stay in `talks/done/`.
+- Approved: write the briefs, then `board file <id> "<text>"` naming them. On the user's word, set aside via `board add backlog "<text>" --group "<name>" --from <id>` in a user group and file the talk naming the item. On their word, file a dropped talk with the reason or one kept as built saying so. Filed records stay in `talks/done/`.
 
 ### Backlog and report findings
 
@@ -79,21 +79,23 @@ Use these definitions when giving a draft its fresh read.
 
 1. Agree on Design before drafting, except for parked findings and light briefs. Recover the exact Prompt or Finding from the talk and its sources. If absent, ask for one sentence. A pointer to a planner-written item supplies no need.
 2. **Draft, fresh read, queue.**
-   - `board new brief <slug>` -> fill the full template -> run `Fresh read` -> `board queue <id>` (use `board queue <id> --closes b41,b52` if resolving backlog items).
+   - `board new brief <slug>` -> fill the full template -> run `Fresh read` -> `board queue <id>`.
    - **Worker tier** (`board agents`): use `board queue <id> --worker fast` for a mechanical, fully specified full brief; `board queue <id> --worker deep` for an investigation (`board park <id> --worker deep` if parked); omit for default (`standard` for full, `fast` for light).
    - **Reply on queueing** (one block): Design choices marked as planner's, any rebutted fresh-read findings (skip fixed ones), who gave the fresh read, and (without `my-run`) a note that the `my-run` session starts it on its next turn (run exit or user message). The user can correct your marked choices by amendment. Wait only for a contradiction with the user's words.
+   - **Backlog conversion:** keep the item through drafting and Fresh read. If work remains, rewrite its scope with `board amend <id> --replace`. Once all covering briefs are queued or parked, retarget any waits on the item to the brief that fulfills them (check `board ls` and parked briefs), then immediately `board drop <id>`.
    - Before `board done <id>` or `board drop <id>`, check `board ls briefs` for `  after <id>`; after local sweeps check again. If removal frees a wait, tell the user without `my-run`; its session starts it next turn. TUI `d`/`x` are owner actions; cover freed waits when reported.
 3. **Parked briefs.**
    - **Release (on user's word):** `board queue --parked` or `board queue <id>` (add `my-run` note as in step 2).
-   - **Write from ready findings** (at filing in `my-run`, or on `Spinoff` cleanup of one item or the group when the user asks): batch findings touching the same code into one brief; use the parked Start line, run `Fresh read` (or use the light template for a simple finding, without a fresh read), then `board park <id>` (use `board park <id> --closes b41,b52` for items it resolves). If Fresh read flags a user decision, move that finding to `Spinoff` (delete the draft by hand if empty). Queued/running briefs touching the same code don't block parking — `Premises` guard against drift.
-   - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding; its `from:` gives attribution (read source report if available) — ready -> park a brief closing it; noise -> `board drop <id>` (list ID + title); decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in one filing line.
+   - **Ready findings** (at filing or during `Spinoff` cleanup): batch findings touching the same code. Use the parked Start line, run `Fresh read` for full briefs, then `board park <id>`. If Fresh read finds a decision, move it to `Spinoff` and delete the draft by hand if empty. Other briefs touching the code can run or queue since Premises guard against drift.
+   - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding and its `from:` for attribution (read the source report if available). Ready -> park a brief, then `board drop <id>` per Backlog conversion. Noise -> `board drop <id>` (list ID + title). Decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in one filing line.
 
 ## Light brief
 
 For simple changes whose design *is* the user's sentence (or a simple ready finding): no planner code read, no design talk, no premises, no fresh read. Worker handles impact analysis, remaining choices, and verification.
 
 - Choose light yourself from the words and existing context when you have no open choice. The user's choice of light or full wins.
-- **Commands:** `board new brief <slug> --light` -> fill light template (paste Task verbatim, never retype) -> `board queue <id>` or `board park <id>` (name resolved items as above; the default light tier is `fast`).
+- **Commands:** `board new brief <slug> --light` -> fill light template (paste Task verbatim, never retype) -> `board queue <id>` or `board park <id>` (default tier `fast`).
+- Follow Loop step 2 for backlog conversion.
 - Put warm context under Design as in the template. The worker checks these hints against code. Task wins on disagreement.
 - **Not-built over blocking:** if the worker discovers a user decision, a change too large for focused tests to bound, or stale premise, it reports not-built so the queue keeps moving — blocking only for dirty tree or when another brief waits on it.
 - At filing the runner treats worker choices as deviations. It opens a talk for an owner request reported not built. If a dependent brief forces a block and it needs a design, the runner puts the design and question to the owner before amendment.

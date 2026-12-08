@@ -93,16 +93,16 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
     a.board(&["done", "c1"]).ok();
     assert_eq!(next(&a), "1-b.md");
 
-    // A backlog item closed by `file`.
+    // A backlog item releases the wait when dropped.
     a.board(&["add", "backlog", "Search"]).ok();
-    queued(&a, 2, &["--closes", "b1"]);
+    queued(&a, 2, &[]);
     queued(&a, 3, &["--after", "b1"]);
     report(&a, 1);
     a.board(&["file", "1", "--no-commits"]).ok();
     assert_eq!(next(&a), "2-b.md");
     report(&a, 2);
     assert_eq!(next(&a), "queue empty, 1 waiting on b1");
-    a.board(&["file", "2", "--no-commits"]).ok();
+    a.board(&["drop", "b1"]).ok();
     assert_eq!(world.remote_files("proj/backlog"), Vec::<String>::new());
     assert_eq!(next(&a), "3-b.md");
 }
@@ -203,7 +203,6 @@ fn a_first_brief_that_waits_is_skipped() {
 fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
     let world = World::new();
     let a = world.a();
-    a.board(&["add", "backlog", "Search"]).ok();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &[]);
     draft(&a, 2);
@@ -213,17 +212,17 @@ fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
     );
     assert!(brief_file(&world, 2).contains("\nfirst: 1\n"));
     draft(&a, 3);
-    a.board(&["queue", "3", "--first", "--closes", "b1", "--after", "c1"])
+    a.board(&["queue", "3", "--first", "--worker", "fast", "--after", "c1"])
         .ok();
     let three = brief_file(&world, 3);
     assert!(
-        three.contains("\ncloses: b1\nafter: c1\nfirst: 2\n"),
+        three.contains("\nworker: fast\nafter: c1\nfirst: 2\n"),
         "{three}"
     );
     assert!(three.contains("\nstatus: queued\n"), "{three}");
     let before = world.remote_blobs("proj");
     for args in [
-        &["queue", "1", "--first", "--closes", "b1"][..],
+        &["queue", "1", "--first", "--worker", "fast"][..],
         &["queue", "1", "--first", "--after", "c1"],
     ] {
         let said = a.board(args).failed(1);
@@ -333,10 +332,6 @@ fn lint_reports_a_wait_on_itself_and_a_loop_made_by_hand() {
         "proj/backlog/b3.md",
         "id: b3\ngroup: g\nafter: soon\ncreated: x\n\n# three\n",
     );
-    a.write(
-        "proj/briefs/1-b.md",
-        "id: 1\nstatus: draft\ncloses: b4\nafter: b4\n\n# one\n",
-    );
     // An id never given is no finding: it has no file, so holds nothing up.
     a.write(
         "proj/backlog/b4.md",
@@ -347,9 +342,7 @@ fn lint_reports_a_wait_on_itself_and_a_loop_made_by_hand() {
         "proj/chores/c1.md: after: c1 cannot wait on itself\n\
          proj/backlog/b1.md: after: a loop: b1 → b2 → b1, which would wait for ever\n\
          proj/backlog/b2.md: after: a loop: b2 → b1 → b2, which would wait for ever\n\
-         proj/backlog/b3.md: after `soon` is no id like 128, c12 or b41, so it waits on nothing\n\
-         proj/briefs/1-b.md: after: 1 closes b4, which goes only when 1 is filed, so it would \
-         wait for ever\n"
+         proj/backlog/b3.md: after `soon` is no id like 128, c12 or b41, so it waits on nothing\n"
     );
 }
 
@@ -477,37 +470,18 @@ fn ls_lists_the_queued_briefs_in_queue_order() {
     );
 }
 
-/// A brief that closes a backlog item cannot wait on it: the item goes only
-/// when the brief is filed. A wait on a queued brief has its own command.
 #[test]
-fn a_brief_cannot_wait_on_what_it_closes() {
+fn a_legacy_closes_header_does_not_prevent_a_wait() {
     let world = World::new();
     let a = world.a();
     a.board(&["add", "backlog", "Search"]).ok();
-    draft(&a, 1);
-    a.board(&["sync"]).ok();
-    let before = world.remote_blobs("proj");
-    let why = "1 closes b1, which goes only when 1 is filed, so it would wait for ever";
-    assert_eq!(
-        a.board(&["queue", "1", "--closes", "b1", "--after", "b1"])
-            .failed(1),
-        format!("board: queue 1: {why}\n")
-    );
-    assert_eq!(world.remote_blobs("proj"), before);
-    a.board(&["queue", "1", "--closes", "b1"]).ok();
-    assert_eq!(
-        a.board(&["after", "1", "b1"]).failed(1),
-        format!("board: after 1: {why}\n")
-    );
-    // A wait set before, then the `closes` at `queue`.
-    a.board(&["add", "backlog", "Export"]).ok();
-    draft(&a, 2);
-    a.board(&["after", "2", "b2"]).ok();
-    assert_eq!(
-        a.board(&["queue", "2", "--closes", "b2"]).failed(1),
-        "board: queue 2: 2 closes b2, which goes only when 2 is filed, so it would wait for \
-         ever\n"
-    );
+    queued(&a, 1, &[]);
+    let path = "proj/briefs/1-b.md";
+    let brief = text(a.file(path));
+    a.write(path, format!("closes: b1\n{brief}"));
+    a.board(&["after", "1", "b1"]).ok();
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+    assert_eq!(next(&a), "queue empty, 1 waiting on b1");
     assert_eq!(
         a.board(&["queue", "1", "--after", "b1"]).failed(1),
         "board: queue 1: it is queued; `board after 1 <id>` changes what it waits on\n"

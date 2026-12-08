@@ -65,11 +65,8 @@ enum Command {
         id: Option<BriefId>,
         /// Every parked brief of the project, in one commit; no id and no
         /// other flag
-        #[arg(long, conflicts_with_all = ["id", "closes", "after", "first", "worker"])]
+        #[arg(long, conflicts_with_all = ["id", "after", "first", "worker"])]
         parked: bool,
-        /// The backlog items the brief resolves, deleted when it is filed
-        #[arg(long, value_name = "IDS", value_delimiter = ',')]
-        closes: Option<Vec<BacklogId>>,
         /// What it waits on: `next` skips it until that brief is reported or
         /// filed, or that chore or backlog item is gone
         #[arg(long, value_name = "ID")]
@@ -88,9 +85,6 @@ enum Command {
     Park {
         /// Like 128
         id: BriefId,
-        /// The backlog items the brief resolves, deleted when it is filed
-        #[arg(long, value_name = "IDS", value_delimiter = ',')]
-        closes: Option<Vec<BacklogId>>,
         /// What it waits on, as for `queue`
         #[arg(long, value_name = "ID")]
         after: Option<ItemId>,
@@ -145,9 +139,8 @@ enum Command {
         /// Like 128
         id: BriefId,
     },
-    /// File a reported brief: check its commits, delete the backlog items it
-    /// closes, move it to briefs/done/. Or file a talk with what became of
-    /// it: moved to talks/done/
+    /// Check a reported brief's commits and move it to briefs/done/.
+    /// Or file a talk with its outcome and move it to talks/done/
     File {
         /// Like 128 or t7
         id: ItemId,
@@ -159,8 +152,7 @@ enum Command {
         /// `Brief: <id>` trailer is asked for
         #[arg(long, conflicts_with = "not_built")]
         no_commits: bool,
-        /// The brief built nothing, as a premise failed: no commit is asked
-        /// for, and the backlog items it closes stay
+        /// File as not built when a premise failed, without checking commits
         #[arg(long)]
         not_built: bool,
     },
@@ -181,7 +173,7 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<ChoreId>,
     },
-    /// Delete backlog items that will not be done
+    /// Delete backlog items that are dropped or exhausted into briefs
     Drop {
         /// Like b41
         #[arg(required = true)]
@@ -437,18 +429,12 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Queue { id: None, .. }) => Run::QueueParked,
         Some(Command::Queue {
             id: Some(id),
-            closes,
             after,
             first,
             worker,
             ..
-        }) => Run::Queue(id, closes, after, first, worker),
-        Some(Command::Park {
-            id,
-            closes,
-            after,
-            worker,
-        }) => Run::Park(id, closes, after, worker),
+        }) => Run::Queue(id, after, first, worker),
+        Some(Command::Park { id, after, worker }) => Run::Park(id, after, worker),
         Some(Command::Next) => Run::Next,
         Some(Command::Run {
             resume,
@@ -590,19 +576,16 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line(board.review(id, &prompt, path.as_deref(), &|note| complain(&note))?)
         }
         Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
-        Run::Queue(id, closes, after, first, worker) => line(board.queue(
+        Run::Queue(id, after, first, worker) => line(board.queue(
             id,
             Queueing {
-                closes: closes.as_deref(),
                 after,
                 first,
                 worker,
             },
         )?),
         Run::QueueParked => line(board.queue_parked()?),
-        Run::Park(id, closes, after, worker) => {
-            line(board.park(id, closes.as_deref(), after, worker)?)
-        }
+        Run::Park(id, after, worker) => line(board.park(id, after, worker)?),
         Run::Worker(asked) => {
             let roster = Roster::load(&root)?;
             let setting = Setting {
@@ -773,20 +756,9 @@ enum Run {
     Show(ItemId),
     Lint,
     NewBrief(Slug, bool),
-    Queue(
-        BriefId,
-        Option<Vec<BacklogId>>,
-        Option<ItemId>,
-        bool,
-        Option<Tier>,
-    ),
+    Queue(BriefId, Option<ItemId>, bool, Option<Tier>),
     QueueParked,
-    Park(
-        BriefId,
-        Option<Vec<BacklogId>>,
-        Option<ItemId>,
-        Option<Tier>,
-    ),
+    Park(BriefId, Option<ItemId>, Option<Tier>),
     Next,
     Worker(Asked),
     Block(BriefId, Text),
@@ -1043,7 +1015,7 @@ mod local {
     fn a_brief_s_commands_refuse_the_flag() {
         for (line, what) in [
             ("queue 128 --local", "queue"),
-            ("queue 128 --closes b41 --after c9 --local", "queue"),
+            ("queue 128 --worker deep --after c9 --local", "queue"),
             ("queue 128 --first --local", "queue"),
             ("queue --parked --local", "queue"),
             ("park 128 --local", "park"),
@@ -1342,16 +1314,16 @@ mod docs {
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --closes b41,b52`",
-                "`board queue <id> --close b41,b52`",
-                "board queue <id> --close b41,b52",
+                "`board queue <id> --worker fast`",
+                "`board queue <id> --workr fast`",
+                "board queue <id> --workr fast",
             ),
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --closes b41,b52`",
-                "`board queue <id>` (`--closes b41,b52`)",
-                "--closes b41,b52",
+                "`board queue <id> --worker fast`",
+                "`board queue <id>` (`--worker fast`)",
+                "--worker fast",
             ),
             (
                 "my-plan",
@@ -1581,11 +1553,7 @@ mod docs {
                 "| board amend 1 --resume",
                 "board amend 1 --resume",
             ),
-            (
-                "$ board queue 1 --closes b1",
-                "$ board queue 1 --close b1",
-                "board queue 1 --close b1",
-            ),
+            ("$ board drop b1", "$ board drp b1", "board drp b1"),
         ] {
             let text = README.replacen(from, to, 1);
             assert!(text != README, "the README no longer has {from}");
