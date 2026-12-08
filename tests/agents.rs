@@ -33,6 +33,11 @@ const ANSWER: Fake = Fake {
     code: 0,
 };
 
+const CLAUDE_REVIEW: Fake = Fake {
+    stdout: r#"{"type":"result","subtype":"success","is_error":false,"result":"Looks right.","permission_denials":[]}"#,
+    code: 0,
+};
+
 /// agy's stream-json: an init line, a step, and the result line the answer
 /// is read from (brief 64, item 5).
 fn agy_lines(result: &str) -> String {
@@ -398,7 +403,7 @@ codex-fast codex gpt-mini - fast openai
         },
     );
     fake(&bin, "codex", &ANSWER);
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_REVIEW);
     a.write(
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nworker: fast\nagent: codex-std\n\n# Build\n",
@@ -447,6 +452,106 @@ codex-fast codex gpt-mini - fast openai
 }
 
 #[test]
+fn claude_review_pairs_a_diff_result_with_its_call_after_denial() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: agy-fast\n\n# Build\n",
+    );
+    fake(&bin, "codex", &ANSWER);
+    // Same answer throughout. Only the tool events distinguish these turns.
+    let events: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/claude-review-events.json")).unwrap();
+    let cases: &[(&[&str], bool, &str)] = &[
+        (&[], true, "codex-fast"),
+        (&["diff_call", "diff_result"], true, "claude-fast"),
+        (&["diff_call", "preview_result"], true, "codex-fast"),
+        (
+            &["diff_call", "preview_result", "read_saved"],
+            true,
+            "claude-fast",
+        ),
+        (&["read_saved"], true, "codex-fast"),
+        (&["status_call", "status_result"], true, "codex-fast"),
+        (&["diff_call", "unborn_result"], true, "codex-fast"),
+        (
+            &["diff_call", "status_call", "status_result"],
+            true,
+            "codex-fast",
+        ),
+        (&["status_call", "diff_result"], true, "codex-fast"),
+        (&["diff_call", "unborn_result"], false, "claude-fast"),
+    ];
+    for &(steps, denied, reviewer) in cases {
+        let mut lines = Vec::new();
+        let mut answer = events["answer"].clone();
+        if denied {
+            lines.extend(["denial_call", "denial_result"].map(|key| events[key].to_string()));
+        } else {
+            answer["permission_denials"] = serde_json::json!([]);
+        }
+        lines.extend(steps.iter().map(|key| events[key].to_string()));
+        lines.push(answer.to_string());
+        let stream = lines.join("\n");
+        fake(
+            &bin,
+            "claude",
+            &Fake {
+                stdout: &stream,
+                code: 0,
+            },
+        );
+        let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice()),
+            (0, ANSWER.stdout.as_bytes())
+        );
+        let note = if reviewer == "codex-fast" {
+            "board: note: claude-fast failed: tool permission denied and no successful read of the pending diff\n"
+        } else if denied {
+            "board: note: claude-fast: tool permission denied; successful read of the pending diff\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            ran.stderr,
+            format!("{note}board: answered by {reviewer}\n"),
+            "{steps:?}"
+        );
+        assert!(args(&bin, "claude").unwrap().ends_with(&[
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into()
+        ]));
+        if steps.is_empty() {
+            // Replay these exact bytes. Direct calls still request text and
+            // return their stdout verbatim, even when it happens to be JSON.
+            let direct = ask(&a, &bin, &["claude-fast"]);
+            assert_eq!(direct.code, 0);
+            assert_eq!(direct.stderr, "board: answered by claude-fast\n");
+            assert_eq!(direct.stdout, format!("{stream}\n").as_bytes());
+        }
+    }
+    fake(
+        &bin,
+        "claude",
+        &Fake {
+            stdout: r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+            code: 0,
+        },
+    );
+    let failed = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+    assert!(
+        failed
+            .stderr
+            .contains("error_max_turns\nboard: answered by codex-fast\n")
+    );
+}
+
+#[test]
 fn agy_command_start_failures_only_disqualify_reviews_where_no_command_ran() {
     let world = World::new();
     let a = world.a();
@@ -459,7 +564,7 @@ fn agy_command_start_failures_only_disqualify_reviews_where_no_command_ran() {
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
     );
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_REVIEW);
 
     // Terminal tool and result events from the trial, with neutral paths and marker.
     let events: serde_json::Value =
@@ -543,7 +648,7 @@ fn agy_review_keeps_the_denial_note_after_a_timed_launch_failure() {
             code: 0,
         },
     );
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_REVIEW);
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     assert_eq!(ran.code, 0);
     let note = ran

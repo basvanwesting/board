@@ -20,7 +20,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 # 8, not 9: 9.0.0 was released on 2026-11-21, younger than a day when this was
 # added. `macos_fsevent` is the one backend on macOS; Linux needs no feature.
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
-# agy's one-off answers in a JSON line and takes its settings as JSON
+# Claude reviews and Agy one-offs use JSON events. Agy takes JSON settings
 # (`harness.rs`). `std` is the one feature serde_json builds with.
 serde_json = { version = "1", default-features = false, features = ["std"] }
 
