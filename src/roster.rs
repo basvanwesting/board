@@ -321,10 +321,14 @@ impl Roster {
                 failures.push(format!("{}: {why}", agent.name));
                 continue;
             };
-            match agent
-                .harness
-                .ask(&program, cwd, &agent.model, agent.effort.as_deref(), prompt)
-            {
+            match agent.harness.ask(
+                command,
+                &program,
+                cwd,
+                &agent.model,
+                agent.effort.as_deref(),
+                prompt,
+            ) {
                 Ok(answer) => {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));

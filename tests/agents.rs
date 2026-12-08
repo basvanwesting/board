@@ -445,6 +445,118 @@ codex-fast codex gpt-mini - fast openai
 }
 
 #[test]
+fn agy_command_start_failures_only_disqualify_reviews_where_no_command_ran() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai\nagy-fast agy m - fast google\nclaude-fast claude m - fast anthropic\n",
+    );
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+    );
+    fake(&bin, "claude", &ANSWER);
+
+    // Terminal tool and result events from the trial, with neutral paths and marker.
+    let events: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/agy-review-events.json")).unwrap();
+    let review = ["review", "1"];
+    let agent = ["agent", "agy-fast"];
+    let cases: &[(_, &[&str], _, _)] = &[
+        (review, &["failed_start"], "failure_response", true),
+        (review, &["failed_start"], "plain_response", true),
+        (
+            review,
+            &["failed_start", "exit_zero"],
+            "plain_response",
+            false,
+        ),
+        (review, &["exit_one"], "plain_response", false),
+        (
+            review,
+            &["exit_one", "failed_start"],
+            "plain_response",
+            false,
+        ),
+        (review, &[], "plain_response", false),
+        (agent, &["failed_start"], "failure_response", false),
+    ];
+    for &(command, steps, result, fallback) in cases {
+        let output = steps
+            .iter()
+            .copied()
+            .chain([result])
+            .map(|key| events[key].to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fake(
+            &bin,
+            "agy",
+            &Fake {
+                stdout: &output,
+                code: 0,
+            },
+        );
+        let ran = board(&a, &bin, &a.proj(), &command, PROMPT);
+        let (stderr, answer) = if fallback {
+            (
+                "board: note: agy-fast failed: no command ran: failed to build host shell injection: failed to write agentapi script: open /home/user/.gemini/antigravity-cli/bin/agentapi: read-only file system.\nboard: answered by claude-fast\n",
+                ANSWER.stdout,
+            )
+        } else {
+            (
+                "board: answered by agy-fast\n",
+                events[result]["result"]["response"].as_str().unwrap(),
+            )
+        };
+        assert_eq!(ran.stderr, stderr, "{command:?} {steps:?} {result}");
+        assert_eq!((ran.code, ran.stdout.as_slice()), (0, answer.as_bytes()));
+    }
+}
+
+#[test]
+fn agy_review_keeps_the_denial_note_after_a_timed_launch_failure() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n",
+    );
+    let mut events: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/agy-review-events.json")).unwrap();
+    let output = &mut events["failed_start"]["step_update"]["tool_info"]["output"];
+    *output = format!("Duration: 2s\n{}", output.as_str().unwrap()).into();
+    events["failure_response"]["result"]["denied_actions"] =
+        serde_json::json!([{"action":"read_file"}]);
+    let stream = format!("{}\n{}", events["failed_start"], events["failure_response"]);
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &stream,
+            code: 0,
+        },
+    );
+    fake(&bin, "claude", &ANSWER);
+    let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+    assert_eq!(ran.code, 0);
+    let note = ran
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("board: note: agy-fast failed: no command ran:"))
+        .unwrap();
+    assert!(
+        note.contains("read-only file system.; denied actions: [{\"action\":\"read_file\"}]"),
+        "{note}"
+    );
+    assert!(ran.stderr.contains("board: answered by claude-fast"));
+}
+
+#[test]
 fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
     let world = World::new();
     let a = world.a();

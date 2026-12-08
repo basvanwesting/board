@@ -25,6 +25,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::roster::OneOff;
+
 /// A harness `board` starts, by the name of its command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
@@ -167,7 +169,7 @@ impl Harness {
     ///
     /// An empty answer is a failure, including when agy reports a denial
     /// without having produced anything useful.
-    fn answer(self, output: &Output) -> Result<Answer, Failed> {
+    fn answer(self, output: &Output, one_off: OneOff) -> Result<Answer, Failed> {
         let answer = match self {
             Harness::Claude | Harness::Codex => {
                 if !output.status.success() {
@@ -178,7 +180,19 @@ impl Harness {
                     note: None,
                 }
             }
-            Harness::Agy => agy_answer(output)?,
+            Harness::Agy => {
+                let answer = agy_answer(output)?;
+                if matches!(one_off, OneOff::Review(_))
+                    && let Some(mut why) = agy_review_start_failure(&output.stdout)
+                {
+                    if let Some(note) = answer.note {
+                        why.push_str("; ");
+                        why.push_str(&note);
+                    }
+                    return Err(Failed::Exit(why));
+                }
+                answer
+            }
         };
         if answer.text.trim().is_empty() {
             return Err(Failed::Empty);
@@ -192,6 +206,7 @@ impl Harness {
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(
         self,
+        one_off: OneOff,
         program: &Path,
         cwd: &Path,
         model: &str,
@@ -226,7 +241,7 @@ impl Harness {
             child.wait_with_output()
         })
         .map_err(|source| Failed::Start(source.to_string()))?;
-        self.answer(&output)
+        self.answer(&output, one_off)
     }
 }
 
@@ -542,7 +557,7 @@ pub(crate) struct Answer {
 pub enum Failed {
     /// The command did not start, or could not be waited on.
     Start(String),
-    /// It ended with a failure: the status and its last words.
+    /// The harness exited unsuccessfully or its output showed a failed turn.
     Exit(String),
     /// It ended well with nothing to say.
     Empty,
@@ -560,6 +575,39 @@ impl fmt::Display for Failed {
             Failed::Denied(detail) => write!(f, "{detail}, so no answer"),
         }
     }
+}
+
+/// Agy marks even a failure to launch the shell DONE. Only decline the
+/// review when its tool output identifies a failed start and no other
+/// command ran. A named agent may answer entirely from stdin.
+fn agy_review_start_failure(stdout: &[u8]) -> Option<String> {
+    let mut failure = None;
+    for line in stdout.split(|&byte| byte == b'\n') {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step = &event["step_update"];
+        if event["event"] != "step_update"
+            || step["step_type"] != "tool"
+            || step["tool_name"] != "run_command"
+            || step["state"] != "DONE"
+        {
+            continue;
+        }
+        let output = step["tool_info"]["output"].as_str()?;
+        let mut lines = output.lines();
+        let mut status = lines.next()?;
+        if status.starts_with("Duration: ") {
+            status = lines.next()?;
+        }
+        // The tool puts the launch or exit status before the command's
+        // own output. An ordinary nonzero exit still ran the command.
+        let why = status.strip_prefix("Command failed to run: ")?;
+        let mut detail = String::from("no command ran: ");
+        append_one_line(&mut detail, why);
+        failure = Some(detail);
+    }
+    failure
 }
 
 /// agy's answer: `result.response` of the last line of its stream-json.
