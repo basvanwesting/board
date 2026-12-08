@@ -56,13 +56,45 @@ pub(crate) fn new_brief(
 
 /// What `queue` is asked besides the brief.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Queueing {
+pub struct Queueing<'a> {
     /// What it waits on (`--after`).
     pub after: Option<ItemId>,
     /// Put it first in the queue (`--first`).
     pub first: bool,
     /// The tier of agent it asks for (`--worker`).
     pub worker: Option<Tier>,
+    pub planning: Planning<'a>,
+}
+
+/// Attribution supplied when a planner hands off a finished draft.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Planning<'a> {
+    pub planner: Option<&'a Line>,
+    pub default_planner: Option<&'a Line>,
+    pub plan_reviewer: Option<&'a [Line]>,
+}
+
+impl Planning<'_> {
+    fn is_explicit(self) -> bool {
+        self.planner.is_some() || self.plan_reviewer.is_some()
+    }
+
+    fn record(self, brief: &mut Brief) {
+        // The environment fills a missing draft key. Only the flag replaces one.
+        let planner = self.planner.or_else(|| {
+            if brief.has_planner() {
+                None
+            } else {
+                self.default_planner
+            }
+        });
+        if let Some(name) = planner {
+            brief.set_planner(name);
+        }
+        if let Some(names) = self.plan_reviewer {
+            brief.set_plan_reviewer(names);
+        }
+    }
 }
 
 /// Queues a draft whose required sections hold text, writing the requested wait,
@@ -75,13 +107,14 @@ pub struct Queueing {
 pub(crate) fn queue(
     project: &mut Project,
     number: BriefId,
-    asked: Queueing,
+    asked: Queueing<'_>,
     now: Stamp,
 ) -> Result<String, Error> {
     let Queueing {
         after,
         first,
         worker,
+        planning,
     } = asked;
     let refused = |why: String| Error::Refused(format!("queue {number}: {why}"));
     let file = project
@@ -90,10 +123,10 @@ pub(crate) fn queue(
     match file.status() {
         Ok(Status::Draft) => {}
         Ok(Status::Queued) if first => {
-            if after.is_some() || worker.is_some() {
+            if after.is_some() || worker.is_some() || planning.is_explicit() {
                 return Err(refused(
-                    "it is queued, so --first stands alone: its --worker was fixed \
-                     when it was queued, and `board after` changes what it waits on"
+                    "it is queued, so --first stands alone: --worker, --planner and \
+                     --plan-reviewer are for drafts, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
@@ -125,10 +158,10 @@ pub(crate) fn queue(
             )));
         }
         Ok(Status::Parked) => {
-            if after.is_some() || worker.is_some() {
+            if after.is_some() || worker.is_some() || planning.is_explicit() {
                 return Err(refused(
-                    "it is parked: its --after and --worker were set at `park`, and \
-                     `board after` changes what it waits on"
+                    "it is parked: --after, --worker, --planner and --plan-reviewer belong \
+                     on `park`, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
@@ -172,6 +205,7 @@ pub(crate) fn queue(
     if let Some(counter) = counter {
         file.brief.set_first(counter);
     }
+    planning.record(&mut file.brief);
     file.transition(Transition::Queue, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(if first {
@@ -217,6 +251,7 @@ pub(crate) fn park(
     number: BriefId,
     after: Option<ItemId>,
     worker: Option<Tier>,
+    planning: Planning<'_>,
     now: Stamp,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("park {number}: {why}"));
@@ -238,6 +273,7 @@ pub(crate) fn park(
     if after.is_some() {
         file.brief.set_after(after);
     }
+    planning.record(&mut file.brief);
     file.transition(Transition::Park, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(format!("parked {number}"))
@@ -621,11 +657,16 @@ pub(crate) fn report(
     project: &mut Project,
     number: BriefId,
     text: &Text,
+    reviewer: Option<&[Line]>,
     now: Stamp,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("report {number}: {why}"));
     let file = started(project, number).map_err(refused)?;
     file.brief.set_report(text);
+    // Record attribution with the report so review itself needs no board-data write.
+    if let Some(names) = reviewer {
+        file.brief.set_reviewer(names);
+    }
     file.transition(Transition::Report, now)
         .map_err(|error| refused(not_moved(&error, Status::Started)))?;
     Ok(format!("reported {number}"))
@@ -1644,7 +1685,7 @@ mod tests {
                     "status: started\nqueued: 2026-11-20T16:40:12Z\nstarted: 2026-11-20T17:00:00Z\n"
                 );
             }
-            report(&mut shop, number, &"r".parse().unwrap(), now).unwrap();
+            report(&mut shop, number, &"r".parse().unwrap(), None, now).unwrap();
         }
         assert_eq!(
             order,
@@ -1723,7 +1764,7 @@ mod tests {
             "next: brief 1 is started: one run at a time in a checkout"
         );
         assert_eq!(text_of(&shop, "briefs/2-b.md"), before);
-        report(&mut shop, BriefId::new(1), &"r".parse().unwrap(), now).unwrap();
+        report(&mut shop, BriefId::new(1), &"r".parse().unwrap(), None, now).unwrap();
         assert!(matches!(next(&mut shop, now).unwrap(), Claim::Claimed(n, _) if n.get() == 2));
     }
 
@@ -1821,7 +1862,7 @@ mod tests {
         let mut shop = with_briefs(&[("briefs/1-a.md", "status: started\n\n## Task\nt\n")], &[]);
         let text: Text = "Ran:\n## Checks\nall green\n".parse().unwrap();
         assert_eq!(
-            report(&mut shop, BriefId::new(1), &text, at(T)).unwrap(),
+            report(&mut shop, BriefId::new(1), &text, None, at(T)).unwrap(),
             "reported 1"
         );
         assert_eq!(
@@ -1864,7 +1905,7 @@ mod tests {
                 let result = match command {
                     0 => block(&mut shop, id, &entry("x"), at(T)),
                     1 => amend(&mut shop, id, &entry("x"), at(T)),
-                    _ => report(&mut shop, id, &text, at(T)),
+                    _ => report(&mut shop, id, &text, None, at(T)),
                 };
                 if let Err(Error::Refused(why)) = result {
                     refusals.push(why);
@@ -1903,7 +1944,7 @@ mod tests {
             let id = BriefId::new(number);
             let _ = block(&mut shop, id, &entry("x"), at(T));
             let _ = amend(&mut shop, id, &entry("x"), at(T));
-            let _ = report(&mut shop, id, &text, at(T));
+            let _ = report(&mut shop, id, &text, None, at(T));
         }
         assert_eq!(changed(&shop), Vec::<String>::new());
     }

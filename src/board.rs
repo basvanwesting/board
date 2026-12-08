@@ -16,7 +16,9 @@ use crate::item::{Body, Items, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
 use crate::migrate;
-use crate::ops::{self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore, Queueing};
+use crate::ops::{
+    self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore, Planning, Queueing,
+};
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
@@ -425,7 +427,7 @@ impl Board {
 
     /// Queues a draft, writing the options in `asked`, or puts a queued
     /// brief first. Gives what it did, as `queued 128`.
-    pub fn queue(&self, id: BriefId, asked: Queueing) -> Result<String, Error> {
+    pub fn queue(&self, id: BriefId, asked: Queueing<'_>) -> Result<String, Error> {
         let now = now()?;
         self.local_first("queue", &|tx| {
             if let Some(target) = asked.after {
@@ -442,13 +444,14 @@ impl Board {
         id: BriefId,
         after: Option<ItemId>,
         worker: Option<Tier>,
+        planning: Planning<'_>,
     ) -> Result<String, Error> {
         let now = now()?;
         self.local_first("park", &|tx| {
             if let Some(target) = after {
                 tx.require_given(&format!("park {id}"), target)?;
             }
-            let parked = ops::park(&mut tx.project, id, after, worker, now)?;
+            let parked = ops::park(&mut tx.project, id, after, worker, planning, now)?;
             Ok((parked.clone(), parked))
         })
     }
@@ -571,10 +574,10 @@ impl Board {
     }
 
     /// Makes the text the started brief's `## Report` and reports it.
-    pub fn report(&self, id: BriefId, text: &Text) -> Result<(), Error> {
+    pub fn report(&self, id: BriefId, text: &Text, reviewer: Option<&[Line]>) -> Result<(), Error> {
         let now = now()?;
         self.local_first("report", &|tx| {
-            let reported = ops::report(&mut tx.project, id, text, now)?;
+            let reported = ops::report(&mut tx.project, id, text, reviewer, now)?;
             Ok(((), reported))
         })
     }

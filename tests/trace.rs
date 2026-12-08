@@ -1016,10 +1016,14 @@ fn item_path(id: Id) -> String {
     format!("{dir}/{}.md", show(id))
 }
 
-/// A header line as the tool reads one: `^[a-z]+:( |$)`.
+/// A header line as the tool reads one: `^[a-z]+(-[a-z]+)*:( |$)`.
 fn is_key_line(line: &str) -> bool {
-    let key = line.bytes().take_while(u8::is_ascii_lowercase).count();
-    key > 0 && matches!(&line.as_bytes()[key..], [b':'] | [b':', b' ', ..])
+    line.split_once(':').is_some_and(|(key, rest)| {
+        (rest.is_empty() || rest.starts_with(' '))
+            && key
+                .split('-')
+                .all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()))
+    })
 }
 
 /// An item's file as the oracle reads it.

@@ -79,26 +79,27 @@ Use these definitions when giving a draft its fresh read.
 
 1. Agree on Design before drafting, except for parked findings and light briefs. Recover the exact Prompt or Finding from the talk and its sources. If absent, ask for one sentence. A pointer to a planner-written item supplies no need.
 2. **Draft, fresh read, queue.**
-   - `board new brief <slug>` -> fill the full template -> run `Fresh read` -> `board queue <id>`.
-   - **Worker tier** (`board agents`): use `board queue <id> --worker fast` for a mechanical, fully specified full brief; `board queue <id> --worker deep` for an investigation (`board park <id> --worker deep` if parked); omit for default (`standard` for full, `fast` for light).
-   - **Reply on queueing** (one block): Design choices marked as planner's, any rebutted fresh-read findings (skip fixed ones), who gave the fresh read, and (without `my-run`) a note that the `my-run` session starts it on its next turn (run exit or user message). The user can correct your marked choices by amendment. Wait only for a contradiction with the user's words.
+   - `board new brief <slug>` -> fill template -> Fresh read -> `board queue <id> --planner <name> --plan-reviewer <name>`.
+   - Match your harness/model in `board agents` or use `<harness>/<model>`. If set, `BOARD_AGENT` supplies an omitted planner. For review use stderr's `answered by` name before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names in review order.
+   - **Tier** (`board agents`): `board queue <id> --worker fast` for mechanical full briefs, `board queue <id> --worker deep` or `board park <id> --worker deep` for investigations. Defaults: full standard, light fast.
+   - **Reply on queueing:** one block with marked planner choices, rebutted fresh-read findings (skip fixed ones), reviewer and, without `my-run`, when it starts (next run exit or user message). The user can amend choices. Wait only if Design contradicts their words.
    - **Backlog conversion:** keep the item through drafting and Fresh read. If work remains, rewrite its scope with `board amend <id> --replace`. Once all covering briefs are queued or parked, retarget any waits on the item to the brief that fulfills them (check `board ls` and parked briefs), then immediately `board drop <id>`.
    - Before `board done <id>` or `board drop <id>`, check `board ls briefs` for `  after <id>`; after local sweeps check again. If removal frees a wait, tell the user without `my-run`; its session starts it next turn. TUI `d`/`x` are owner actions; cover freed waits when reported.
 3. **Parked briefs.**
    - **Release (on user's word):** `board queue --parked` or `board queue <id>` (add `my-run` note as in step 2).
-   - **Ready findings** (at filing or during `Spinoff` cleanup): batch findings touching the same code. Use the parked Start line, run `Fresh read` for full briefs, then `board park <id>`. If Fresh read finds a decision, move it to `Spinoff` and delete the draft by hand if empty. Other briefs touching the code can run or queue since Premises guard against drift.
+   - **Ready findings** (filing or `Spinoff` cleanup): batch by code. Use the parked Start line, Fresh read, then `board park <id> --planner <name> --plan-reviewer <name>` for full briefs. Move decisions it finds to `Spinoff` and delete the empty draft by hand. Premises let overlapping briefs run or queue.
    - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding and its `from:` for attribution (read the source report if available). Ready -> park a brief, then `board drop <id>` per Backlog conversion. Noise -> `board drop <id>` (list ID + title). Decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in one filing line.
 
 ## Light brief
 
 For simple changes whose design *is* the user's sentence (or a simple ready finding): no planner code read, no design talk, no premises, no fresh read. Worker handles impact analysis, remaining choices, and verification.
 
-- Choose light yourself from the words and existing context when you have no open choice. The user's choice of light or full wins.
-- **Commands:** `board new brief <slug> --light` -> fill light template (paste Task verbatim, never retype) -> `board queue <id>` or `board park <id>` (default tier `fast`).
+- Choose light when the words and context settle every choice. Honor the user's choice of light or full.
+- `board new brief <slug> --light` -> paste Task verbatim, never retype -> `board queue <id> --planner <name>` or `board park <id> --planner <name>` (default tier `fast`).
 - Follow Loop step 2 for backlog conversion.
 - Put warm context under Design as in the template. The worker checks these hints against code. Task wins on disagreement.
 - **Not-built over blocking:** if the worker discovers a user decision, a change too large for focused tests to bound, or stale premise, it reports not-built so the queue keeps moving — blocking only for dirty tree or when another brief waits on it.
-- At filing the runner treats worker choices as deviations. It opens a talk for an owner request reported not built. If a dependent brief forces a block and it needs a design, the runner puts the design and question to the owner before amendment.
+- At filing the runner treats worker choices as deviations and opens a talk for an owner request reported not built. If a dependent forces a block that needs design, give the owner the design and question before amendment.
 - Reply on queueing in one line (ID, light, runner note).
 
 ## Fresh read
@@ -116,7 +117,7 @@ Before queueing or parking any non-light brief, a deep model from another suppli
 
 ## Delegating
 
-Inside your harness, use its own subagents. Across harnesses, use one-offs via `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). One-offs keep no session and read only cwd. Pass board context on stdin. Write access depends on the harness (SPEC.md).
+Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). One-offs keep no session and read only cwd. Pass context on stdin. Write access depends on harness (SPEC.md).
 
 ## Talking to the user
 
@@ -154,12 +155,12 @@ Full brief (`board new brief <slug>` writes the header):
 ## Worker protocol
 - Start: `board run` claimed this brief for you. `git status` is clean and the premises hold at HEAD; otherwise block (Blocked line below) and don't improvise.
 - Implement under the commit loop of your global instructions. Non-trivial Design decisions get a decision comment in the code.
-- Run `board review <id>` in the repo, even for trivial changes. On stdin give the other supplier's reviewer (your tier or above) only Task verbatim and instructions: judge `git diff HEAD` against Task, edit nothing, report concrete failures/costs. Mark new files with `git add -N` first. Each new call gets Task and prior findings/resolutions (second round) or the draft commit message (claim check). Name the reviewer from stderr's `answered by` in commit and report. If your supplier answered, report the stderr lines for agents skipped or failed. If none answered or started, use a fresh harness subagent with the same input and report why.
+- Mark new files with `git add -N`. Run `board review <id>` here, even for trivial edits, with only verbatim Task and instructions: judge `git diff HEAD`, edit nothing, report concrete failures/costs. It tries other suppliers at your tier or above first. Add findings/resolutions for round two or draft commit message for claim check. Name the reviewer in commit and report. If your supplier answered, include stderr for agents skipped or failed. If none answered or started, give a fresh harness subagent the same input and report why.
 - Wait for your own subagents before you report (some harnesses kill them on exit).
 - Commit when green without asking; every commit carries trailer `Brief: <id>`. Never commit red. If a test also fails at `base:`, you found its cause and the fix is small and touches neither the Design nor the brief's Out of scope, fix it in its own reviewed `Brief: <id>` commit. Report the proof. Block only for what needs a person (a decision, failed premise per Start, broken design, unknown failure cause, or a fix too large or touching Design or Out of scope).
 - Dev server checks (Playwright with installed Chrome/Chromium, Tidewave, probes): check port first, else start `bin/dev` in background and stop it before exiting.
 - Out-of-scope findings: don't fix (except pre-existing failure above); list in the report.
-- Done: `board report <id>` (stdin: commands run and results, not doable, deviations from Design, fixes outside Design, out-of-scope findings), then stop.
+- Done: `board report <id> --reviewer <name>` (stdin: commands/results, not doable, Design deviations, fixes outside Design, out-of-scope findings). Take names after stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names. Omit the flag for unreviewed not-built reports. Stop.
 - Blocked: `board block <id> "<question>"` (no `## ` outside code fences, use `###`), then stop.
 ```
 
@@ -198,11 +199,11 @@ The worker's: focused tests for touched code plus the project's green checks.
 - Impact analysis first: find every site the change touches (tests, parallel dirs, variant names, docs) before editing, verifying planner's notes against code. An inaccurate note is not a blocker — follow Task and code, and note it in the report.
 - Do not hold the queue: if analysis or build reveals a user decision (outcomes differ), a change too large for focused tests to bound, stale Task premise, or anything else that would normally block, undo uncommitted changes and `board report <id>` saying not built, which reason applied, what you found, and any commit already made, then stop. Exception: if `board ls briefs` shows another brief ending with `  after <this brief's id>`, block instead so it isn't released onto missing changes.
 - Implement under the commit loop of your global instructions. Non-trivial choices get a decision comment in the code.
-- Run `board review <id>` in the repo, even for trivial changes. On stdin give the other supplier's reviewer (your tier or above) only Task verbatim and instructions: judge `git diff HEAD` against Task, edit nothing, report concrete failures/costs. Mark new files with `git add -N` first. Each new call gets Task and prior findings/resolutions (second round) or the draft commit message (claim check). Name the reviewer from stderr's `answered by` in commit and report. If your supplier answered, report the stderr lines for agents skipped or failed. If none answered or started, use a fresh harness subagent with the same input and report why.
+- Mark new files with `git add -N`. Run `board review <id>` here, even for trivial edits, with only verbatim Task and instructions: judge `git diff HEAD`, edit nothing, report concrete failures/costs. It tries other suppliers at your tier or above first. Add findings/resolutions for round two or draft commit message for claim check. Name the reviewer in commit and report. If your supplier answered, include stderr for agents skipped or failed. If none answered or started, give a fresh harness subagent the same input and report why.
 - Wait for your own subagents before you report (some harnesses kill them on exit).
 - Commit when green without asking; every commit carries trailer `Brief: <id>`. Never commit red. If a test also fails at `base:`, you found its cause and the fix is small and touches neither the Design nor the brief's Out of scope, fix it in its own reviewed `Brief: <id>` commit. Report the proof.
 - Dev server checks (Playwright with installed Chrome/Chromium, Tidewave, probes): check port first, else start `bin/dev` in background and stop it before exiting.
 - Out-of-scope findings: don't fix (except pre-existing failure above); list in the report.
-- Done: `board report <id>` (stdin: commands run and results, not doable, every worker choice not stated in Task, every planner note that did not hold, fixes outside Design, out-of-scope findings), then stop.
+- Done: `board report <id> --reviewer <name>` (stdin: commands/results, not doable, worker choices outside Task, inaccurate planner notes, fixes outside Design, out-of-scope findings). Take names after stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names. Omit the flag for unreviewed not-built reports. Stop.
 - Blocked: for a dirty tree or a dependent brief, `board block <id> "<question>"` (no `## ` outside code fences, use `###`), then stop.
 ```

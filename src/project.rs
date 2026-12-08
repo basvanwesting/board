@@ -15,7 +15,7 @@ use crate::error::Error;
 use crate::git::{self, Git, Oid};
 use crate::id::{BriefId, ItemId, ListId, ListKind, TalkId};
 use crate::item::{Item, Items};
-use crate::list::FindError;
+use crate::list::{FindError, Line};
 use crate::roster;
 use crate::talk::{Talk, TalkFile, TalkPlace};
 
@@ -35,6 +35,24 @@ pub struct Env {
 }
 
 impl Env {
+    /// Read the optional planner default only for queue-by-ID and park.
+    /// Keeping it out of clap's flags lets a release or reprioritization
+    /// distinguish an explicit flag from an inherited default.
+    pub fn default_planner() -> Result<Option<Line>, Error> {
+        let Some(value) = variable("BOARD_AGENT") else {
+            return Ok(None);
+        };
+        let value = value
+            .into_string()
+            .map_err(|_| Error::Usage("BOARD_AGENT must be UTF-8".to_owned()))?;
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
+        Line::new(&value)
+            .map(Some)
+            .map_err(|why| Error::Usage(format!("BOARD_AGENT: {why}")))
+    }
+
     /// `board` is the `--board` argument.
     pub fn from_process(board: Option<String>) -> Result<Env, Error> {
         let home = variable("HOME")

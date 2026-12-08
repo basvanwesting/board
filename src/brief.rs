@@ -12,12 +12,14 @@
 //! ## Task
 //! ```
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::doc::{Doc, EntryText, Section, Text};
 use crate::id::{BriefId, ItemId};
+use crate::list::Line;
 use crate::roster::Tier;
 
 /// The header keys of a brief's run: the tier it asks for, and the agent
@@ -25,6 +27,9 @@ use crate::roster::Tier;
 const WORKER: &str = "worker";
 const AGENT: &str = "agent";
 const RUN: &str = "run";
+const PLANNER: &str = "planner";
+const PLAN_REVIEWER: &str = "plan-reviewer";
+const REVIEWER: &str = "reviewer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
@@ -390,6 +395,33 @@ impl Brief {
 
     pub(crate) fn clear_run(&mut self) {
         self.doc.header.remove(RUN);
+    }
+
+    pub(crate) fn has_planner(&self) -> bool {
+        self.get(PLANNER).is_some()
+    }
+
+    pub(crate) fn set_planner(&mut self, name: &Line) {
+        self.set(PLANNER, name.as_str());
+    }
+
+    pub(crate) fn set_plan_reviewer(&mut self, names: &[Line]) {
+        self.set_reviewers(PLAN_REVIEWER, names);
+    }
+
+    pub(crate) fn set_reviewer(&mut self, names: &[Line]) {
+        self.set_reviewers(REVIEWER, names);
+    }
+
+    fn set_reviewers(&mut self, key: &str, names: &[Line]) {
+        // Keep the order reviewers answered, including fallbacks across rounds.
+        let mut seen = HashSet::new();
+        let names: Vec<_> = names
+            .iter()
+            .map(Line::as_str)
+            .filter(|name| seen.insert(*name))
+            .collect();
+        self.set(key, &names.join(", "));
     }
 
     /// A header value as text; an empty one is none.
@@ -796,7 +828,8 @@ mod tests {
             ("status: draft\n\nnote: body\n", "\nnote: body\n"),
             ("status: draft\nstatus:queued\n", "status:queued\n"),
             ("status: draft\nStatus: queued\n", "Status: queued\n"),
-            ("status: draft\nmy-key: x\n", "my-key: x\n"),
+            ("status: draft\nmy-key: x\n", ""),
+            ("status: draft\nmy--key: x\n", "my--key: x\n"),
             ("status: draft\n: x\n", ": x\n"),
             ("status: draft\n status: queued\n", " status: queued\n"),
             ("status: draft\nplain text\n", "plain text\n"),
@@ -1279,8 +1312,19 @@ mod tests {
     /// A header line as hand edits leave it: the tool's keys in any order,
     /// repeated or missing, unknown keys, loose spacing.
     fn header_line() -> impl Strategy<Value = String> {
-        const KEYS: [&str; 10] = [
-            "id", "base", "created", "worker", "queued", "started", "blocked", "reported", "filed",
+        const KEYS: [&str; 13] = [
+            "id",
+            "base",
+            "created",
+            "worker",
+            "queued",
+            "started",
+            "blocked",
+            "reported",
+            "filed",
+            "planner",
+            "plan-reviewer",
+            "reviewer",
             "note",
         ];
         let status = prop_oneof![
@@ -1367,9 +1411,17 @@ mod tests {
         let is_header = |line: &Vec<u8>| {
             let content = utf8(content_of(line));
             content.split_once(':').is_some_and(|(key, rest)| {
-                !key.is_empty()
-                    && key.chars().all(|c| c.is_ascii_lowercase())
-                    && (rest.is_empty() || rest.starts_with(' '))
+                let mut previous_was_letter = false;
+                for c in key.chars() {
+                    if c.is_ascii_lowercase() {
+                        previous_was_letter = true;
+                    } else if c == '-' && previous_was_letter {
+                        previous_was_letter = false;
+                    } else {
+                        return false;
+                    }
+                }
+                previous_was_letter && (rest.is_empty() || rest.starts_with(' '))
             })
         };
         let header_len = lines.iter().take_while(|l| is_header(l)).count();

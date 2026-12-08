@@ -3,7 +3,7 @@
 //! three, so a key reads, is rewritten and is kept the same way in each.
 //!
 //! ```text
-//! key = [a-z]+ ":" (" " value | end)
+//! key = [a-z]+ ("-" [a-z]+)* ":" (" " value | end)
 //! ```
 //!
 //! Lossless: a line is kept with its terminator, a key the tool does not
@@ -18,12 +18,16 @@ pub(crate) struct Header {
     lines: Vec<Vec<u8>>,
 }
 
-/// The key of a header line: `^[a-z]+:( |$)`.
+/// The key of a header line.
 fn key_of(content: &[u8]) -> Option<&[u8]> {
-    let colon = content.iter().position(|b| !b.is_ascii_lowercase())?;
+    let colon = content.iter().position(|b| *b == b':')?;
     let (key, rest) = content.split_at(colon);
-    let after = rest.strip_prefix(b":")?;
-    (!key.is_empty() && matches!(after.first(), None | Some(b' '))).then_some(key)
+    if !matches!(rest.get(1), None | Some(b' ')) {
+        return None;
+    }
+    key.split(|b| *b == b'-')
+        .all(|word| !word.is_empty() && word.iter().all(u8::is_ascii_lowercase))
+        .then_some(key)
 }
 
 impl Header {
@@ -131,6 +135,31 @@ impl Header {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyphens_join_lowercase_words_in_header_keys() {
+        let (header, rest) =
+            Header::split(b"plan-reviewer: codex-deep\nqueued: 2026-12-08T13:29:49Z\n\n# T\n");
+        assert_eq!(
+            header.keys().collect::<Vec<_>>(),
+            [&b"plan-reviewer"[..], b"queued"]
+        );
+        assert_eq!(header.get("plan-reviewer"), Some(&b"codex-deep"[..]));
+        assert_eq!(header.get("queued"), Some(&b"2026-12-08T13:29:49Z"[..]));
+        assert_eq!(rest, b"\n# T\n");
+        for line in [
+            "-foo:",
+            "foo-:",
+            "foo--bar:",
+            "Plan-Reviewer:",
+            "plan-reviewer:no",
+        ] {
+            assert_eq!(
+                Header::split(line.as_bytes()),
+                (Header::default(), line.as_bytes())
+            );
+        }
+    }
 
     #[test]
     fn a_header_is_the_leading_key_lines_and_keeps_their_bytes() {

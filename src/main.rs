@@ -9,9 +9,9 @@ use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
     EmptyText, Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore,
-    Next, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
+    Next, Planning, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
 };
-use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 /// A file-based board for a planner/worker pair of coding agents and their
 /// user. Without a command: the board, as a TUI on a terminal.
@@ -65,7 +65,7 @@ enum Command {
         id: Option<BriefId>,
         /// Every parked brief of the project, in one commit; no id and no
         /// other flag
-        #[arg(long, conflicts_with_all = ["id", "after", "first", "worker"])]
+        #[arg(long, conflicts_with_all = ["id", "after", "first", "worker", "planner", "plan_reviewer"])]
         parked: bool,
         /// What it waits on: `next` skips it until that brief is reported or
         /// filed, or that chore or backlog item is gone
@@ -79,6 +79,8 @@ enum Command {
         /// deep. Without it fast for a light brief, else standard
         #[arg(long, value_name = "TIER")]
         worker: Option<Tier>,
+        #[command(flatten)]
+        planning: PlanningArgs,
     },
     /// Park a written draft in briefs/parked/ until the owner's word queues
     /// it (`queue <id>`, or `queue --parked` for all)
@@ -91,6 +93,8 @@ enum Command {
         /// The tier of agent it asks for, as for `queue`
         #[arg(long, value_name = "TIER")]
         worker: Option<Tier>,
+        #[command(flatten)]
+        planning: PlanningArgs,
     },
     /// Claim the first queued brief that waits on nothing; prints its path,
     /// or `queue empty` (with what the queued briefs wait on, if any).
@@ -138,6 +142,9 @@ enum Command {
     Report {
         /// Like 128
         id: BriefId,
+        /// Agents who reviewed the work, comma-separated in review order
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        reviewer: Option<Vec<Line>>,
     },
     /// Check a reported brief's commits and move it to briefs/done/.
     /// Or file a talk with its outcome and move it to talks/done/
@@ -251,6 +258,26 @@ enum Command {
     },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
+}
+
+#[derive(Args)]
+struct PlanningArgs {
+    /// Agent who wrote the draft (defaults to BOARD_AGENT for a missing planner)
+    #[arg(long, value_name = "NAME")]
+    planner: Option<Line>,
+    /// Agents who reviewed the draft, comma-separated in review order
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    plan_reviewer: Option<Vec<Line>>,
+}
+
+impl PlanningArgs {
+    fn with_default<'a>(&'a self, default_planner: Option<&'a Line>) -> Planning<'a> {
+        Planning {
+            planner: self.planner.as_ref(),
+            default_planner,
+            plan_reviewer: self.plan_reviewer.as_deref(),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -432,9 +459,15 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             after,
             first,
             worker,
+            planning,
             ..
-        }) => Run::Queue(id, after, first, worker),
-        Some(Command::Park { id, after, worker }) => Run::Park(id, after, worker),
+        }) => Run::Queue(id, after, first, worker, planning),
+        Some(Command::Park {
+            id,
+            after,
+            worker,
+            planning,
+        }) => Run::Park(id, after, worker, planning),
         Some(Command::Next) => Run::Next,
         Some(Command::Run {
             resume,
@@ -453,7 +486,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
-        Some(Command::Report { id }) => Run::Report(id, stdin_text(&format!("report {id}"))?),
+        Some(Command::Report { id, reviewer }) => {
+            Run::Report(id, stdin_text(&format!("report {id}"))?, reviewer)
+        }
         Some(Command::File {
             id,
             outcome,
@@ -576,16 +611,22 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line(board.review(id, &prompt, path.as_deref(), &|note| complain(&note))?)
         }
         Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
-        Run::Queue(id, after, first, worker) => line(board.queue(
+        Run::Queue(id, after, first, worker, planning) => line(board.queue(
             id,
             Queueing {
                 after,
                 first,
                 worker,
+                planning: planning.with_default(Env::default_planner()?.as_ref()),
             },
         )?),
         Run::QueueParked => line(board.queue_parked()?),
-        Run::Park(id, after, worker) => line(board.park(id, after, worker)?),
+        Run::Park(id, after, worker, planning) => line(board.park(
+            id,
+            after,
+            worker,
+            planning.with_default(Env::default_planner()?.as_ref()),
+        )?),
         Run::Worker(asked) => {
             let roster = Roster::load(&root)?;
             let setting = Setting {
@@ -607,8 +648,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Amend(id, text) => line(board.amend(id, &text)?),
         Run::AmendItem(id, body, replace) => line(board.amend_item(id, &body, replace)?),
-        Run::Report(id, text) => {
-            board.report(id, &text)?;
+        Run::Report(id, text, reviewer) => {
+            board.report(id, &text, reviewer.as_deref())?;
             line(format!("reported {id}"))
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
@@ -756,9 +797,9 @@ enum Run {
     Show(ItemId),
     Lint,
     NewBrief(Slug, bool),
-    Queue(BriefId, Option<ItemId>, bool, Option<Tier>),
+    Queue(BriefId, Option<ItemId>, bool, Option<Tier>, PlanningArgs),
     QueueParked,
-    Park(BriefId, Option<ItemId>, Option<Tier>),
+    Park(BriefId, Option<ItemId>, Option<Tier>, PlanningArgs),
     Next,
     Worker(Asked),
     Block(BriefId, Text),
@@ -766,7 +807,7 @@ enum Run {
     AmendItem(ListId, Body, bool),
     AmendTalk(TalkId, Text),
     Ask(TalkId, Text),
-    Report(BriefId, Text),
+    Report(BriefId, Text, Option<Vec<Line>>),
     File(BriefId, CommitCheck),
     FileTalk(TalkId, Text),
     AddChore(NewChore),
@@ -1177,6 +1218,7 @@ mod docs {
             "<group>" => vec!["deploy"],
             "<check>" => vec!["the key's date in the dashboard"],
             "<name>" => vec!["shop"],
+            "<names>" => vec!["agy-std,claude-std"],
             "<tier>" => vec!["fast", "standard", "deep"],
             "<supplier>" => vec!["openai"],
             "<line>" => vec!["The answer is in brief 128 under Amendments."],

@@ -89,6 +89,8 @@ board-data/
 
 The planner runs `board add talk "<text>"` with your words, `board add talk "<text>" --from <id>` with its question about a brief's report or a backlog item, `board ask <id>`, `board amend <id>` and `board file <id> "<text>"` on a talk, `board new brief <slug>`, `board queue <id>`, `board amend <id>`, `board file <id>`, `board add chore "<text>" --group <group> --check "<check>" --from <id>` (the check only when the title does not say how to see it is done), `board add backlog "<text>" --group <group> --from <id>`, `board retitle <id> "<text>"` (an item's title, keeping its ID and group), `board group <id> --to "<name>"` and `board done <id>`, and reads with `board ls`, `board ls talks --status asked`, `board ls briefs --status reported` and `board show <id>`. The planner that runs the briefs starts each worker with `board run`; the worker runs `board block <id> "<question>"` and `board report <id>`. `board --help` is the reference, and each command has its own (`board queue --help`).
 
+To record who planned and reviewed a brief, use `board queue <id> --planner <name> --plan-reviewer <names>` or `board park <id> --planner <name> --plan-reviewer <names>` on a draft. `BOARD_AGENT` supplies the planner when the flag and header key are absent. A light brief skips the plan review. The worker uses `board report <id> --reviewer <names>`. Use roster names where available, or labels such as `subagent` for fallback reviews. Separate multiple reviewers with commas.
+
 A session in `~/Work/shop`, from a backlog item to a filed brief:
 
 ```sh
@@ -97,7 +99,7 @@ b1
 $ board new brief fix-login
 ~/Work/board-data/shop/briefs/1-fix-login.md
 # the planner writes the brief's sections into that file
-$ board queue 1
+$ board queue 1 --planner codex-std --plan-reviewer agy-deep
 queued 1
 $ board drop b1
 dropped b1
@@ -109,7 +111,7 @@ blocked 1
 $ echo "bcrypt, as everywhere else" | board amend 1
 amended 1, resumed
 # the worker commits with the trailer "Brief: 1"
-$ echo "All green; deploy not done." | board report 1
+$ echo "All green; deploy not done." | board report 1 --reviewer claude-std
 reported 1
 $ board add chore "Deploy the login fix" --group deploy --from 1
 c1

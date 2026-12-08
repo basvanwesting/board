@@ -34,7 +34,7 @@ pub use id::{BacklogId, BriefId, ChoreId, InvalidId, ItemId, ListId, ListKind, T
 pub use item::{Body, DEFAULT_GROUP, Item, Items, Listed, Row};
 pub use lint::{Finding, Problem, lint};
 pub use list::{Entry, FindError, IdsExhausted, Line};
-pub use ops::{CheckChange, Commits, Filed, NewBacklog, NewChore, Queueing};
+pub use ops::{CheckChange, Commits, Filed, NewBacklog, NewChore, Planning, Queueing};
 pub use project::{
     BoardPath, BriefFile, BriefName, Env, FileOf, InvalidSlug, Project, ProjectName, Slug,
 };

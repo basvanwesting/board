@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{Machine, World};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
+use common::{Machine, World, run};
 
 const SECTIONS: &str = "# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
@@ -58,6 +61,151 @@ fn header(file: &str, key: &str) -> Option<String> {
     file.lines()
         .take_while(|line| !line.is_empty())
         .find_map(|line| line.strip_prefix(&format!("{key}: ")).map(str::to_owned))
+}
+
+#[test]
+fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
+    let world = World::new();
+    let a = world.a();
+    for (number, release) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
+        parked(
+            &a,
+            number,
+            &[
+                "--planner",
+                "agy/gemini-4-neon",
+                "--plan-reviewer",
+                "subagent,subagent",
+            ],
+        );
+        let attribution = "\nplanner: agy/gemini-4-neon\nplan-reviewer: subagent\nparked: ";
+        let path = format!("proj/briefs/{number}-b.md");
+        assert!(
+            text(world.remote_file(&format!("proj/briefs/parked/{number}-b.md")))
+                .contains(attribution)
+        );
+        run(a.command().env("BOARD_AGENT", "agy-std").args(release)).ok();
+        run(a.command().env("BOARD_AGENT", "agy-std").args([
+            "queue",
+            &number.to_string(),
+            "--first",
+        ]))
+        .ok();
+        assert!(text(world.remote_file(&path)).contains(attribution));
+    }
+
+    a.board(&["next"]).ok();
+    a.board_with_input(&["report", "2", "--reviewer", "subagent"], b"Done.\n")
+        .ok();
+    assert_eq!(
+        header(&text(world.remote_file("proj/briefs/2-b.md")), "reviewer").as_deref(),
+        Some("subagent")
+    );
+    assert_eq!(take(&a), "1-b.md");
+    assert_eq!(
+        header(&text(world.remote_file("proj/briefs/1-b.md")), "reviewer"),
+        None
+    );
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+}
+
+#[test]
+fn planner_defaults_fill_only_missing_attribution_on_drafts() {
+    let world = World::new();
+    let a = world.a();
+    for (i, verb) in ["queue", "park"].into_iter().enumerate() {
+        for (j, (env, existing, explicit, expected)) in [
+            (" agy-std ", "", None, Some("agy-std")),
+            ("agy-std", "planner: by-hand\n", None, Some("by-hand")),
+            (
+                "agy-std",
+                "planner: by-hand\n",
+                Some("codex-deep"),
+                Some("codex-deep"),
+            ),
+            ("", "", None, None),
+            ("   ", "", None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let number = (i * 5 + j + 1) as u32;
+            draft(&a, number);
+            let path = format!("proj/briefs/{number}-b.md");
+            let file = text(a.file(&path)).replacen("\n\n", &format!("\n{existing}\n"), 1);
+            if !existing.is_empty() {
+                a.write(&path, file);
+            }
+            let mut command = a.command();
+            command
+                .env("BOARD_AGENT", env)
+                .args([verb, &number.to_string()]);
+            if let Some(name) = explicit {
+                command.args(["--planner", name]);
+            }
+            run(&mut command).ok();
+            let path = if verb == "park" {
+                format!("proj/briefs/parked/{number}-b.md")
+            } else {
+                path
+            };
+            assert_eq!(
+                header(&text(world.remote_file(&path)), "planner").as_deref(),
+                expected,
+                "{verb} {number}"
+            );
+        }
+    }
+}
+
+#[test]
+fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
+    let world = World::new();
+    let a = world.a();
+    parked(&a, 1, &[]);
+    draft(&a, 2);
+    a.board(&["queue", "2"]).ok();
+    let before = world.remote_main();
+    for flag in ["--planner", "--plan-reviewer"] {
+        a.board(&["queue", "--parked", flag, "codex-deep"])
+            .failed(2);
+        assert!(
+            a.board(&["queue", "1", flag, "codex-deep"])
+                .failed(1)
+                .contains(flag)
+        );
+        assert!(
+            a.board(&["queue", "2", "--first", flag, "codex-deep"])
+                .failed(1)
+                .contains(flag)
+        );
+    }
+    for (verb, flag, value) in [
+        ("queue", "--planner", ""),
+        ("park", "--planner", "   "),
+        ("queue", "--planner", "a\nb"),
+        ("park", "--plan-reviewer", ""),
+        ("queue", "--plan-reviewer", "a\rb"),
+        ("report", "--reviewer", "a,,b"),
+        ("report", "--reviewer", "a,   ,b"),
+        ("report", "--reviewer", "a\nb"),
+    ] {
+        assert!(
+            a.board(&[verb, "1", flag, value])
+                .failed(2)
+                .contains("invalid value")
+        );
+    }
+    for verb in ["queue", "park"] {
+        for value in [OsStr::new("a\nb"), OsStr::from_bytes(b"\xff")] {
+            assert!(
+                run(a.command().env("BOARD_AGENT", value).args([verb, "1"]))
+                    .failed(2)
+                    .contains("BOARD_AGENT")
+            );
+        }
+    }
+    assert_eq!(world.remote_main(), before);
 }
 
 #[test]

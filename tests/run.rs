@@ -179,6 +179,53 @@ fn header(text: &str, key: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&format!("{key}: ")).map(str::to_owned))
 }
 
+#[test]
+fn agent_attribution_survives_the_full_brief_lifecycle() {
+    let world = World::new();
+    let a = world.a();
+    queued(
+        &a,
+        1,
+        &[],
+        &[
+            "--planner",
+            "agy-std",
+            "--plan-reviewer",
+            "codex-deep, agy-deep,codex-deep",
+        ],
+    );
+    a.write("agents.md", ROSTER);
+    let bin = bin(&world);
+    fake(&bin, "codex");
+    set(
+        &bin,
+        "codex",
+        "first",
+        "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n",
+    );
+    assert_eq!(board_run(&a, &bin, &[]).code, 1);
+    let started = brief(&world, 1);
+    assert_eq!(header(&started, "status").as_deref(), Some("started"));
+    assert!(started.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
+    assert!(started.contains("\nagent: codex-std\nrun: th-1\n"));
+    a.board_with_input(
+        &["report", "1", "--reviewer", "agy-fast,claude-fast,agy-fast"],
+        b"Done.\n",
+    )
+    .ok();
+    a.board(&["file", "1", "--no-commits"]).ok();
+    let filed =
+        String::from_utf8(world.remote_file("proj/briefs/done/1-fix-it.md").unwrap()).unwrap();
+    assert!(filed.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
+    assert!(
+        filed
+            .contains("\nagent: codex-std\nrun: th-1\nreviewer: agy-fast, claude-fast\nreported: ")
+    );
+    assert_eq!(header(&filed, "status").as_deref(), Some("filed"));
+    assert!(header(&filed, "filed").unwrap().ends_with('Z'));
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+}
+
 fn board_run(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
     let mut all = vec!["run"];
     all.extend_from_slice(args);
@@ -914,8 +961,8 @@ fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     assert_eq!(header(&parked, "worker").as_deref(), Some("fast"));
     assert_eq!(
         a.board(&["queue", "2", "--worker", "deep"]).failed(1),
-        "board: queue 2: it is parked: its --after and --worker were set at `park`, \
-         and `board after` changes what it waits on\n"
+        "board: queue 2: it is parked: --after, --worker, --planner and --plan-reviewer belong \
+         on `park`, and `board after` changes what it waits on\n"
     );
     assert_eq!(a.board(&["queue", "--parked", "--worker", "deep"]).code, 2);
     assert_eq!(a.board(&["queue", "2", "--worker", "quick"]).code, 2);
