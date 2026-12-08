@@ -174,6 +174,10 @@ Use `board run --restart <id>` to start a fresh run of a `started` brief after i
 
 The planner's instructions that go with the tool are two skills, for any of the harnesses: they name `board` commands and no harness's own command line. [`skill/my-plan.SKILL.md`](skill/my-plan.SKILL.md) prepares: talks, designs, briefs, how to talk to the user, and complete full and light brief templates with the worker's protocol; every planner session loads it. [`skill/my-run.SKILL.md`](skill/my-run.SKILL.md) runs the briefs: it starts, continues and restarts worker runs with `board run`, files their reports and answers their blocks; one session per project loads it on top of `my-plan`, so a second session for talks never starts a run. Each skill ships as one file. A test limits each to 24,000 bytes so future edits stay below the observed truncation point. Install each as `SKILL.md` in its named skill directory. In the shared chezmoi setup, copy them to `dot_agents/skills/my-plan/` and `dot_agents/skills/my-run/`, then apply. A test parses every `board` command they name, as it does those in this file.
 
+### Global instructions
+
+The authorizations stay in the user's global instructions; this README records what the tool needs from them. They must authorize the tool's push of its own board-data repository and let a worker carrying out an approved brief commit when green without asking. They also need a commit loop with fresh-eyes review for the Worker protocol to use.
+
 ## Development
 
 Green is:
