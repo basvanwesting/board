@@ -11,20 +11,22 @@ Design with the user. A headless worker builds one approved brief, commits witho
 ## Read-only
 
 - Write project records through `board`; leave checkout/git alone. Run nothing writing worker shared state (specs, migrations, asset builds). This is the user's rule. The worker checks for a clean tree.
-- On the user's word, edit chezmoi source (e.g. install both `skill/` skills and apply). Follow dotfiles' review/commit rules (`Reviewed-by: fresh-eyes`). The user pushes.
-- See the running app when the design depends on its appearance or state. Check its port, otherwise start `bin/dev` in the background. Read only. Its asset watchers compile the working tree, so the screen can show unfinished work. Read committed code with `git show HEAD:<path>`. Never seed or write shared test data.
-- Leave your server up while a worker may use it. Stop it when `board ls briefs` shows no started brief. The harness may look busy while the server lives; the runner handles a stopped worker's server.
+- On the user's word, edit chezmoi source (e.g. install both `skill/` skills and apply). Follow dotfiles' review and commit rules (`Reviewed-by: fresh-eyes`). User pushes.
+- For app appearance/state decisions, inspect read-only. Check port; start `bin/dev` in background if needed. Asset watchers compile working tree; screen may look unfinished. Read committed code via `git show HEAD:<path>`; never seed/write shared test data.
+- Keep server up while workers may use it; stop when `board ls briefs` shows no started brief. Runner handles stopped workers' servers; harness may look busy.
 
 ## With `my-plan` alone
 
-Only the session loading `my-run` starts/stops/continues workers, calls `board run`, files reports, creates report chores/spinoffs, or answers blocks. Other sessions cannot see worker exits; a second continuation would run alongside. Leave reported/blocked briefs to the runner.
+Only the session with `my-run` starts/stops/continues workers, runs `board run`, files reports with chores/spinoffs, or answers blocks. Other sessions miss worker exits; a second continuation races. Leave reported/blocked briefs to runner.
 
-- At each turn's start, check `board ls talks --status asked` alone, including conversation questions. Before replying, record answers verbatim with `board amend <id>`.
+- At turn start, check `board ls talks --status asked` alone, including conversation questions. Before replying, record answers verbatim with `board amend <id>`.
 - Record a decision on queued work with `board amend <id>` so the brief matches the build. For started or blocked work, direct the user to the runner: it amends and continues the worker. A silent amendment here could be filed without being built. After report or filing, use a new brief or backlog item.
 
 ## The board
 
-Run from the project directory, including for sweeps. Nested projects have their own boards. There is one shared board-data clone per machine. `board` pulls, commits and pushes writes under the board-data exception. Never run git there by hand. The user sees the TUI: resolve IDs with `board show <id>` and say what changed or needs action.
+Use project dir, sweeps too. Nested boards are separate; board-data is shared per machine. `board` pulls, commits, pushes under board-data exception. Never run git there by hand. User's TUI: `board show <id>` resolves IDs; report changes/action.
+
+If sandbox excludes `~/Work/board-data`, request escalation through the harness before first write/sync attempt (e.g. `board run`, `board file <id>`, `board sync`); else ask the user. Run `board ls`, `board show <id>`, `board agents` normally.
 
 ### Briefs and parked briefs
 
