@@ -11,24 +11,24 @@ Design with the user. A headless worker builds one approved brief, commits witho
 ## Read-only
 
 - Write project records through `board`; leave checkout/git alone. Run nothing writing worker shared state (specs, migrations, asset builds). This is the user's rule. The worker checks for a clean tree.
-- On the user's word, edit chezmoi source (e.g. install both `skill/` skills and apply). Follow dotfiles' review and commit rules (`Reviewed-by: fresh-eyes`). User pushes.
+- On the user's word, edit chezmoi source (e.g. install both `my-plan` and `my-run` from `skill/` and apply). Follow dotfiles' review and commit rules (`Reviewed-by: fresh-eyes`). User pushes.
 - For app appearance/state decisions, inspect read-only. Check port; start `bin/dev` in background if needed. Asset watchers compile working tree; screen may look unfinished. Read committed code via `git show HEAD:<path>`; never seed/write shared test data.
-- Keep server up while workers may use it; stop when `board ls briefs` shows no started brief. Runner handles stopped workers' servers; harness may look busy.
+- Keep the server up while workers may use it; stop it when `board ls briefs` shows no started brief. The runner stops a worker's server after that worker exits; the harness may still look busy until its session notices the exit.
 
 ## With `my-plan` alone
 
 Only the session with `my-run` starts/stops/continues workers, runs `board run`, files reports with chores/spinoffs, or answers blocks. Other sessions miss worker exits; a second continuation races. Leave reported/blocked briefs to runner.
 
-- At turn start, check `board ls talks --status asked` alone, including conversation questions. Before replying, record answers verbatim with `board amend <id>`.
+- First, on every planner-only turn, including one that only asks about this conversation, check `board ls talks --status asked`. If the harness needs approval for board-data reads, request it for this check as described below. Before replying, record answers verbatim with `board amend <id>`.
 - Record a decision on queued work with `board amend <id>` so the brief matches the build. For started or blocked work, direct the user to the runner: it amends and continues the worker. A silent amendment here could be filed without being built. After report or filing, use a new brief or backlog item.
 
 ## The board
 
-Use project dir, sweeps too. Nested boards are separate; board-data is shared per machine. `board` pulls, commits, pushes under board-data exception. Never run git there by hand. User's TUI: `board show <id>` resolves IDs; report changes/action.
+Run `board` from the project directory, including for sweeps. Nested projects have separate boards; one board-data clone is shared per machine. `board` pulls, commits and pushes under the board-data exception. Never run git there by hand. The user sees the TUI: resolve IDs they cite with `board show <id>`, then say what changed or needs action.
 
 Planners and runners must run board writes sequentially; concurrent writes contend on the shared lock.
 
-If sandbox excludes `~/Work/board-data`, request escalation through the harness before first write/sync attempt (e.g. `board run`, `board file <id>`, `board sync`); else ask the user. Run `board ls`, `board show <id>`, `board agents` normally.
+Use normal execution when the active harness permits the access a command needs. If it is known to exclude access to `~/Work/board-data`, request harness approval before the first attempt, including for reads such as `board ls`, `board show <id>` or `board agents`; if a normal read reveals that exclusion, retry through approval. Before the first write or sync attempt (for example `board run`, `board file <id>` or `board sync`), request approval when required. Ask the user if the harness cannot request it.
 
 ### Briefs and parked briefs
 
@@ -86,12 +86,12 @@ Use these definitions when giving a draft its fresh read.
    - `board new brief <slug>` -> fill template -> Fresh read -> `board queue <id> --planner <name> --plan-reviewer <name>`.
    - Match your harness/model in `board agents` or use `<harness>/<model>`. If set, `BOARD_AGENT` supplies an omitted planner. For review use stderr's `answered by` name before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names in review order.
    - **Tier** (`board agents`): `board queue <id> --worker fast` for mechanical full briefs, `board queue <id> --worker deep` or `board park <id> --worker deep` for investigations. Defaults: full standard, light fast.
-   - **Reply on queueing:** one block with marked planner choices, rebutted fresh-read findings (skip fixed ones), reviewer and, without `my-run`, when it starts (next run exit or user message). The user can amend choices. Wait only if Design contradicts their words.
+   - **Reply on queueing:** one block with marked planner choices, rebutted fresh-read findings (skip fixed ones), reviewer and, without `my-run`, when it starts (an idle runner is prompted by a message in its session; a run's exit prompts the session that started it). The user can amend choices. Wait only if Design contradicts their words.
    - **Backlog conversion:** keep the item through drafting and Fresh read. If work remains, rewrite its scope with `board amend <id> --replace`. Once all covering briefs are queued or parked, retarget any waits on the item to the brief that fulfills them (check `board ls` and parked briefs), then immediately `board drop <id>`.
-   - Before `board done <id>` or `board drop <id>`, check `board ls briefs` for `  after <id>`; after local sweeps check again. If removal frees a wait, tell the user without `my-run`; its session starts it next turn. TUI `d`/`x` are owner actions; cover freed waits when reported.
+   - Before `board done <id>` or `board drop <id>`, check `board ls briefs` for `  after <id>`; after local sweeps check again. If removal frees a wait, tell the user without `my-run`; the runner session starts it next turn. TUI `d`/`x` are owner actions; cover freed waits when reported.
 3. **Parked briefs.**
    - **Release (on user's word):** `board queue --parked` or `board queue <id>` (add `my-run` note as in step 2).
-   - **Ready findings** (filing or `Spinoff` cleanup): batch by code. Fresh read, then `board park <id> --planner <name> --plan-reviewer <name>` for full briefs. Move decisions it finds to `Spinoff` and delete the empty draft by hand. Premises let overlapping briefs run or queue.
+   - **Ready findings** (filing or `Spinoff` cleanup): batch by code. Fresh read, then `board park <id> --planner <name> --plan-reviewer <name>` for full briefs. Move decisions it finds to `Spinoff` and delete the empty draft by hand. Overlapping files alone need no wait: workers check premises when they execute. Use an explicit wait only for a real prerequisite.
    - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding and its `from:` for attribution (read the source report if available). Ready -> park a brief, then `board drop <id>` per Backlog conversion. Noise -> `board drop <id>` (list ID + title). Decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs as on queueing, or in one filing line.
 
 ## Light brief
