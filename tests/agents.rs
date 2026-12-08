@@ -248,6 +248,8 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 "gemini-4-hydrogen",
                 "--effort",
                 "low",
+                "--settings",
+                r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#,
             ]
             .map(str::to_owned)
             .to_vec(),

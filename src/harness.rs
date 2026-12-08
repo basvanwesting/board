@@ -133,6 +133,10 @@ impl Harness {
             // Let agy select the headless mode after login. In 1.5.25,
             // explicit --mode auto checks eligibility too early. The
             // read-only prompt reduces unintended parallel writes.
+            // Brief 102: Agy 1.5.25 denied the headless HEAD read until
+            // given this file rule. File and shell writes to .git still
+            // failed. Under Codex 0.174.0, TMPDIR did not move agentapi
+            // out of the read-only home directory, so review can fall back.
             // Keep the caller's prompt intact. The stream-json input
             // line needs stream-json output.
             Harness::Agy => {
@@ -150,6 +154,8 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
+                arg("--settings");
+                arg(r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#);
             }
         }
         let stdin = match self {
@@ -885,6 +891,23 @@ mod tests {
                 "{harness:?}"
             );
         }
+    }
+
+    #[test]
+    fn agy_one_off_allows_reading_only_head_in_its_session_rule() {
+        assert_eq!(
+            Harness::Agy.one_off("m", None, "review").args,
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "m",
+                "--settings",
+                r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#,
+            ]
+        );
     }
 
     #[test]
