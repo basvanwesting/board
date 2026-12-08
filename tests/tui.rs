@@ -366,7 +366,7 @@ fn queued(machine: &Machine, slug: &str) -> u32 {
     bytes.extend_from_slice(
         b"# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
           ## Out of scope\no\n## Verification\nv\n\
-          ## Not doable by the worker\nn\n## Worker protocol\nw\n",
+          ## Not doable by the worker\nn\n",
     );
     machine.write(&file, bytes);
     machine.board(&["queue", &number.to_string()]).ok();

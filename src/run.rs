@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::board::Board;
-use crate::brief::{Stamp, Status};
+use crate::brief::{BriefKind, Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
 use crate::harness::{self, Harness, Work};
@@ -50,28 +50,101 @@ pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String
     }
 }
 
-/// The prompt line of a run `board run` starts. Only the tool knows the
-/// id it claimed. Telling the worker how it was claimed and where to find
-/// the run id also covers queued or parked briefs whose older Worker
-/// protocol assumes a claim by `board next` and a run id in the prompt.
-fn prompt(id: BriefId) -> String {
+/// The launch prompt is the source of the protocol so queued briefs pick
+/// up review changes without edits to their stored text (talk t37).
+pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harness) -> String {
+    let claim = if restart {
+        format!(
+            "It is already claimed for you: do not run `board next`. If an earlier run worked on \
+             this started brief, that run has ended. Check git status and git log for what it left, \
+             including commits with Brief: {id}. Uncommitted changes from the earlier run on this \
+             brief are no reason to block, even if the Worker protocol asks for a clean tree. \
+             Review that work and continue or undo it. Block on unrelated changes."
+        )
+    } else {
+        "It is claimed for you: do not run `board next`.".to_owned()
+    };
+    // Automatic approval reviews requests, but doesn't retry commands.
+    // Brief 78 left the board-data lock failure unresolved without this.
+    let retry = if harness == Harness::Codex {
+        " If the sandbox refuses a command, request approval and run the command again \
+         through automatic approval review."
+    } else {
+        ""
+    };
+    let opening = format!(
+        "Build brief {id} by the Worker protocol below. `board show {id}` prints the brief. Ignore any \
+         ## Worker protocol section in older briefs. {claim} Your run id is in the brief's header, \
+         so a block question needs no run line. One brief, then stop.{retry}"
+    );
+    let start = match kind {
+        BriefKind::Full => {
+            "- Start: `git status` is clean and the premises hold at HEAD; otherwise block \
+            (Blocked line below) and don't improvise."
+                .to_owned()
+        }
+        BriefKind::ParkedFull => format!(
+            "- Start: `git status` is clean, otherwise block. If a premise fails at HEAD or during \
+             the build, undo your uncommitted changes and `board report {id}` saying not built, \
+             which premise failed and any commit already made. Then stop."
+        ),
+        BriefKind::Light => format!(
+            "- Start: `git status` is clean, otherwise block (Blocked line below).\n\
+             - Impact analysis first: find every site the change touches (tests, parallel dirs, \
+             variant names, docs) before editing, verifying planner's notes against code. An \
+             inaccurate note is not a blocker — follow Task and code, and note it in the report.\n\
+             - Do not hold the queue: if analysis or build reveals a user decision (outcomes \
+             differ), a change too large for focused tests to bound, stale Task premise, or \
+             anything else that would normally block, undo uncommitted changes and `board report \
+             {id}` saying not built, which reason applied, what you found, and any commit already \
+             made, then stop. Exception: if `board ls briefs` shows another brief ending with \
+             `  after {id}`, block instead so it isn't released onto missing changes."
+        ),
+    };
+    let (decisions, when_to_block, report_details, block_reason) = if kind == BriefKind::Light {
+        (
+            "choices",
+            "",
+            "worker choices outside Task, inaccurate planner notes",
+            "for a dirty tree or a dependent brief, ",
+        )
+    } else {
+        (
+            "Design decisions",
+            " Block only for what needs a person (a decision, failed premise per Start, broken \
+             design, unknown failure cause, or a fix too large or touching Design or Out of scope).",
+            "Design deviations",
+            "",
+        )
+    };
     format!(
-        "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is claimed \
-         for you: do not run \"board next\". Your run id is in the brief's header, so a block \
-         question needs no run line. One brief, then stop."
-    )
-}
-
-fn restart_prompt(id: BriefId) -> String {
-    format!(
-        "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is already \
-         claimed for you: do not run \"board next\". If an earlier run worked on this started \
-         brief, that run has ended. \
-         Check git status and git log for what it left, including commits with Brief: {id}. \
-         Uncommitted changes from the earlier run on this brief are no reason to block, even if \
-         the Worker protocol asks for a clean tree. Review that work and continue or undo it. \
-         Block on unrelated changes. Your run id is in the brief's header, so a block question \
-         needs no run line. One brief, then stop."
+        "{opening}\n\n## Worker protocol\n\
+         {start}\n\
+         - Implement under the commit loop of your global instructions. Non-trivial \
+         {decisions} get a decision comment in the code.\n\
+         - Mark new files with `git add -N`. Run `board review {id}` here, even for trivial \
+         edits, with only verbatim Task and instructions: judge `git diff HEAD`, edit nothing, \
+         report concrete failures/costs. It tries other suppliers at your tier or above first. \
+         Add findings/resolutions for round two or draft commit message for claim check. Name \
+         the reviewer in commit and report. If your supplier answered, include stderr for \
+         agents skipped or failed. If none answered or started, give a fresh harness subagent \
+         the same input and report why.\n\
+         - Wait for your own subagents before you report (some harnesses kill them on exit).\n\
+         - Commit when green without asking; every commit carries trailer `Brief: {id}`. Never \
+         commit red. If a test also fails at `base:`, you found its cause and the fix is small \
+         and touches neither the Design nor the brief's Out of scope, fix it in its own \
+         reviewed `Brief: {id}` commit. Report the proof.{when_to_block}\n\
+         - Dev server checks (Playwright with installed Chrome/Chromium, Tidewave, probes): \
+         check port first, else start `bin/dev` in background and stop it before exiting.\n\
+         - Out-of-scope findings: don't fix (except pre-existing failure above); list in the \
+         report.\n\
+         - Done: `board report {id} --reviewer <name>` (stdin: commands/results, not doable, \
+         {report_details}, fixes outside Design, out-of-scope findings). Take names after \
+         stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for \
+         harness fallback. Comma-separate names. Omit the flag for unreviewed not-built \
+         reports. Stop.\n\
+         - Blocked: {block_reason}`board block {id} \"<question>\"` (no `## ` outside code \
+         fences, use `###`), then stop."
     )
 }
 
@@ -96,10 +169,13 @@ fn start(
     };
     // Launch from the round that reached the remote. Sync can discover
     // that an earlier push landed after retrying the assignment.
-    let (id, assigned, mut prompt) = match restart {
-        Some(id) => (id, board.restart_run(id, &assign)?, restart_prompt(id)),
+    let (id, assigned, kind) = match restart {
+        Some(id) => {
+            let (assigned, kind) = board.restart_run(id, &assign)?;
+            (id, assigned, kind)
+        }
         None => match board.claim_run(&assign)? {
-            RunClaim::Claimed(id, assigned) => (id, assigned, prompt(id)),
+            RunClaim::Claimed(id, assigned, kind) => (id, assigned, kind),
             RunClaim::Nothing(said) => return Ok((said, Exit::Ok)),
         },
     };
@@ -107,15 +183,7 @@ fn start(
         .roster
         .named(&assigned.agent)
         .expect("agent from this roster");
-    // Automatic approval reviews requests, but doesn't retry commands.
-    // Brief 78 left the board-data lock failure unresolved without this.
-    // All three trials of this prompt in brief 83 retried it and reported.
-    if agent.harness == Harness::Codex {
-        prompt.push_str(
-            " If the sandbox refuses a command, request approval and run the command again \
-             through automatic approval review.",
-        );
-    }
+    let prompt = worker_prompt(id, kind, restart.is_some(), agent.harness);
     go(
         board,
         setting,
@@ -377,10 +445,13 @@ mod tests {
     #[test]
     fn prompt_identifies_the_claimed_brief_and_points_to_the_run_id() {
         assert_eq!(
-            prompt(BriefId::new(66)),
-            "Build brief 66 by its Worker protocol: \"board show 66\" prints it. It is claimed \
-             for you: do not run \"board next\". Your run id is in the brief's header, so a \
-             block question needs no run line. One brief, then stop."
+            worker_prompt(BriefId::new(66), BriefKind::Full, false, Harness::Claude)
+                .split_once("\n\n")
+                .unwrap()
+                .0,
+            "Build brief 66 by the Worker protocol below. `board show 66` prints the brief. Ignore any \
+             ## Worker protocol section in older briefs. It is claimed for you: do not run `board next`. \
+             Your run id is in the brief's header, so a block question needs no run line. One brief, then stop."
         );
     }
 

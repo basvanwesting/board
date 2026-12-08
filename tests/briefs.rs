@@ -11,7 +11,7 @@ use common::{Machine, World, pre_push};
 /// section.
 const SECTIONS: &str = "# Fix the login\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 fn text(bytes: Option<Vec<u8>>) -> String {
     String::from_utf8(bytes.expect("the file is there")).unwrap()
@@ -274,9 +274,8 @@ fn queue_refuses_what_is_not_a_written_draft() {
     assert_eq!(
         a.board(&["queue", "1"]).failed(1),
         "board: queue 1: no text under ## Task, ## Design, ## Premises, ## Out of scope, \
-         ## Verification, ## Not doable by the worker, ## Worker protocol; every one of Task, \
-         Design, Premises, Out of scope, Verification, Not doable by the worker, Worker protocol \
-         needs a line\n"
+         ## Verification, ## Not doable by the worker; every one of Task, Design, Premises, \
+         Out of scope, Verification, Not doable by the worker needs a line\n"
     );
     write_sections(&a, "proj/briefs/1-x.md");
     a.board(&["queue", "1"]).ok();
@@ -595,8 +594,8 @@ fn a_brief_is_blocked_amended_and_reported() {
     assert_eq!(header(&world, file, "status").as_deref(), Some("reported"));
     a_stamp(header(&world, file, "reported"));
     assert_eq!(
-        after(&world, file, "## Worker protocol\n"),
-        "## Worker protocol\nw\n\
+        after(&world, file, "## Not doable by the worker\n"),
+        "## Not doable by the worker\nn\n\
          ## Questions\n\n### <T>\n\nWhich db?\n\
          ## Amendments\n\n### <T>\n\nUse sqlite.\n\n### <T>\n\nAlso: ```code```\n\
          ## Report\nRan: cargo test\n## Checks\nall green\n"

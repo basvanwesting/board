@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::after;
-use crate::brief::{BadStatus, Brief, Stamp, Status, Transition, TransitionError};
+use crate::brief::{BadStatus, Brief, BriefKind, Stamp, Status, Transition, TransitionError};
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::Oid;
@@ -20,18 +20,15 @@ use crate::roster::Tier;
 use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
 
 /// The sections a brief needs text in before it is queued: what the worker
-/// works from. Their template is the planner skill's, not the tool's (the
-/// agents' rules stay where the owner reviews them); the tool holds the
-/// names, because a worker that claims a brief without a design or a
-/// verification improvises.
-const REQUIRED_SECTIONS: [&str; 7] = [
+/// works from. The planner skill supplies the template; the launcher
+/// supplies the current Worker protocol even for old queued briefs.
+const REQUIRED_SECTIONS: [&str; 6] = [
     "Task",
     "Design",
     "Premises",
     "Out of scope",
     "Verification",
     "Not doable by the worker",
-    "Worker protocol",
 ];
 
 /// Adds brief `number`, header only, marked when `light`
@@ -439,7 +436,7 @@ pub(crate) struct Assigned {
 pub(crate) type Assign<'a> = dyn Fn(Tier, Option<&str>) -> Result<Assigned, String> + 'a;
 
 pub(crate) enum RunClaim {
-    Claimed(BriefId, Assigned),
+    Claimed(BriefId, Assigned, BriefKind),
     Nothing(String),
 }
 
@@ -464,21 +461,24 @@ pub(crate) fn claim_run(
         .brief_mut(*number)
         .map_err(|why| refused(no_brief(*number, why)))?;
     let assigned = assign_run(file, None, assign).map_err(refused)?;
-    Ok((RunClaim::Claimed(*number, assigned), claim.to_string()))
+    Ok((
+        RunClaim::Claimed(*number, assigned, file.brief.kind()),
+        claim.to_string(),
+    ))
 }
 
 pub(crate) fn restart_run(
     project: &mut Project,
     number: BriefId,
     assign: &Assign<'_>,
-) -> Result<(Assigned, String), Error> {
+) -> Result<((Assigned, BriefKind), String), Error> {
     let refused = |why: String| Error::Refused(format!("run --restart {number}: {why}"));
     // An answer to a block moves the brief to Started before a new run
     // can take over. Liveness belongs to the planner that ran the worker.
     let file = started(project, number).map_err(refused)?;
     let previous = file.brief.agent();
     let assigned = assign_run(file, previous.as_deref(), assign).map_err(refused)?;
-    Ok((assigned, format!("restarted {number}")))
+    Ok(((assigned, file.brief.kind()), format!("restarted {number}")))
 }
 
 fn assign_run(
@@ -1521,7 +1521,7 @@ mod tests {
     // ---- briefs ----
 
     const SECTIONS: &str = "# Title\n## Task\nt\n## Design\nd\n## Premises\np\n## Out of scope\no\n\
-                            ## Verification\nv\n## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                            ## Verification\nv\n## Not doable by the worker\nn\n";
 
     fn at(text: &str) -> Stamp {
         text.parse().unwrap()
@@ -1617,9 +1617,9 @@ mod tests {
                 Queueing::default(),
                 at("2026-11-20T16:40:12Z")
             )),
-            "queue 1: no text under ## Design, ## Out of scope, ## Not doable by the worker, \
-             ## Worker protocol; every one of Task, Design, Premises, Out of scope, Verification, \
-             Not doable by the worker, Worker protocol needs a line"
+            "queue 1: no text under ## Design, ## Out of scope, ## Not doable by the worker; \
+             every one of Task, Design, Premises, Out of scope, Verification, \
+             Not doable by the worker needs a line"
         );
         assert_eq!(text_of(&shop, "briefs/1-a.md"), draft);
     }

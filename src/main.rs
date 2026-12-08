@@ -1111,8 +1111,11 @@ mod local {
 /// table is checked against the status type the same way.
 #[cfg(test)]
 mod docs {
-    use board::Status;
+    use board::brief::BriefKind;
+    use board::harness::Harness;
+    use board::run::worker_prompt;
     use board::talk::TalkStatus;
+    use board::{BriefId, Status};
 
     use clap::Parser;
 
@@ -1291,10 +1294,10 @@ mod docs {
 
     #[test]
     fn every_board_command_the_skills_name_parses() {
-        // Brief 85 counted 94 and 47 invocations. A floor catches a broken
-        // Markdown reader. If a rewrite takes a skill below it, compare the
+        // Brief 99 counted 91 my-plan invocations after moving the protocol.
+        // A floor catches a broken Markdown reader. If a rewrite takes a skill below it, compare the
         // commands that disappeared before setting a new floor.
-        for (name, skill, floor) in [("my-plan", PLAN, 90), ("my-run", RUN, 44)] {
+        for (name, skill, floor) in [("my-plan", PLAN, 89), ("my-run", RUN, 44)] {
             let found = invocations(skill);
             assert!(
                 found.len() >= floor,
@@ -1430,8 +1433,7 @@ mod docs {
     /// the planner skill), so `my-plan` names none of these. They are the
     /// strings a session would act on, not every way to say it: prose
     /// such as "continue the run" is left to review. `board run` alone is
-    /// no mark: the brief template names it for the worker, and `my-plan`
-    /// says that it skips or never takes a brief.
+    /// no mark: `my-plan` names it as the source of the Worker protocol.
     const ONLY_RUN: [&str; 8] = [
         "--status reported",
         "--no-commits",
@@ -1489,7 +1491,7 @@ mod docs {
 
     /// The review by another supplier, as the worker calls it, and the
     /// fresh read, as the planner does.
-    const REVIEW: &str = "board review <id>";
+    const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
     const FRESH_READ: &str = "board agent --tier deep --not-supplier <supplier>";
     /// A codex run ends its subagents at its exit (brief 63).
@@ -1506,27 +1508,6 @@ mod docs {
     /// command to be named.
     fn missing_parts(plan: &str, run: &str) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        let templates = templates(plan);
-        assert_eq!(
-            templates.len(),
-            2,
-            "my-plan has a full and a light template"
-        );
-        for (template, review, wait) in [
-            (templates[0], "full template: review", "full template: wait"),
-            (
-                templates[1],
-                "light template: review",
-                "light template: wait",
-            ),
-        ] {
-            if !names(template, REVIEW) || names(template, MANUAL_REVIEW) {
-                missing.push(review);
-            }
-            if !template.contains(WAIT) {
-                missing.push(wait);
-            }
-        }
         if !names(section(plan, "Fresh read"), FRESH_READ) {
             missing.push("Fresh read");
         }
@@ -1552,6 +1533,66 @@ mod docs {
     #[test]
     fn the_skills_name_the_commands_they_rest_on() {
         assert_eq!(missing_parts(PLAN, RUN), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn my_plan_leaves_the_worker_protocol_to_the_launcher() {
+        let templates = templates(PLAN);
+        assert_eq!(
+            templates.len(),
+            2,
+            "my-plan has a full and a light template"
+        );
+        for template in templates {
+            assert!(!template.contains("## Worker protocol"));
+        }
+        assert!(!PLAN.contains("parked Start line"));
+        assert!(!PLAN.contains("replace its Start line"));
+    }
+
+    #[test]
+    fn worker_prompts_name_valid_commands_and_keep_the_review() {
+        for kind in [BriefKind::Full, BriefKind::ParkedFull, BriefKind::Light] {
+            for restart in [false, true] {
+                for harness in Harness::ALL {
+                    let prompt = worker_prompt(BriefId::new(128), kind, restart, harness);
+                    let wrong = failing(&prompt);
+                    assert!(
+                        wrong.is_empty(),
+                        "{kind:?} {restart} {harness:?}: {wrong:?}"
+                    );
+                    assert!(names(&prompt, REVIEW), "{prompt}");
+                    assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
+                    assert!(prompt.contains(WAIT), "{prompt}");
+                    assert!(
+                        prompt.contains("Name the reviewer in commit and report."),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("Take names after stderr's `answered by`"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        names(&prompt, "board report 128 --reviewer <name>"),
+                        "{prompt}"
+                    );
+                    for command in HARNESS_COMMANDS {
+                        assert!(!prompt.contains(command), "{prompt}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cli_check_reads_both_parts_of_the_worker_prompt() {
+        let prompt = worker_prompt(BriefId::new(128), BriefKind::Full, false, Harness::Claude);
+        for (command, typo) in [
+            ("board show 128", "board shwo 128"),
+            (REVIEW, "board reivew 128"),
+        ] {
+            assert_eq!(failing_code(&prompt.replace(command, typo)), [typo]);
+        }
     }
 
     #[test]

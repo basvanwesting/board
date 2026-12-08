@@ -20,22 +20,18 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use board::BriefId;
+use board::brief::BriefKind;
+use board::harness::Harness;
+use board::run::worker_prompt;
 use common::{Machine, Ran, World, quote, run};
 
 const SECTIONS: &str = "# Fix it\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 const CODEX_RETRY: &str = " If the sandbox refuses a command, request approval and run the command again \
      through automatic approval review.";
-
-fn prompt(id: u32) -> String {
-    format!(
-        "Build brief {id} by its Worker protocol: \"board show {id}\" prints it. It is claimed \
-         for you: do not run \"board next\". Your run id is in the brief's header, so a block \
-         question needs no run line. One brief, then stop."
-    )
-}
 
 const ROSTER: &str = "\
 claude-fast claude haiku low fast anthropic
@@ -149,15 +145,19 @@ fn words(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
 }
 
-/// A brief that is new, written and queued with `flags`.
-fn queued(machine: &Machine, number: u32, new: &[&str], flags: &[&str]) {
+fn write_draft(machine: &Machine, number: u32, new: &[&str], sections: &str) {
     let mut args = vec!["new", "brief", "fix-it"];
     args.extend_from_slice(new);
     machine.board(&args).ok();
     let file = format!("proj/briefs/{number}-fix-it.md");
     let mut bytes = machine.file(&file).unwrap();
-    bytes.extend_from_slice(SECTIONS.as_bytes());
+    bytes.extend_from_slice(sections.as_bytes());
     machine.write(&file, bytes);
+}
+
+/// A brief that is new, written and queued with `flags`.
+fn queued(machine: &Machine, number: u32, new: &[&str], flags: &[&str]) {
+    write_draft(machine, number, new, SECTIONS);
     let number = number.to_string();
     let mut args = vec!["queue", number.as_str()];
     args.extend_from_slice(flags);
@@ -388,6 +388,11 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         );
 
         let start = args(&bin, harness);
+        assert_eq!(
+            start.iter().any(|arg| arg.contains(CODEX_RETRY)),
+            harness == "codex"
+        );
+        let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
         let agy_settings = r#"{"permissions":{"deny":["command(git push)"]}}"#;
         let expected = match harness {
             "claude" => [
@@ -403,7 +408,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "json",
                     "--session-id",
                 ]),
-                vec![run.clone(), prompt(1)],
+                vec![run.clone(), prompt(Harness::Claude)],
             ]
             .concat(),
             "codex" => [
@@ -418,11 +423,11 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "model_reasoning_effort=low",
                     "--json",
                 ]),
-                vec![prompt(1) + CODEX_RETRY],
+                vec![prompt(Harness::Codex)],
             ]
             .concat(),
             _ => [
-                vec!["-p".to_owned(), prompt(1)],
+                vec!["-p".to_owned(), prompt(Harness::Agy)],
                 words(&[
                     "--model",
                     "gemini-4-hydrogen",
@@ -641,7 +646,15 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
 
     // Claimed and reported: the queue is empty.
     assert_eq!(board_run(&a, &bin, &[]).code, 0);
-    assert_eq!(args(&bin, "claude").last(), Some(&prompt(1)));
+    assert_eq!(
+        args(&bin, "claude").last(),
+        Some(&worker_prompt(
+            BriefId::new(1),
+            BriefKind::Light,
+            false,
+            Harness::Claude
+        ))
+    );
     assert_eq!(board_run(&a, &bin, &[]).ok(), "queue empty\n");
     // A brief in flight holds the next one up, as for `next`.
     a.board(&["file", "1", "--no-commits"]).ok();
@@ -793,7 +806,10 @@ fn restart_of_a_brief_claimed_by_next_uses_start_order_and_a_recovery_prompt() {
             .any(|pair| pair == ["--session-id", &run])
     );
     let recovery = started.last().unwrap();
-    assert_ne!(recovery, &prompt(1));
+    assert_eq!(
+        recovery,
+        &worker_prompt(BriefId::new(1), BriefKind::Full, true, Harness::Claude)
+    );
     assert!(!recovery.contains(CODEX_RETRY));
     for expected in [
         "git status",
@@ -805,6 +821,91 @@ fn restart_of_a_brief_claimed_by_next_uses_start_order_and_a_recovery_prompt() {
         assert!(recovery.contains(expected), "{recovery}");
     }
     assert!(!bin.join("codex.args").exists());
+}
+
+#[test]
+fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "claude");
+    let stale = "spawn the reviewer on your strongest model";
+    let legacy = format!("{SECTIONS}\n## Worker protocol\n{stale}\n");
+
+    for (number, kind, new, parked, policy) in [
+        (
+            1,
+            BriefKind::Full,
+            &[][..],
+            false,
+            "otherwise block (Blocked line below) and don't improvise",
+        ),
+        (
+            2,
+            BriefKind::ParkedFull,
+            &[][..],
+            true,
+            "If a premise fails at HEAD or during the build",
+        ),
+        (
+            3,
+            BriefKind::Light,
+            &["--light"][..],
+            true,
+            "Impact analysis first",
+        ),
+    ] {
+        write_draft(
+            &a,
+            number,
+            new,
+            if number == 1 { &legacy } else { SECTIONS },
+        );
+        let id = number.to_string();
+        if parked {
+            a.board(&["park", &id, "--worker", "fast"]).ok();
+            a.board(&["queue", &id]).ok();
+        } else {
+            a.board(&["queue", &id, "--worker", "fast"]).ok();
+        }
+
+        act(&bin, "claude", number, None);
+        let started = board_run(&a, &bin, &[]);
+        assert_eq!(started.code, 1, "{started:?}");
+        said(
+            &started.stdout,
+            number,
+            "started: the run ended without a report (exit 0)",
+        );
+        let start = args(&bin, "claude").pop().unwrap();
+
+        act(&bin, "claude", number, Some("report"));
+        let restarted = board_run(&a, &bin, &["--restart", &id]);
+        assert_eq!(restarted.code, 0, "{restarted:?}");
+        said(&restarted.stdout, number, "reported");
+        let restart = args(&bin, "claude").pop().unwrap();
+
+        for (is_restart, prompt) in [(false, start), (true, restart)] {
+            assert_eq!(
+                prompt,
+                worker_prompt(BriefId::new(number), kind, is_restart, Harness::Claude)
+            );
+            assert!(prompt.contains("Ignore any ## Worker protocol section in older briefs."));
+            assert!(!prompt.contains(stale));
+            assert!(prompt.contains(&format!("`board review {id}`")));
+            assert!(prompt.contains(&format!("`board block {id} \"<question>\"`")));
+            assert!(prompt.contains(policy), "{prompt}");
+            assert_eq!(
+                prompt.contains(&format!("`  after {id}`")),
+                kind == BriefKind::Light
+            );
+            assert_eq!(
+                prompt.contains(&format!("`board report {id}` saying not built")),
+                kind != BriefKind::Full
+            );
+        }
+    }
 }
 
 #[test]
@@ -854,7 +955,10 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         assert_eq!(header(&text, "run"), None);
         fs::remove_file(gate).unwrap();
         let started = args(&bin, "codex");
-        assert!(started.last().unwrap().ends_with(CODEX_RETRY));
+        let expected = worker_prompt(BriefId::new(1), BriefKind::Full, true, Harness::Codex);
+        assert_eq!(started.last(), Some(&expected));
+        let (opening, _) = expected.split_once("\n\n## Worker protocol\n").unwrap();
+        assert!(opening.ends_with(CODEX_RETRY));
 
         if let Some((run, during)) = during {
             assert_eq!(run, "th-new");

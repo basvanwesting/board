@@ -520,7 +520,7 @@ impl Board {
         &self,
         id: BriefId,
         assign: &ops::Assign<'_>,
-    ) -> Result<ops::Assigned, Error> {
+    ) -> Result<(ops::Assigned, crate::brief::BriefKind), Error> {
         self.refereed("run --restart", &|tx| {
             tx.require_remote()?;
             ops::restart_run(&mut tx.project, id, assign)

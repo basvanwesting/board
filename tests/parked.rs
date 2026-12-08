@@ -11,7 +11,7 @@ use common::{Machine, World, run};
 
 const SECTIONS: &str = "# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 fn text(bytes: Option<Vec<u8>>) -> String {
     String::from_utf8(bytes.expect("the file is there")).unwrap()
@@ -37,6 +37,20 @@ fn parked(machine: &Machine, number: u32, args: &[&str]) {
         machine.board(&[&["park", &id][..], args].concat()).ok(),
         format!("parked {number}\n")
     );
+}
+
+#[test]
+fn legacy_worker_protocol_is_accepted_by_park_and_queue() {
+    let world = World::new();
+    let a = world.a();
+    draft(&a, 1);
+    let path = "proj/briefs/1-b.md";
+    let mut legacy = a.file(path).unwrap();
+    legacy.extend_from_slice(b"\n## Worker protocol\nLegacy instructions.\n");
+    a.write(path, &legacy);
+    a.board(&["park", "1"]).ok();
+    a.board(&["queue", "1"]).ok();
+    assert!(text(world.remote_file(path)).ends_with("## Worker protocol\nLegacy instructions.\n"));
 }
 
 /// `next`, and the brief it claims reported, as a run does, so the next
@@ -262,9 +276,8 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
         (
             &["park", "2"],
             "board: park 2: no text under ## Task, ## Design, ## Premises, ## Out of scope, \
-             ## Verification, ## Not doable by the worker, ## Worker protocol; every one of \
-             Task, Design, Premises, Out of scope, Verification, Not doable by the worker, \
-             Worker protocol needs a line\n",
+             ## Verification, ## Not doable by the worker; every one of Task, Design, Premises, \
+             Out of scope, Verification, Not doable by the worker needs a line\n",
         ),
         (
             &["park", "3", "--after", "3"],

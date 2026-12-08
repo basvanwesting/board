@@ -810,7 +810,7 @@ const CREATED: &str = "created: 2026-11-25T00:00:00Z";
 /// What the planner writes below a brief's header before it queues it.
 const SECTIONS: &str = "# By hand\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 /// The legal moves of a brief's status, as SPEC.md draws them; written out
 /// here rather than taken from the tool.

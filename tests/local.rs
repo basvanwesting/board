@@ -14,7 +14,7 @@ use common::{Machine, World};
 /// section.
 const SECTIONS: &str = "# Fix the login\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 /// A brief that is new, written and queued.
 fn queued(machine: &Machine, number: u32, slug: &str) {

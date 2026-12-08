@@ -8,7 +8,7 @@ use common::{Machine, World};
 
 const SECTIONS: &str = "# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
-                        ## Not doable by the worker\nn\n## Worker protocol\nw\n";
+                        ## Not doable by the worker\nn\n";
 
 /// Every stamp as `<time>`: the binary stamps the real clock's second.
 fn mask(text: &str) -> String {

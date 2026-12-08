@@ -327,6 +327,14 @@ pub struct Brief {
     doc: Doc,
 }
 
+/// The variants of Worker protocol a brief can receive at launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefKind {
+    Full,
+    ParkedFull,
+    Light,
+}
+
 impl Brief {
     /// A new brief's file: `id`, `status: draft`, `base`, `light: true` for
     /// a light brief, `created` and one blank line. The planner writes the
@@ -342,10 +350,22 @@ impl Brief {
     /// Whether the planner made it a light brief (`light: true`, written by
     /// `new brief --light`): a brief without a design of the planner's and
     /// without a fresh read. Shown on its row, so the owner sees which
-    /// briefs had the planner's checks and which did not; no command acts
-    /// on it. Any other value is no mark, as a missing key is.
+    /// briefs had the planner's checks and which did not. Any other value
+    /// is no mark, as a missing key is.
     pub fn light(&self) -> bool {
         self.get("light") == Some(b"true")
+    }
+
+    /// The launch protocol follows the retained parking stamp. A light
+    /// brief already has its own rules for reporting a failed premise.
+    pub fn kind(&self) -> BriefKind {
+        if self.light() {
+            BriefKind::Light
+        } else if self.get("parked").is_some_and(|value| !value.is_empty()) {
+            BriefKind::ParkedFull
+        } else {
+            BriefKind::Full
+        }
     }
 
     /// The tier of agent the brief asks for (`worker:`, written by `queue`
@@ -554,6 +574,21 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::time::Duration;
+
+    #[test]
+    fn worker_protocol_kind_comes_from_the_header() {
+        use BriefKind::{Full, Light, ParkedFull};
+        for (header, expected) in [
+            ("", Full),
+            ("parked: 2026-12-08T10:00:00Z\n", ParkedFull),
+            ("parked:\n", Full),
+            ("light: true\n", Light),
+            ("light: true\nparked: 2026-12-08T10:00:00Z\n", Light),
+        ] {
+            let brief = Brief::parse(format!("status: started\n{header}\n# Title\n").as_bytes());
+            assert_eq!(brief.kind(), expected, "{header:?}");
+        }
+    }
 
     fn stamp(text: &str) -> Stamp {
         text.parse().unwrap()
