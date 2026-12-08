@@ -26,6 +26,8 @@ Only the session with `my-run` starts/stops/continues workers, runs `board run`,
 
 Use project dir, sweeps too. Nested boards are separate; board-data is shared per machine. `board` pulls, commits, pushes under board-data exception. Never run git there by hand. User's TUI: `board show <id>` resolves IDs; report changes/action.
 
+Planners and runners must run board writes sequentially; concurrent writes contend on the shared lock.
+
 If sandbox excludes `~/Work/board-data`, request escalation through the harness before first write/sync attempt (e.g. `board run`, `board file <id>`, `board sync`); else ask the user. Run `board ls`, `board show <id>`, `board agents` normally.
 
 ### Briefs and parked briefs
