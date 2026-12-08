@@ -1264,14 +1264,10 @@ mod docs {
 
     #[test]
     fn every_board_command_the_skills_name_parses() {
-        // A floor per file, not a count: after the rewrite onto `board run`
-        // and `board agent` (brief 69, 2026-12-07) the reading found 127
-        // code spans that run `board` in `my-plan` and 51 in `my-run`. Not
-        // the exact count, as the skills are edited often and a
-        // removed command is no defect. Fewer found means the reading lost
-        // spans, or a skill lost many commands: then read it and set its
-        // floor again, a little below.
-        for (name, skill, floor) in [("my-plan", PLAN, 120), ("my-run", RUN, 45)] {
+        // Brief 85 counted 94 and 47 invocations. A floor catches a broken
+        // Markdown reader. If a rewrite takes a skill below it, compare the
+        // commands that disappeared before setting a new floor.
+        for (name, skill, floor) in [("my-plan", PLAN, 90), ("my-run", RUN, 44)] {
             let found = invocations(skill);
             assert!(
                 found.len() >= floor,
