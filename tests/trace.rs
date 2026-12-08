@@ -596,36 +596,32 @@ fn swept() -> impl Strategy<Value = Vec<Step>> {
         })
 }
 
-/// The ends of a write's rounds with the clone online: a local-first
-/// write whose first push lands only after its second round's fetch; then,
-/// pushes refused, one that ends with its commit on the clone, and an `add`
-/// that gives up after its eight. Left to chance, a fault or a refusal
-/// seldom meets the write it is about while the clone is online.
+/// A refereed add and a local-first append both land after the second
+/// fetch. Refuse the next ten pushes while the clone removes that body
+/// and tries another add: two rounds leave the removal on the clone,
+/// eight make the add give up. Left to chance, a late landing seldom
+/// meets a refereed write that actually has something to push.
 fn rounds_ended() -> impl Strategy<Value = Vec<Step>> {
     (who(), any::<Index>()).prop_map(|(who, item)| {
-        let cmd = |op| Step::Cmd {
+        let late = |op| Step::Cmd {
             who,
             op,
-            fault: None,
+            fault: Some(Fault::LateLanding),
         };
-        let body = Op::Body {
+        let body = |replace, lines| Op::Body {
             backlog: true,
             item,
-            replace: false,
-            lines: 1,
+            replace,
+            lines,
         };
         vec![
             Step::Net { who, online: true },
             Step::RejectPushes(0),
-            cmd(Op::AddBacklog),
-            Step::Cmd {
-                who,
-                op: body.clone(),
-                fault: Some(Fault::LateLanding),
-            },
+            late(Op::AddBacklog),
+            late(body(false, 1)),
             Step::RejectPushes(10),
-            cmd(body),
-            cmd(Op::AddBacklog),
+            cmd(who, body(true, 0)),
+            cmd(who, Op::AddBacklog),
         ]
     })
 }
