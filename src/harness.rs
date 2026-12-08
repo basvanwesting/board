@@ -128,12 +128,11 @@ impl Harness {
                     arg(word);
                 }
             }
-            // Brief 78's trial showed Auto unavailable headless, with agy
-            // falling back by itself. Do not select a mode or configure an
-            // allow list. The prompt line is a net against unintended
-            // parallel writes, not a security feature. Keep the caller's
-            // prompt intact after it. The stream-json line needs
-            // stream-json out.
+            // Let agy select the headless mode after login. In 1.5.25,
+            // explicit --mode auto checks eligibility too early. The
+            // read-only prompt reduces unintended parallel writes.
+            // Keep the caller's prompt intact. The stream-json input
+            // line needs stream-json output.
             Harness::Agy => {
                 for word in [
                     "--input-format",
@@ -344,11 +343,10 @@ impl Harness {
                     }
                 }
             }
-            // Brief 82: Auto is unavailable headless on the trial account.
-            // The allow rules required a retry for sandboxed Git, HTTPS and
-            // review without adding automatic approval review.
-            // Brief 83 completed with just the deny rule beside the skip
-            // flag. The rule still refused a direct push on continuation.
+            // Agy 1.5.25 enters Auto after login without --mode auto,
+            // which checks eligibility too early. In brief 89 Auto
+            // denied an unsandboxed board report even with the saved
+            // command(board) rule, so keep the brief 83 worker flags.
             // Brief 64, item 1; `stream-json`, as this brief's trial showed
             // its first line, `init`, carries the conversation id with `-p`
             // too, where `json` has it only in the object at the end.
