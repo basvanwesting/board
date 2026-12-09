@@ -1596,6 +1596,19 @@ mod docs {
     }
 
     #[test]
+    fn my_run_keeps_the_turn_until_it_handles_exit() {
+        // A shell can expose the exit without starting a turn to handle it (talk t40).
+        let how = section(RUN, "The worker run")
+            .lines()
+            .find_map(|line| line.strip_prefix("- **How to run it:** "))
+            .expect("missing run instructions");
+        assert!(
+            how.contains("Keep your turn active until the live run exits and you handle its exit"),
+            "{how}"
+        );
+    }
+
+    #[test]
     fn my_run_restarts_in_both_recovery_branches() {
         let run_loop = section(RUN, "Loop");
         for branch in ["   - Without `run:`", "   - `<id> started: …`"] {
