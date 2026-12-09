@@ -428,10 +428,11 @@ impl Harness {
                     }
                 }
             }
-            // Agy 1.5.25 enters Auto after login without --mode auto,
-            // which checks eligibility too early. In brief 89 Auto
-            // denied an unsandboxed board report even with the saved
-            // command(board) rule, so keep the brief 83 worker flags.
+            // Explicit --mode auto checked eligibility before login on 1.5.25
+            // (brief 89). On 1.5.27 both unsandboxed(board) forms were ignored.
+            // With command(board) and no added clone, all three workers
+            // stopped at the brief read. Keep the brief 83 flags pending the trial
+            // criteria in SPEC.md (brief 112).
             // Brief 64, item 1; `stream-json`, as this brief's trial showed
             // its first line, `init`, carries the conversation id with `-p`
             // too, where `json` has it only in the object at the end.
