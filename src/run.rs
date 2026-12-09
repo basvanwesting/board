@@ -279,7 +279,7 @@ fn go(
         }
         let args = agent
             .harness
-            .work(&agent.model, agent.effort.as_deref(), work);
+            .work(&agent.model, agent.effort.as_deref(), work, board.root());
         harness::work(program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;

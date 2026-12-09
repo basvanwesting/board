@@ -461,7 +461,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             harness == "codex"
         );
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
-        let agy_settings = r#"{"permissions":{"deny":["command(git push)"]}}"#;
+        let agy_settings =
+            r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#;
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -501,7 +502,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
-                    "--dangerously-skip-permissions",
+                    "--add-dir",
+                    a.data().to_str().unwrap(),
                     "--settings",
                     agy_settings,
                     "--output-format",
@@ -560,7 +562,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "gemini-4-hydrogen",
                     "--effort",
                     "low",
-                    "--dangerously-skip-permissions",
+                    "--add-dir",
+                    a.data().to_str().unwrap(),
                     "--settings",
                     agy_settings,
                     "--output-format",
@@ -570,6 +573,43 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             .concat(),
         };
         assert_eq!(resumed, expected, "{harness}");
+    }
+}
+
+#[test]
+fn agy_adds_the_configured_board_root_on_start_and_continue() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "agy");
+    set(
+        &bin,
+        "agy",
+        "first",
+        "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n",
+    );
+    queued(&a, 1, &[], &["--worker", "deep"]);
+    let custom = a.home().join("custom board");
+    fs::rename(a.data(), &custom).unwrap();
+    for tail in [&[][..], &["--continue", "1", "resume"]] {
+        let ran = run(a
+            .command()
+            .env("PATH", &bin)
+            .env("BOARD_ROOT", &custom)
+            .arg("run")
+            .args(tail));
+        assert_eq!(ran.code, 1, "{ran:?}");
+        said(
+            &ran.stdout,
+            1,
+            "started: the run ended without a report (exit 0)",
+        );
+        assert!(
+            args(&bin, "agy")
+                .windows(2)
+                .any(|pair| pair == ["--add-dir", custom.to_str().unwrap()])
+        );
     }
 }
 

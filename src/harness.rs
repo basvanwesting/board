@@ -361,9 +361,15 @@ impl Harness {
     /// to their default model without them (briefs 63 and 64, item 3), and
     /// claude, which keeps them, takes the same flags, so every harness's
     /// continue is built the same way.
-    pub(crate) fn work(self, model: &str, effort: Option<&str>, work: Work<'_>) -> Vec<String> {
-        let mut args: Vec<String> = Vec::new();
-        let mut arg = |word: &str| args.push(word.to_owned());
+    pub(crate) fn work(
+        self,
+        model: &str,
+        effort: Option<&str>,
+        work: Work<'_>,
+        board_root: &Path,
+    ) -> Vec<OsString> {
+        let mut args = Vec::new();
+        let mut arg = |word: &str| args.push(OsString::from(word));
         match self {
             // `my-run`'s Worker call (skill/my-run.SKILL.md): auto mode, a
             // JSON result, the session id ours.
@@ -430,9 +436,8 @@ impl Harness {
             }
             // Explicit --mode auto checked eligibility before login on 1.5.25
             // (brief 89). On 1.5.27 both unsandboxed(board) forms were ignored.
-            // With command(board) and no added clone, all three workers
-            // stopped at the brief read. Keep the brief 83 flags pending the trial
-            // criteria in SPEC.md (brief 112).
+            // The first sandboxed brief read needs the actual board clone
+            // in the workspace (brief 112).
             // Brief 64, item 1; `stream-json`, as this brief's trial showed
             // its first line, `init`, carries the conversation id with `-p`
             // too, where `json` has it only in the object at the end.
@@ -452,15 +457,14 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                for word in [
-                    "--dangerously-skip-permissions",
+                arg("--add-dir");
+                args.push(board_root.into());
+                args.extend([
                     "--settings",
-                    r#"{"permissions":{"deny":["command(git push)"]}}"#,
+                    r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#,
                     "--output-format",
                     "stream-json",
-                ] {
-                    arg(word);
-                }
+                ].map(OsString::from));
             }
         }
         args
@@ -496,7 +500,7 @@ impl Harness {
 /// process group (a session may end the one process alone).
 pub(crate) fn work(
     program: &Path,
-    args: &[String],
+    args: &[OsString],
     cwd: &Path,
     mut out: File,
     err: File,
@@ -867,11 +871,11 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Codex.work("m", None, start),
+            Harness::Codex.work("m", None, start, Path::new("board-data")),
             [&prefix[..], &["-m", "m", "--json", "build"]].concat(),
         );
         assert_eq!(
-            Harness::Codex.work("m", None, resume),
+            Harness::Codex.work("m", None, resume, Path::new("board-data")),
             [
                 &prefix[..],
                 &["resume", "-m", "m", "--json", "run-id", "continue"],
@@ -881,15 +885,16 @@ mod tests {
     }
 
     #[test]
-    fn agy_skips_permission_prompts_and_denies_direct_push_on_start_and_resume() {
+    fn agy_adds_the_board_clone_and_permission_rules_on_start_and_resume() {
         let suffix = [
             "--model",
             "m",
             "--effort",
             "low",
-            "--dangerously-skip-permissions",
+            "--add-dir",
+            "board-data",
             "--settings",
-            r#"{"permissions":{"deny":["command(git push)"]}}"#,
+            r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#,
             "--output-format",
             "stream-json",
         ];
@@ -902,11 +907,11 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), start),
+            Harness::Agy.work("m", Some("low"), start, Path::new("board-data")),
             [&["-p", "build"][..], &suffix].concat(),
         );
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), resume),
+            Harness::Agy.work("m", Some("low"), resume, Path::new("board-data")),
             [&["-p", "continue", "--conversation", "run-id"][..], &suffix].concat(),
         );
     }

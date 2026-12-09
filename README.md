@@ -152,13 +152,13 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 |---|---|---|---|---|
 | Claude Code | Yes, interactive | Yes, Auto mode | Yes, file reads and four Git reads only | Yes, same read tools |
 | Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with approval review for refused commands | Yes, unproven in build review, read-only sandbox | Yes, read-only sandbox |
-| Antigravity | Yes, bypass the terminal sandbox for each board call | No, unattended settings skip permission prompts and a shell wrapper bypasses the push deny. Without the board clone added, all three counted 1.5.27 Auto workers stopped at the first read. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
+| Antigravity | Yes, bypass the terminal sandbox for each board call | Yes, headless Auto with the board clone added. Three consecutive workers reported on 1.5.27. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
 
-This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (worker trial). The table describes the example below. Board uses the roles in your roster to decide eligibility.
+This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker). The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
-For one-offs, Claude disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity selects its own headless mode, gets a read-only instruction and receives a session rule for reading `.git/HEAD` and, when needed, the supplied patch. For unattended workers, Claude uses Auto and Codex uses workspace write access, network access and automatic approval review. If the roster permits an Antigravity worker, Board skips permission prompts on start and continue and passes a session rule denying commands that begin with `git push`.
+For one-offs, Claude disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity selects its own headless mode, gets a read-only instruction and receives a session rule for reading `.git/HEAD` and, when needed, the supplied patch. For unattended workers, Claude uses Auto and Codex uses workspace write access, network access and automatic approval review. Antigravity selects Auto after login. On start and continue, Board adds its board-data clone to the workspace and supplies session rules allowing `command(board)` and denying `command(git push)`.
 
-In the 1.5.27 trial, Antigravity ignored both the plain and regex `unsandboxed` allow rules. Prompted reports succeeded with `command(board)` and with an empty allow list. All three counted workers stopped when the sandbox hid the board clone. One separate worker with `agy --add-dir <clone>` completed the edit, test, HTTPS lookup, review, commit and report. That configuration still needs three consecutive completions and the permission controls. [Trial results and return criteria](SPEC.md#commands)
+On 1.5.27, three workers stopped at their first read when the sandbox hid the board clone. With the clone added, all three edited, passed the test, looked up a public HTTPS ref, obtained a cross-supplier review, committed and reported to the bare board. A continuation denied a direct push, and Auto approved a separate unsandboxed HTTPS lookup. Brief 112 also observed a file-tool write outside the checkout. In brief 82 a shell-wrapped push reached the remote under broad allow rules. Brief 83 tested the direct denial with permission prompts skipped. Wrapped pushes under the current flags remain unmeasured and subject to Auto command review. [Worker trials](SPEC.md#commands)
 
 ### The roster
 
@@ -168,7 +168,7 @@ In the 1.5.27 trial, Antigravity ignored both the plain and regex `unsandboxed` 
 # name       harness  model              effort  tier      supplier   roles
 claude-fast  claude   haiku              -       fast      anthropic  work,review,agent
 codex-std    codex    gpt-6-luna         low     standard  openai     work,review,agent
-agy-deep     agy      gemini-4-hydrogen  high    deep      google     review,agent
+agy-deep     agy      gemini-4-hydrogen  high    deep      google     work,review,agent
 ```
 
 The tiers, in ascending order, are `fast`, `standard` and `deep`. An effort of `-` uses the harness's default. The supplier names the model provider independently of its harness. The last field is a comma-separated list of one or more distinct roles. Blank lines and lines starting with `#` are skipped. `board agents` prints the roster, with `(not installed)` after entries whose harness is absent from the `PATH`. Edit the roster by hand and the next board write commits it.
@@ -177,7 +177,7 @@ When upgrading from a six-word roster, pause roster-dependent commands during th
 
 ### Selection
 
-Use the roster to admit backends with the permissions each role needs. For example, a worker needs to report unattended as well as edit and commit, so the example keeps Antigravity eligible for reads and reviews only. For a one-off that needs particular tools, name an entry whose harness provides them. Automatic selection uses role, tier, supplier and launchability. The worker runs the tests as part of the build, so the supplied diff can be reviewed by a harness with only read tools.
+Use the roster to admit backends with the permissions each role needs. Install the Board binary with the Auto worker flags on every runner before adding `work` to an Antigravity entry in a shared roster. Older binaries still launch it with permission prompts skipped. For a one-off that needs particular tools, name an entry whose harness provides them. Automatic selection uses role, tier, supplier and launchability. The worker runs the tests as part of the build, so the supplied diff can be reviewed by a harness with only read tools.
 
 When choosing by tier, Board starts at the requested tier and works upward. At each tier it shuffles suppliers, then shuffles the entries within each supplier and tries them together. When a supplier goes last, Board tries other suppliers at every fitting tier before considering that supplier.
 
