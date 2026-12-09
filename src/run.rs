@@ -122,6 +122,11 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          {start}\n\
          - Implement under the commit loop of your global instructions. Non-trivial \
          {decisions} get a decision comment in the code.\n\
+         - If a secret value reaches your output (tool output, log, file or commit), stop any \
+         action that would expose it further. Report the secret by name and where it appeared, \
+         never its value; do not repeat or copy the value elsewhere. A key can be rotated; an \
+         unreported leak is the real damage. Reporting it is the right resolution: do not hide \
+         it, silently clean it up or omit it from the report or block.\n\
          - Mark new files with `git add -N`. Run `board review {id}` here, even for trivial \
          edits, with only verbatim Task and instructions: judge `git diff HEAD`, edit nothing, \
          report concrete failures/costs. It tries other suppliers at your tier or above first. \

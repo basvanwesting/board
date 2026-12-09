@@ -1565,6 +1565,24 @@ mod docs {
                     assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
                     assert!(prompt.contains(WAIT), "{prompt}");
                     assert!(
+                        prompt.contains(
+                            "A key can be rotated; an unreported leak is the real damage."
+                        ),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("Report the secret by name and where it appeared,"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("stop any action that would expose it further"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("do not repeat or copy the value elsewhere"),
+                        "{prompt}"
+                    );
+                    assert!(
                         prompt.contains("Name the reviewer in commit and report."),
                         "{prompt}"
                     );
@@ -1618,6 +1636,18 @@ mod docs {
                 .unwrap_or_else(|| panic!("missing recovery branch {branch}"));
             assert!(names(line, "board run --restart <id>"), "{line}");
         }
+    }
+
+    #[test]
+    fn my_run_alerts_and_files_rotation_for_exposed_secrets() {
+        assert!(RUN.contains("if its report names a secret value that reached output"));
+        assert!(RUN.contains("If its block names a secret value that reached output"));
+        assert!(RUN.contains("immediately alert the owner in a block of its own"));
+        assert!(RUN.contains("never quote the value"));
+        assert!(names(
+            RUN,
+            "board add chore \"Rotate the exposed <secret name>\" --from <id>"
+        ));
     }
 
     #[test]
