@@ -461,8 +461,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             harness == "codex"
         );
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
-        let agy_settings =
-            r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#;
+        let agy_settings = r#"{"permissions":{"allow":["command(board)"]}}"#;
         let expected = match harness {
             "claude" => [
                 words(&[

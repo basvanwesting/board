@@ -459,12 +459,16 @@ impl Harness {
                 }
                 arg("--add-dir");
                 args.push(board_root.into());
-                args.extend([
-                    "--settings",
-                    r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#,
-                    "--output-format",
-                    "stream-json",
-                ].map(OsString::from));
+                // Push policy is the owner's todo, not a harness permission boundary.
+                args.extend(
+                    [
+                        "--settings",
+                        r#"{"permissions":{"allow":["command(board)"]}}"#,
+                        "--output-format",
+                        "stream-json",
+                    ]
+                    .map(OsString::from),
+                );
             }
         }
         args
@@ -885,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_adds_the_board_clone_and_permission_rules_on_start_and_resume() {
+    fn agy_adds_the_board_clone_and_board_permission_on_start_and_resume() {
         let suffix = [
             "--model",
             "m",
@@ -894,7 +898,7 @@ mod tests {
             "--add-dir",
             "board-data",
             "--settings",
-            r#"{"permissions":{"allow":["command(board)"],"deny":["command(git push)"]}}"#,
+            r#"{"permissions":{"allow":["command(board)"]}}"#,
             "--output-format",
             "stream-json",
         ];
