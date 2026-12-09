@@ -102,7 +102,7 @@ fn new_brief_prints_its_path_and_pushes_its_header() {
 /// <id>` off a line's end.
 #[test]
 fn a_light_brief_is_marked_in_its_header_and_on_its_line() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     let out = a.board(&["new", "brief", "fix-typo", "--light"]).ok();
     assert!(out.ends_with("/proj/briefs/1-fix-typo.md\n"), "{out}");
@@ -249,7 +249,7 @@ fn a_brief_of_the_root_commit_counts_whatever_log_show_root_says() {
 
 #[test]
 fn queue_stamps_the_draft() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     new_brief(&a, "x");
     write_sections(&a, "proj/briefs/1-x.md");
@@ -268,7 +268,7 @@ fn queue_stamps_the_draft() {
 
 #[test]
 fn queue_refuses_what_is_not_a_written_draft() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     new_brief(&a, "x");
     assert_eq!(
@@ -295,7 +295,7 @@ fn queue_refuses_what_is_not_a_written_draft() {
 
 #[test]
 fn queue_and_park_reject_the_removed_closes_flag() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
     new_brief(&a, "x");
@@ -310,7 +310,7 @@ fn queue_and_park_reject_the_removed_closes_flag() {
 /// reaches the remote pushes it.
 #[test]
 fn queue_offline_waits_on_the_clone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     new_brief(&a, "x");
     write_sections(&a, "proj/briefs/1-x.md");
@@ -338,7 +338,7 @@ fn queue_offline_waits_on_the_clone() {
 
 #[test]
 fn next_claims_the_briefs_in_the_order_they_were_queued() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     // Brief 2 is queued first, by hand with an earlier time.
     queued(&a, 1, "one");
@@ -389,7 +389,7 @@ fn next_claims_the_briefs_in_the_order_they_were_queued() {
 /// not.
 #[test]
 fn next_is_refused_while_a_brief_is_started_or_blocked() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     started(&a, 1, "one");
     let refusal = |status: &str| {
@@ -421,7 +421,7 @@ fn next_is_refused_while_a_brief_is_started_or_blocked() {
 /// synced since A claimed, is refused naming A's brief.
 #[test]
 fn next_is_refused_on_a_claim_the_clone_has_not_seen() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     queued(&a, 1, "one");
     queued(&a, 2, "two");
@@ -444,7 +444,7 @@ fn next_is_refused_on_a_claim_the_clone_has_not_seen() {
 /// too, because the queue the clone sees may be stale.
 #[test]
 fn next_needs_the_remote() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, "one");
     a.set_online(false);
@@ -464,7 +464,7 @@ fn next_needs_the_remote() {
 /// the claim is not made again on the next brief.
 #[test]
 fn a_claim_that_landed_unheard_is_not_made_twice() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, "one");
     queued(&a, 2, "two");
@@ -507,7 +507,7 @@ fn a_claim_that_landed_unheard_is_not_made_twice() {
 /// for its own and print brief 1 too.
 #[test]
 fn of_two_clones_claiming_at_once_the_second_is_refused() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     queued(&a, 1, "one");
     queued(&a, 2, "two");
@@ -566,7 +566,7 @@ fn after(world: &World, file: &str, from: &str) -> String {
 
 #[test]
 fn a_brief_is_blocked_amended_and_reported() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     started(&a, 1, "x");
     let file = "proj/briefs/1-x.md";
@@ -622,7 +622,7 @@ fn a_brief_is_blocked_amended_and_reported() {
 
 #[test]
 fn block_amend_and_report_refuse_what_does_not_fit() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, "x");
     let log = world.remote_log();
@@ -683,7 +683,7 @@ fn block_amend_and_report_refuse_what_does_not_fit() {
 /// reaches the remote pushes them.
 #[test]
 fn block_amend_and_report_offline_wait_on_the_clone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     started(&a, 1, "x");
     a.set_online(false);
@@ -722,7 +722,7 @@ fn block_amend_and_report_offline_wait_on_the_clone() {
 /// failed: the amendment is not appended a second time.
 #[test]
 fn an_amendment_that_landed_unheard_is_not_made_twice() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     started(&a, 1, "x");
     a.board(&["block", "1", "q"]).ok();
@@ -744,7 +744,7 @@ fn an_amendment_that_landed_unheard_is_not_made_twice() {
 /// report is made again on the brief with the amendment, which stays.
 #[test]
 fn a_report_made_while_an_amendment_lands_keeps_the_amendment() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     started(&a, 1, "x");
     b.board(&["sync"]).ok();
@@ -798,7 +798,7 @@ fn commit(machine: &Machine, message: &str) {
 
 #[test]
 fn file_counts_the_trailer_and_preserves_a_legacy_header_and_backlog() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
     reported(&a, 1, "x", &[]);
@@ -843,7 +843,7 @@ fn file_counts_the_trailer_and_preserves_a_legacy_header_and_backlog() {
 
 #[test]
 fn file_refuses_what_is_not_a_reported_brief_with_commits() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     started(&a, 1, "x");
     commit(&a, "Fix\n\nBrief: 1");
@@ -915,7 +915,7 @@ fn file_refuses_what_is_not_a_reported_brief_with_commits() {
 /// reaches the remote pushes it.
 #[test]
 fn file_offline_waits_on_the_clone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
     reported(&a, 1, "x", &[]);
@@ -957,7 +957,7 @@ fn file_offline_waits_on_the_clone() {
 /// land when filing retries on the new remote tip.
 #[test]
 fn an_item_drop_and_a_concurrent_file_both_land() {
-    let world = World::new();
+    let world = World::with_planner();
     let (a, b) = (world.a(), world.b());
     a.board(&["add", "backlog", "one"]).ok();
     a.board(&["add", "backlog", "two"]).ok();
@@ -984,7 +984,7 @@ fn an_item_drop_and_a_concurrent_file_both_land() {
 /// it is not made again, which would be refused as filed already.
 #[test]
 fn a_file_that_landed_unheard_is_not_made_twice() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "backlog", "one"]).ok();
     reported(&a, 1, "x", &[]);
@@ -1012,7 +1012,7 @@ fn a_file_that_landed_unheard_is_not_made_twice() {
 /// the next write that gets through carries its commit.
 #[test]
 fn a_local_first_write_tries_twice_and_keeps_its_commit_on_the_clone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "x", "--group", "g", "--check", "x"])
         .ok();
@@ -1060,7 +1060,7 @@ fn a_local_first_write_tries_twice_and_keeps_its_commit_on_the_clone() {
 /// on the clone.
 #[test]
 fn eight_refused_pushes_refuse_an_id_or_a_claim() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, "s");
     let before = (world.remote_main(), a.main());

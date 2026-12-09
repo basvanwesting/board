@@ -417,8 +417,10 @@ impl Brief {
         self.doc.header.remove(RUN);
     }
 
-    pub(crate) fn has_planner(&self) -> bool {
-        self.get(PLANNER).is_some()
+    pub(crate) fn planner(&self) -> Option<String> {
+        // An explicitly empty key is still present and must be corrected.
+        self.get(PLANNER)
+            .map(|value| String::from_utf8_lossy(value).into_owned())
     }
 
     pub(crate) fn set_planner(&mut self, name: &Line) {

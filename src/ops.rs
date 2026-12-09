@@ -16,7 +16,7 @@ use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom,
 use crate::item::{self, Body, Item};
 use crate::list::{FindError, Line};
 use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
-use crate::roster::Tier;
+use crate::roster::{self, Agent, Roster, Tier};
 use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
 
 /// The sections a brief needs text in before it is queued: what the worker
@@ -76,21 +76,39 @@ impl Planning<'_> {
         self.planner.is_some() || self.plan_reviewer.is_some()
     }
 
-    fn record(self, brief: &mut Brief) {
+    fn record(
+        self,
+        brief: &mut Brief,
+        load_roster: &impl Fn() -> Result<Roster, Error>,
+        refused: impl Fn(String) -> Error,
+    ) -> Result<(), Error> {
         // The environment fills a missing draft key. Only the flag replaces one.
+        let existing = brief.planner();
         let planner = self.planner.or_else(|| {
-            if brief.has_planner() {
+            if existing.is_some() {
                 None
             } else {
                 self.default_planner
             }
         });
+        let guidance = format!("use a roster name from {} (`board agents`)", roster::FILE);
+        let effective = planner
+            .map(Line::as_str)
+            .or(existing.as_deref())
+            .ok_or_else(|| refused(format!("the draft has no planner; {guidance}")))?;
+        let roster = load_roster()?;
+        if roster.named(effective).is_none() {
+            return Err(refused(format!(
+                "planner `{effective}` is unknown; {guidance}"
+            )));
+        }
         if let Some(name) = planner {
             brief.set_planner(name);
         }
         if let Some(names) = self.plan_reviewer {
             brief.set_plan_reviewer(names);
         }
+        Ok(())
     }
 }
 
@@ -106,6 +124,7 @@ pub(crate) fn queue(
     number: BriefId,
     asked: Queueing<'_>,
     now: Stamp,
+    load_roster: &impl Fn() -> Result<Roster, Error>,
 ) -> Result<String, Error> {
     let Queueing {
         after,
@@ -202,7 +221,7 @@ pub(crate) fn queue(
     if let Some(counter) = counter {
         file.brief.set_first(counter);
     }
-    planning.record(&mut file.brief);
+    planning.record(&mut file.brief, load_roster, refused)?;
     file.transition(Transition::Queue, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(if first {
@@ -250,6 +269,7 @@ pub(crate) fn park(
     worker: Option<Tier>,
     planning: Planning<'_>,
     now: Stamp,
+    load_roster: &impl Fn() -> Result<Roster, Error>,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("park {number}: {why}"));
     let file = project
@@ -270,7 +290,7 @@ pub(crate) fn park(
     if after.is_some() {
         file.brief.set_after(after);
     }
-    planning.record(&mut file.brief);
+    planning.record(&mut file.brief, load_roster, refused)?;
     file.transition(Transition::Park, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(format!("parked {number}"))
@@ -425,11 +445,11 @@ fn claim(project: &mut Project, now: Stamp, what: &str) -> Result<Claim, Error> 
     Ok(Claim::Claimed(number, file.path(&name)))
 }
 
-/// The agent a claim of `board run` hands the brief to: its name in the
-/// roster, and the run id when `board` picks it (claude's).
+/// The entry picked in the round that published the claim, with the run id
+/// when `board` picks it (claude's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Assigned {
-    pub(crate) agent: String,
+    pub(crate) agent: Agent,
     pub(crate) run: Option<String>,
 }
 
@@ -487,7 +507,7 @@ fn assign_run(
     assign: &Assign<'_>,
 ) -> Result<Assigned, String> {
     let assigned = assign(file.brief.worker()?, previous)?;
-    file.brief.set_agent(&assigned.agent);
+    file.brief.set_agent(&assigned.agent.name);
     match assigned.run.as_deref() {
         Some(run) => file.brief.set_run(run),
         // Until the harness sends a new id there is nothing to continue.
@@ -1583,21 +1603,24 @@ mod tests {
 
     #[test]
     fn queue_stamps_a_draft_with_text_in_every_required_section() {
-        let draft = format!("id: 1\nstatus: draft\n\n{SECTIONS}");
+        let draft = format!("id: 1\nstatus: draft\nplanner: planner\n\n{SECTIONS}");
         let mut shop = with_briefs(&[("briefs/1-a.md", &draft)], &[41, 52]);
         assert_eq!(
             queue(
                 &mut shop,
                 BriefId::new(1),
                 Queueing::default(),
-                at("2026-11-20T16:40:12Z")
+                at("2026-11-20T16:40:12Z"),
+                &|| Ok(Roster::parse("planner claude m - deep x review")),
             )
             .unwrap(),
             "queued 1"
         );
         assert_eq!(
             text_of(&shop, "briefs/1-a.md"),
-            format!("id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\n\n{SECTIONS}")
+            format!(
+                "id: 1\nstatus: queued\nplanner: planner\nqueued: 2026-11-20T16:40:12Z\n\n{SECTIONS}"
+            )
         );
         assert_eq!(changed(&shop), ["shop/briefs/1-a.md"]);
     }
@@ -1615,7 +1638,8 @@ mod tests {
                 &mut shop,
                 BriefId::new(1),
                 Queueing::default(),
-                at("2026-11-20T16:40:12Z")
+                at("2026-11-20T16:40:12Z"),
+                &|| panic!("an incomplete draft needs no roster"),
             )),
             "queue 1: no text under ## Design, ## Out of scope, ## Not doable by the worker; \
              every one of Task, Design, Premises, Out of scope, Verification, \
@@ -1645,6 +1669,7 @@ mod tests {
                 BriefId::new(number),
                 Queueing::default(),
                 now,
+                &|| panic!("an ineligible brief needs no roster"),
             ))
         };
         assert_eq!(queue_one(1), "queue 1: it is queued, not draft or parked");

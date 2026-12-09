@@ -40,13 +40,26 @@ pub struct World {
     /// The temp dir, canonical: what the product prints, and what git
     /// compares `GIT_CEILING_DIRECTORIES` with.
     root: PathBuf,
+    planner: Option<&'static str>,
 }
 
 impl World {
     pub fn new() -> World {
+        Self::setup(None)
+    }
+
+    pub fn with_planner() -> World {
+        Self::setup(Some("planner"))
+    }
+
+    fn setup(planner: Option<&'static str>) -> World {
         let tmp = tempfile::tempdir().expect("a temp dir");
         let root = fs::canonicalize(tmp.path()).expect("the temp dir's path");
-        let world = World { _tmp: tmp, root };
+        let world = World {
+            _tmp: tmp,
+            root,
+            planner,
+        };
         fs::write(
             world.root.join("gitconfig"),
             "[user]\n\tname = Test\n\temail = test@example.invalid\n\
@@ -68,6 +81,10 @@ impl World {
             &a.home().join("Work"),
             ["init", "-q", "-b", "main", "board-data"],
         );
+        if let Some(name) = planner {
+            a.write("agents.md", format!("{name} claude m - deep x review\n"));
+            world.git(&a.data(), ["add", "agents.md"]);
+        }
         world.git(&a.data(), ["commit", "-q", "--allow-empty", "-m", "start"]);
         world.git(
             &a.data(),
@@ -464,6 +481,9 @@ impl Machine<'_> {
         )]
         let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
         self.world.surroundings(&mut command, &self.home());
+        if let Some(planner) = self.world.planner {
+            command.env("BOARD_AGENT", planner);
+        }
         command.current_dir(self.proj());
         command
     }

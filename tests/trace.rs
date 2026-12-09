@@ -2951,7 +2951,10 @@ impl<'w> Oracle<'w> {
             machine.main(),
         );
         let mut command = machine.command();
-        command.env("PATH", &self.path).args(&args);
+        command
+            .env("PATH", &self.path)
+            .env("BOARD_AGENT", "w")
+            .args(&args);
         if let Some(input) = subject.input() {
             let file = self.world.dir().join("input");
             fs::write(&file, input).unwrap();
@@ -4852,7 +4855,7 @@ fn worker(world: &World) -> std::ffi::OsString {
     fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
     let (a, b) = (world.a(), world.b());
-    a.write("agents.md", "w claude m - deep x\n");
+    a.write("agents.md", "w claude m - deep x work,review,agent\n");
     a.commit_and_push("roster");
     b.git(&b.data(), ["pull", "-q"]);
     let path = std::env::var_os("PATH").expect("PATH");

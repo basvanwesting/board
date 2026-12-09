@@ -1,27 +1,28 @@
-//! The roster of agents: which harness, model and effort answers a one-off
-//! (`board agent`), in the owner's order of preference. One file,
+//! The roster of agents: harness, model, effort and allowed roles. One file,
 //! [`FILE`], at the root of the board-data clone: a plan's quota is per
 //! account, not per project, so every project reads the same roster.
 //!
-//! One agent per line, six words separated by blanks:
+//! One agent per line, seven words separated by blanks:
 //!
 //! ```text
-//! <name> <harness> <model> <effort> <tier> <supplier>
+//! <name> <harness> <model> <effort> <tier> <supplier> <roles>
 //! ```
 //!
 //! Lines that are empty or start with `#` are skipped. The supplier is a
 //! word of its own, not derived from the harness: an agy entry can run
-//! another supplier's model. The order of the lines is the owner's order
-//! within a tier.
+//! another supplier's model.
 
+use std::collections::{BTreeMap, hash_map::RandomState};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::hash::BuildHasher;
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
 
 use crate::error::Error;
+use crate::git::{Git, Oid};
 use crate::harness::{Failed, Harness, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
@@ -73,6 +74,26 @@ impl FromStr for Tier {
 
 const TIERS: &str = "fast, standard or deep";
 
+const FORMAT: &str = "<name> <harness> <model> <effort> <tier> <supplier> <roles>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Work,
+    Review,
+    Agent,
+}
+
+impl Role {
+    fn parse(word: &str) -> Option<Role> {
+        match word {
+            "work" => Some(Self::Work),
+            "review" => Some(Self::Review),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
 /// One line of the roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Agent {
@@ -83,6 +104,7 @@ pub struct Agent {
     pub effort: Option<String>,
     pub tier: Tier,
     pub supplier: String,
+    roles: Vec<Role>,
     /// The line as stored, which `board agents` prints.
     pub line: String,
 }
@@ -97,12 +119,14 @@ impl Agent {
 /// What is wrong with a line of the roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineProblem {
-    /// Not six words: how many it has.
+    /// Word count of a malformed entry.
     Words(usize),
     /// A name outside `[a-z0-9-]`.
     Name(String),
     Harness(String),
     Tier(String),
+    Role(String),
+    RepeatedRole(String),
     /// A name an earlier line has, at that line.
     Duplicate {
         name: String,
@@ -113,11 +137,7 @@ pub enum LineProblem {
 impl fmt::Display for LineProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LineProblem::Words(n) => write!(
-                f,
-                "{n} words where an agent has six: \
-                 <name> <harness> <model> <effort> <tier> <supplier>"
-            ),
+            LineProblem::Words(n) => write!(f, "{n} words where an agent has seven: {FORMAT}"),
             LineProblem::Name(name) => {
                 write!(f, "name `{}` is not of a-z, 0-9 and -", name.escape_debug())
             }
@@ -129,6 +149,14 @@ impl fmt::Display for LineProblem {
             LineProblem::Tier(word) => {
                 write!(f, "tier `{}` is not {TIERS}", word.escape_debug())
             }
+            LineProblem::Role(word) => {
+                write!(
+                    f,
+                    "role `{}` is not work, review or agent",
+                    word.escape_debug()
+                )
+            }
+            LineProblem::RepeatedRole(word) => write!(f, "role `{word}` is repeated"),
             LineProblem::Duplicate { name, first } => {
                 write!(f, "name `{name}` is line {first}'s too; names are unique")
             }
@@ -184,18 +212,29 @@ impl Roster {
     /// parse, as an entry dropped without a word would change who answers.
     pub fn load(root: &Path) -> Result<Roster, Error> {
         let file = root.join(FILE);
-        let text = match fs::read(&file) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::Refused(format!(
-                    "no roster at {}: one agent per line, \
-                     <name> <harness> <model> <effort> <tier> <supplier>",
-                    file.display()
-                )));
-            }
+        let bytes = match fs::read(&file) {
+            Ok(bytes) => Some(bytes),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
             Err(source) => return Err(Error::io("read", &file, source)),
         };
-        let roster = Roster::parse(&text);
+        Self::checked(&file, bytes.as_deref())
+    }
+
+    pub(crate) fn load_commit(root: &Path, git: &Git, commit: &Oid) -> Result<Roster, Error> {
+        let bytes = git
+            .file(commit, FILE)
+            .map_err(|why| Error::Git(format!("cannot read {FILE} at {commit}: {why}")))?;
+        Self::checked(&root.join(FILE), bytes.as_deref())
+    }
+
+    fn checked(file: &Path, bytes: Option<&[u8]>) -> Result<Roster, Error> {
+        let bytes = bytes.ok_or_else(|| {
+            Error::Refused(format!(
+                "no roster at {}: one agent per line, {FORMAT}",
+                file.display()
+            ))
+        })?;
+        let roster = Roster::parse(&String::from_utf8_lossy(bytes));
         if let Some((line, problem)) = roster.problems.first() {
             return Err(Error::Refused(format!(
                 "{}:{line}: {problem}; fix the roster by hand",
@@ -213,15 +252,16 @@ impl Roster {
         &self.problems
     }
 
-    /// The entries to try for `pick`, in order, installed or not: one
-    /// whose harness is not on the `PATH` is passed over when it is its
-    /// turn, and named then.
-    pub fn order(&self, pick: &Pick) -> Result<Vec<Try<'_>>, Error> {
+    /// Include missing harnesses so one-offs can report each skipped entry.
+    fn order(
+        &self,
+        command: OneOff,
+        pick: &Pick,
+        random: &mut impl FnMut() -> u64,
+    ) -> Result<Vec<Try<'_>>, Error> {
         match pick {
             Pick::Name(name) => self
-                .agents
-                .iter()
-                .find(|agent| agent.name == *name)
+                .named(name)
                 .map(|agent| {
                     vec![Try {
                         agent,
@@ -230,36 +270,28 @@ impl Roster {
                 })
                 .ok_or_else(|| Error::Refused(format!("agent {name}: no such name in the roster"))),
             Pick::Tier { tier, not_supplier } => {
-                // The lowest tier that does first: a deep model on a task
-                // a standard one can do is the waste the roster is for.
-                // Stable, so file order holds within a tier.
-                let mut fit: Vec<&Agent> = self
+                let fit = self
                     .agents
                     .iter()
-                    .filter(|agent| agent.tier >= *tier)
-                    .collect();
-                fit.sort_by_key(|agent| agent.tier);
+                    .filter(|agent| agent.roles.contains(&command.role()));
                 let excluded =
                     |agent: &Agent| not_supplier.as_deref() == Some(agent.supplier.as_str());
-                let mut order: Vec<Try> = fit
-                    .iter()
-                    .filter(|agent| !excluded(agent))
-                    .map(|agent| Try {
-                        agent,
-                        fallback: false,
+                // Try another supplier at every fitting tier before falling back.
+                let order: Vec<_> = [false, true]
+                    .into_iter()
+                    .flat_map(|fallback| {
+                        by_tier(
+                            fit.clone().filter(move |agent| excluded(agent) == fallback),
+                            *tier,
+                            random,
+                        )
+                        .into_iter()
+                        .map(move |agent| Try { agent, fallback })
                     })
                     .collect();
-                // The supplier asked against answers when no other can:
-                // a review by the same supplier beats none (owner,
-                // 2026-12-07: "do a same harness fallback, but still
-                // report the failure"), and the notes report it.
-                order.extend(fit.iter().filter(|agent| excluded(agent)).map(|agent| Try {
-                    agent,
-                    fallback: true,
-                }));
                 if order.is_empty() {
                     return Err(Error::Refused(format!(
-                        "agent --tier {tier}: the roster has no agent of that tier or above"
+                        "{command}: the roster has no eligible agent of tier {tier} or above"
                     )));
                 }
                 Ok(order)
@@ -267,32 +299,39 @@ impl Roster {
         }
     }
 
-    /// The first installed agent in tier order, with file order within a
-    /// tier. On restart, the old supplier's agents come after the others,
-    /// with the old agent last. A brief always asks for at least `tier`
-    /// (planner, talk t17). A run starts one agent, and an agent
-    /// that fails mid-run has the brief in some state only the board tells.
+    /// A run starts one worker. On restart, try the old supplier's other
+    /// workers ahead of the old worker, since a failure can be entry-specific.
     pub fn worker(
         &self,
         tier: Tier,
         path: Option<&OsStr>,
         previous: Option<&str>,
     ) -> Option<&Agent> {
-        let previous_agent = previous.and_then(|name| self.named(name));
-        // A quota or login failure can affect the whole supplier. If there
-        // is no other supplier, try the old supplier's other agents first.
-        let order = self
-            .order(&Pick::Tier {
+        let previous = previous.and_then(|name| self.named(name));
+        let fit = self.agents.iter().filter(|agent| {
+            agent.tier >= tier && agent.roles.contains(&Role::Work) && agent.installed(path)
+        });
+        let same_supplier =
+            |agent: &Agent| previous.is_some_and(|old| old.supplier == agent.supplier);
+        let mut random = random_words();
+        by_tier(
+            fit.clone().filter(|agent| !same_supplier(agent)),
+            tier,
+            &mut random,
+        )
+        .into_iter()
+        .next()
+        .or_else(|| {
+            by_tier(
+                fit.clone()
+                    .filter(|agent| same_supplier(agent) && Some(*agent) != previous),
                 tier,
-                not_supplier: previous_agent.map(|agent| agent.supplier.clone()),
-            })
-            .ok()?;
-        order
+                &mut random,
+            )
             .into_iter()
-            .map(|entry| entry.agent)
-            .filter(|agent| Some(agent.name.as_str()) != previous)
-            .chain(previous_agent.filter(|agent| agent.tier >= tier))
-            .find(|agent| agent.installed(path))
+            .next()
+        })
+        .or_else(|| fit.clone().find(|agent| Some(*agent) == previous))
     }
 
     /// The entry with this name.
@@ -314,7 +353,7 @@ impl Roster {
         notes: &dyn Fn(String),
     ) -> Result<String, Error> {
         let mut failures = Vec::new();
-        for Try { agent, fallback } in self.order(pick)? {
+        for Try { agent, fallback } in self.order(command, pick, &mut random_words())? {
             let Some(program) = find(agent.harness.command(), path) else {
                 let why = format!("{} is not installed", agent.harness.command());
                 notes(format!("note: {} passed over: {why}", agent.name));
@@ -368,6 +407,15 @@ pub enum OneOff {
     Review(BriefId),
 }
 
+impl OneOff {
+    fn role(self) -> Role {
+        match self {
+            Self::Agent => Role::Agent,
+            Self::Review(_) => Role::Review,
+        }
+    }
+}
+
 impl fmt::Display for OneOff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -393,26 +441,75 @@ fn brief(failed: &Failed) -> String {
 pub enum Pick {
     /// That entry, and no other: it answers or the command fails.
     Name(String),
-    /// The first installed entry of this tier or above, the lowest such
-    /// tier first, not of `not_supplier`; when it fails, the next, and
-    /// those of `not_supplier` last.
+    /// Eligible entries from this tier upward, with the excluded supplier last.
     Tier {
         tier: Tier,
         not_supplier: Option<String>,
     },
 }
 
-/// An entry to try, and whether it is of the supplier the caller asked
-/// against.
+/// An entry to try, and whether it is of the supplier the caller asked against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Try<'r> {
-    pub agent: &'r Agent,
-    pub fallback: bool,
+struct Try<'r> {
+    agent: &'r Agent,
+    fallback: bool,
+}
+
+fn by_tier<'a>(
+    agents: impl Iterator<Item = &'a Agent>,
+    minimum: Tier,
+    random: &mut impl FnMut() -> u64,
+) -> Vec<&'a Agent> {
+    let mut tiers = BTreeMap::<Tier, BTreeMap<&str, Vec<&Agent>>>::new();
+    for agent in agents.filter(|agent| agent.tier >= minimum) {
+        tiers
+            .entry(agent.tier)
+            .or_default()
+            .entry(&agent.supplier)
+            .or_default()
+            .push(agent);
+    }
+    let mut order = Vec::new();
+    for tier in tiers.into_values() {
+        // Drawing suppliers first gives each the same chance, however many
+        // entries it has. Try a supplier's entries together at this tier.
+        let mut suppliers: Vec<_> = tier.into_values().collect();
+        shuffle(&mut suppliers, random);
+        for mut entries in suppliers {
+            shuffle(&mut entries, random);
+            order.extend(entries);
+        }
+    }
+    order
+}
+
+fn random_words() -> impl FnMut() -> u64 {
+    // RandomState supplies process-seeded keys on Linux and macOS without
+    // a dependency or a platform-specific randomness device.
+    let seed = RandomState::new();
+    let mut counter = 0u64;
+    move || {
+        counter += 1;
+        seed.hash_one(counter)
+    }
+}
+
+fn shuffle<T>(entries: &mut [T], random: &mut impl FnMut() -> u64) {
+    for end in (1..entries.len()).rev() {
+        let count = (end + 1) as u64;
+        // Reject the incomplete bucket so every index is equally likely.
+        let remainder = count.wrapping_neg() % count;
+        let mut word = random();
+        while word < remainder {
+            word = random();
+        }
+        entries.swap(end, (word % count) as usize);
+    }
 }
 
 fn agent(line: &str) -> Result<Agent, LineProblem> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    let [name, harness, model, effort, tier, supplier] = words[..] else {
+    let [name, harness, model, effort, tier, supplier, roles] = words[..] else {
         return Err(LineProblem::Words(words.len()));
     };
     if !name
@@ -426,6 +523,14 @@ fn agent(line: &str) -> Result<Agent, LineProblem> {
     let tier = tier
         .parse()
         .map_err(|_| LineProblem::Tier(tier.to_owned()))?;
+    let mut allowed = Vec::new();
+    for word in roles.split(',') {
+        let role = Role::parse(word).ok_or_else(|| LineProblem::Role(word.to_owned()))?;
+        if allowed.contains(&role) {
+            return Err(LineProblem::RepeatedRole(word.to_owned()));
+        }
+        allowed.push(role);
+    }
     Ok(Agent {
         name: name.to_owned(),
         harness,
@@ -433,6 +538,7 @@ fn agent(line: &str) -> Result<Agent, LineProblem> {
         effort: (effort != "-").then(|| effort.to_owned()),
         tier,
         supplier: supplier.to_owned(),
+        roles: allowed,
         line: line.to_owned(),
     })
 }
@@ -488,13 +594,13 @@ mod tests {
     use super::*;
 
     const ROSTER: &str = "\
-# name harness model effort tier supplier
+# name harness model effort tier supplier roles
 
-claude-fast claude haiku - fast anthropic
-codex-std codex gpt-m low standard openai
-claude-deep claude opus high deep anthropic
-agy-std agy gemini-x  medium standard google
-codex-deep codex gpt-l high deep openai
+claude-fast claude haiku - fast anthropic work,review,agent
+codex-std codex gpt-m low standard openai work,review,agent
+claude-deep claude opus high deep anthropic work,review,agent
+agy-std agy gemini-x  medium standard google review,agent
+codex-deep codex gpt-l high deep openai work,review
 ";
 
     fn names<'r>(order: &[Try<'r>]) -> Vec<(&'r str, bool)> {
@@ -512,7 +618,7 @@ codex-deep codex gpt-l high deep openai
     }
 
     #[test]
-    fn a_line_is_six_words_and_comments_and_blank_lines_are_skipped() {
+    fn a_line_is_seven_words_and_comments_and_blank_lines_are_skipped() {
         let roster = Roster::parse(ROSTER);
         assert_eq!(roster.problems(), []);
         let agy = &roster.agents()[3];
@@ -533,28 +639,29 @@ codex-deep codex gpt-l high deep openai
                 Some("medium"),
                 Tier::Standard,
                 "google",
-                "agy-std agy gemini-x  medium standard google"
+                "agy-std agy gemini-x  medium standard google review,agent"
             )
         );
         assert_eq!(roster.agents()[0].effort, None);
+        assert_eq!(agy.roles, [Role::Review, Role::Agent]);
     }
 
     #[test]
     fn each_line_that_does_not_parse_is_a_problem_of_its_own() {
         let roster = Roster::parse(
-            "a claude m - fast x\n\
+            "a claude m - fast x work\n\
              b claude m - fast\n\
-             c claude m - fast x y\n\
-             D claude m - fast x\n\
-             e gemini m - fast x\n\
-             f claude m - huge x\n\
-             a codex m - deep y\n",
+             c claude m - fast x work y\n\
+             D claude m - fast x work\n\
+             e gemini m - fast x work\n\
+             f claude m - huge x work\n\
+             a codex m - deep y review\n",
         );
         assert_eq!(
             roster.problems(),
             [
                 (2, LineProblem::Words(5)),
-                (3, LineProblem::Words(7)),
+                (3, LineProblem::Words(8)),
                 (4, LineProblem::Name("D".to_owned())),
                 (5, LineProblem::Harness("gemini".to_owned())),
                 (6, LineProblem::Tier("huge".to_owned())),
@@ -571,28 +678,68 @@ codex-deep codex gpt-l high deep openai
     }
 
     #[test]
-    fn a_tier_takes_the_lowest_tier_that_fits_first_in_file_order() {
-        let roster = Roster::parse(ROSTER);
-        assert_eq!(
-            names(&roster.order(&tier(Tier::Standard, None)).unwrap()),
-            [
-                ("codex-std", false),
-                ("agy-std", false),
-                ("claude-deep", false),
-                ("codex-deep", false)
-            ]
+    fn supplier_odds_are_even_and_each_tier_is_exhausted_before_the_next() {
+        let roster = Roster::parse(
+            "x1 claude m - standard x agent\n\
+             x2 claude m - standard x agent\n\
+             y1 codex m - standard y agent\n\
+             excluded-low claude m - standard z agent\n\
+             excluded-high claude m - deep z agent\n\
+             higher agy m - deep a agent\n\
+             worker claude m - standard q work",
         );
-        assert_eq!(
-            names(&roster.order(&tier(Tier::Deep, None)).unwrap()),
-            [("claude-deep", false), ("codex-deep", false)]
-        );
+        assert_eq!(roster.problems(), []);
+        let mut first = BTreeMap::<&str, usize>::new();
+        let hash = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::new();
+        for seed in 0..4096u64 {
+            let mut index = 0u64;
+            let mut random = || {
+                index += 1;
+                hash.hash_one((seed, index))
+            };
+            let order = roster
+                .order(OneOff::Agent, &tier(Tier::Standard, Some("z")), &mut random)
+                .unwrap();
+            *first.entry(order[0].agent.name.as_str()).or_default() += 1;
+            assert!(
+                order[..3]
+                    .iter()
+                    .all(|entry| entry.agent.tier == Tier::Standard)
+            );
+            let first_three = names(&order[..3]);
+            assert!(matches!(
+                first_three.as_slice(),
+                [("y1", false), ("x1", false), ("x2", false)]
+                    | [("y1", false), ("x2", false), ("x1", false)]
+                    | [("x1", false), ("x2", false), ("y1", false)]
+                    | [("x2", false), ("x1", false), ("y1", false)]
+            ));
+            assert_eq!(
+                names(&order[3..]),
+                [
+                    ("higher", false),
+                    ("excluded-low", true),
+                    ("excluded-high", true)
+                ]
+            );
+        }
+        assert!((1800..=2296).contains(&first["y1"]), "{first:?}");
+        assert!(first["x1"] > 0 && first["x2"] > 0, "{first:?}");
     }
 
     #[test]
     fn the_supplier_asked_against_comes_last_in_the_same_order() {
         let roster = Roster::parse(ROSTER);
         assert_eq!(
-            names(&roster.order(&tier(Tier::Standard, Some("openai"))).unwrap()),
+            names(
+                &roster
+                    .order(
+                        OneOff::Review(BriefId::new(1)),
+                        &tier(Tier::Standard, Some("openai")),
+                        &mut || 42
+                    )
+                    .unwrap()
+            ),
             [
                 ("agy-std", false),
                 ("claude-deep", false),
@@ -606,11 +753,27 @@ codex-deep codex gpt-l high deep openai
     fn a_name_is_that_entry_alone() {
         let roster = Roster::parse(ROSTER);
         assert_eq!(
-            names(&roster.order(&Pick::Name("codex-deep".to_owned())).unwrap()),
+            names(
+                &roster
+                    .order(
+                        OneOff::Agent,
+                        &Pick::Name("codex-deep".to_owned()),
+                        &mut || 42
+                    )
+                    .unwrap()
+            ),
             [("codex-deep", false)]
         );
-        assert!(roster.order(&Pick::Name("nobody".to_owned())).is_err());
-        let fast_only = Roster::parse("a claude m - fast x\n");
-        assert!(fast_only.order(&tier(Tier::Deep, None)).is_err());
+        assert!(
+            roster
+                .order(OneOff::Agent, &Pick::Name("nobody".to_owned()), &mut || 42)
+                .is_err()
+        );
+        let fast_only = Roster::parse("a claude m - fast x agent\n");
+        assert!(
+            fast_only
+                .order(OneOff::Agent, &tier(Tier::Deep, None), &mut || 42)
+                .is_err()
+        );
     }
 }

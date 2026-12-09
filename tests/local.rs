@@ -45,7 +45,7 @@ fn remote_and_fetched(world: &World, machine: &Machine) -> (String, String) {
 
 #[test]
 fn a_flagged_write_commits_on_the_clone_and_sync_publishes_it() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a_board_behind(&world);
     let before = remote_and_fetched(&world, &a);
@@ -125,7 +125,7 @@ fn a_sweep_of_flagged_writes_goes_out_in_one_push() {
 /// read, fetched or committed.
 #[test]
 fn the_flag_is_refused_where_it_does_not_fit() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a_board_behind(&world);
     let before = (world.remote_main(), a.origin_main(), a.main());
@@ -241,7 +241,7 @@ fn the_flag_is_refused_where_it_does_not_fit() {
 /// Guard: without the flag the same commands fetch and push.
 #[test]
 fn without_the_flag_the_same_writes_push() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a_board_behind(&world);
     let ran = a.board(&["retitle", "c1", "y"]);

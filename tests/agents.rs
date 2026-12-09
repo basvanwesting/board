@@ -163,9 +163,9 @@ fn ask(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
 
 const ROSTER: &str = "\
 # name harness model effort tier supplier
-claude-fast claude haiku low fast anthropic
-codex-fast codex gpt-6-luna low fast openai
-agy-fast agy gemini-4-hydrogen low fast google
+claude-fast claude haiku low fast anthropic work,review,agent
+codex-fast codex gpt-6-luna low fast openai work,review,agent
+agy-fast agy gemini-4-hydrogen low fast google work,review,agent
 ";
 
 /// Per harness: the exact read-only call, the prompt whole on stdin, the
@@ -291,7 +291,10 @@ fn an_effort_of_the_harness_s_default_leaves_the_flag_out() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", "codex-x codex gpt-6-luna - fast openai\n");
+    a.write(
+        "agents.md",
+        "codex-x codex gpt-6-luna - fast openai work,review,agent\n",
+    );
     fake(&bin, "codex", &ANSWER);
     ask(&a, &bin, &["codex-x"]);
     assert_eq!(
@@ -324,11 +327,11 @@ fn a_tier_tries_the_next_agent_and_names_each_failure() {
     a.write(
         "agents.md",
         "\
-claude-deep claude opus high deep anthropic
-codex-std codex gpt-6 medium standard openai
-agy-std agy gemini-4 medium standard google
-claude-std claude sonnet - standard anthropic
-claude-fast claude haiku - fast anthropic
+claude-deep claude opus high deep anthropic work,review,agent
+codex-std codex gpt-6 medium standard openai work,review,agent
+agy-std agy gemini-4 medium deep google work,review,agent
+claude-std claude sonnet - standard anthropic work,review,agent
+claude-fast claude haiku - fast anthropic work,review,agent
 ",
     );
     // codex fails, agy is denied a write, claude answers: the excluded
@@ -370,7 +373,7 @@ claude-fast claude haiku - fast anthropic
     );
     assert_eq!(args(&bin, "claude").unwrap()[2], "sonnet");
 
-    // Without --not-supplier, file order within the lowest tier that fits.
+    // Without --not-supplier, the lowest tier with an answer wins.
     let ran = ask(&a, &bin, &["--tier", "standard"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
@@ -388,10 +391,10 @@ fn review_uses_the_builders_roster_tier_and_supplier() {
     a.write(
         "agents.md",
         "\
-agy-fast agy gemini - fast google
-codex-std codex gpt - standard openai
-claude-std claude sonnet - standard google
-codex-fast codex gpt-mini - fast openai
+agy-fast agy gemini - fast google work,agent
+codex-std codex gpt - standard openai work,review,agent\nunqualified agy m - standard other agent
+claude-std claude sonnet - standard google work,review,agent
+codex-fast codex gpt-mini - fast openai work,review,agent
 ",
     );
     fake(
@@ -406,7 +409,7 @@ codex-fast codex gpt-mini - fast openai
     fake(&bin, "claude", &CLAUDE_REVIEW);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nworker: fast\nagent: codex-std\n\n# Build\n",
+        "id: 1\nstatus: started\nworker: fast\nplanner: claude-std\nagent: codex-std\n\n# Build\n",
     );
     let cwd = a.proj().join("subdir");
     fs::create_dir(&cwd).unwrap();
@@ -456,7 +459,10 @@ fn claude_review_pairs_a_diff_result_with_its_call_after_denial() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", ROSTER);
+    a.write(
+        "agents.md",
+        ROSTER.replace("low fast openai", "low standard openai"),
+    );
     a.write(
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nagent: agy-fast\n\n# Build\n",
@@ -558,7 +564,7 @@ fn agy_command_start_failures_only_disqualify_reviews_where_no_command_ran() {
     let bin = bin(&world);
     a.write(
         "agents.md",
-        "codex-fast codex m - fast openai\nagy-fast agy m - fast google\nclaude-fast claude m - fast anthropic\n",
+        "codex-fast codex m - fast openai work,review,agent\nagy-fast agy m - fast google work,review,agent\nclaude-fast claude m - standard anthropic work,review,agent\n",
     );
     a.write(
         "proj/briefs/1-build.md",
@@ -670,7 +676,7 @@ fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
     let bin = bin(&world);
     a.write(
         "agents.md",
-        "claude-fast claude haiku - fast anthropic\ncodex-fast codex gpt - fast openai\n",
+        "claude-fast claude haiku - fast anthropic work,review,agent\ncodex-fast codex gpt - fast openai work,review,agent\n",
     );
     a.write(
         "proj/briefs/1-build.md",
@@ -737,7 +743,10 @@ fn an_empty_answer_is_a_failure() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", ROSTER);
+    a.write(
+        "agents.md",
+        ROSTER.replace("low fast openai", "low standard openai"),
+    );
     fake(
         &bin,
         "claude",
@@ -762,11 +771,11 @@ fn an_empty_answer_is_a_failure() {
          board: agent: no agent answered (agy-fast: an empty answer)\n"
     );
     let ran = ask(&a, &bin, &["--tier", "fast"]);
-    assert_eq!(
-        ran.stderr,
-        "board: note: claude-fast failed: an empty answer\n\
-         board: answered by codex-fast\n"
-    );
+    let lines: Vec<_> = ran.stderr.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[..2].contains(&"board: note: claude-fast failed: an empty answer"));
+    assert!(lines[..2].contains(&"board: note: agy-fast failed: an empty answer"));
+    assert_eq!(lines[2], "board: answered by codex-fast");
 }
 
 #[test]
@@ -852,11 +861,14 @@ fn agents_prints_the_roster_as_stored_and_what_is_not_installed() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", ROSTER);
+    let roster = ROSTER
+        .replace("low fast openai", "low standard openai")
+        .replace("google work,review,agent", "google review");
+    a.write("agents.md", roster);
     fake(&bin, "codex", &ANSWER);
-    let listed = "claude-fast claude haiku low fast anthropic  (not installed)\n\
-                  codex-fast codex gpt-6-luna low fast openai\n\
-                  agy-fast agy gemini-4-hydrogen low fast google  (not installed)\n";
+    let listed = "claude-fast claude haiku low fast anthropic work,review,agent  (not installed)\n\
+                  codex-fast codex gpt-6-luna low standard openai work,review,agent\n\
+                  agy-fast agy gemini-4-hydrogen low fast google review  (not installed)\n";
     // In a project, at the clone's root, and outside every checkout.
     for cwd in [a.proj(), a.data(), a.home()] {
         assert_eq!(board(&a, &bin, &cwd, &["agents"], "").ok(), listed);
@@ -890,7 +902,7 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
     let file = a.data().join("agents.md");
     let missing = format!(
         "board: no roster at {}: one agent per line, \
-         <name> <harness> <model> <effort> <tier> <supplier>\n",
+         <name> <harness> <model> <effort> <tier> <supplier> <roles>\n",
         file.display()
     );
     assert_eq!(
@@ -903,8 +915,8 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
 
     a.write(
         "agents.md",
-        "codex-fast codex gpt-6-luna low fast openai\ncodex-fast codex m - fast openai\n\
-         bad agy m - huge google\n",
+        "codex-fast codex gpt-6-luna low fast openai work,review,agent\ncodex-fast codex m - fast openai work,review,agent\n\
+         bad agy m - huge google work,review,agent\n",
     );
     let refused = format!(
         "board: {}:2: name `codex-fast` is line 1's too; names are unique; \
@@ -919,12 +931,84 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
     assert_eq!(review().failed(1), refused);
     assert_eq!(args(&bin, "codex"), None);
     let findings = "agents.md:2: name `codex-fast` is line 1's too; names are unique; \
-                    `board agent`, `board agents` and `board review` are refused until it is fixed\n\
+                    commands that need the roster are refused until it is fixed\n\
                     agents.md:3: tier `huge` is not fast, standard or deep; \
-                    `board agent`, `board agents` and `board review` are refused until it is fixed\n";
+                    commands that need the roster are refused until it is fixed\n";
     assert_eq!(a.board(&["lint"]).out(1), findings);
     // Every project's lint, as the roster is every project's.
     assert_eq!(a.board(&["--board", "other", "lint"]).out(1), findings);
+}
+
+#[test]
+fn malformed_roles_refuse_every_selection_and_are_reported_by_lint() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fake(&bin, "codex", &ANSWER);
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+    );
+    for (roles, diagnostic) in [
+        ("", "6 words where an agent has seven"),
+        (" check", "role `check` is not work, review or agent"),
+        (" work,,review", "role `` is not work, review or agent"),
+        (" work,work", "role `work` is repeated"),
+    ] {
+        a.write(
+            "agents.md",
+            format!("codex-fast codex m - fast openai{roles}\n"),
+        );
+        assert!(a.board(&["lint"]).out(1).contains(diagnostic));
+        for args in [&["agent", "--tier", "fast"][..], &["review", "1"], &["run"]] {
+            assert!(
+                board(&a, &bin, &a.proj(), args, PROMPT)
+                    .failed(1)
+                    .contains(diagnostic)
+            );
+        }
+        assert_eq!(args(&bin, "codex"), None);
+    }
+}
+
+#[test]
+fn an_explicit_name_can_ask_an_entry_without_the_agent_role() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fake(&bin, "codex", &ANSWER);
+    a.write("agents.md", "codex-fast codex m - fast openai review\n");
+    assert!(
+        ask(&a, &bin, &["--tier", "fast"])
+            .failed(1)
+            .contains("no eligible agent")
+    );
+    assert_eq!(args(&bin, "codex"), None);
+    assert_eq!(
+        ask(&a, &bin, &["codex-fast"]).stderr,
+        "board: answered by codex-fast\n"
+    );
+}
+
+#[test]
+fn review_skips_entries_without_the_review_role_even_as_fallback() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fake(&bin, "codex", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_REVIEW);
+    a.write(
+        "agents.md",
+        "builder codex m - fast openai work\nother claude m - fast anthropic agent\n",
+    );
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: builder\n\n# Build\n",
+    );
+    let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+    assert!(ran.failed(1).contains("no eligible agent"));
+    assert_eq!(args(&bin, "claude"), None);
+    assert_eq!(args(&bin, "codex"), None);
 }
 
 #[test]
@@ -967,8 +1051,8 @@ fn a_roster_edited_on_two_clones_keeps_the_remote_s_and_saves_the_local_one() {
         world.remote_file("agents.md").as_deref(),
         Some(ROSTER.as_bytes())
     );
-    let from_b = format!("{ROSTER}codex-deep codex gpt-6 high deep openai\n");
-    let from_a = format!("{ROSTER}claude-deep claude opus high deep anthropic\n");
+    let from_b = format!("{ROSTER}codex-deep codex gpt-6 high deep openai work,review,agent\n");
+    let from_a = format!("{ROSTER}claude-deep claude opus high deep anthropic work,review,agent\n");
     b.write("agents.md", &from_b);
     b.board(&["sync"]).ok();
     a.write("agents.md", &from_a);

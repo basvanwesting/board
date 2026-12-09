@@ -84,7 +84,7 @@ Use these definitions when giving a draft its fresh read.
 1. Agree on Design before drafting, except for parked findings and light briefs. Recover the exact Prompt or Finding from the talk and its sources. If absent, ask for one sentence. A pointer to a planner-written item supplies no need.
 2. **Draft, fresh read, queue.**
    - `board new brief <slug>` -> fill template -> Fresh read -> `board queue <id> --planner <name> --plan-reviewer <name>`.
-   - Match your harness/model in `board agents` or use `<harness>/<model>`. If set, `BOARD_AGENT` supplies an omitted planner. For review use stderr's `answered by` name before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names in review order.
+   - Use your roster name from `board agents`. `BOARD_AGENT` fills a missing draft planner when the flag is omitted. For review use stderr's `answered by` name before any `, of <supplier>: ...` suffix, or `subagent` for harness fallback. Comma-separate names in review order.
    - **Tier** (`board agents`): `board queue <id> --worker fast` for mechanical full briefs, `board queue <id> --worker deep` or `board park <id> --worker deep` for investigations. Defaults: full standard, light fast.
    - **Reply on queueing:** one block with marked planner choices, rebutted fresh-read findings (skip fixed ones), and the fresh reader (including a downgrade from the requested model or supplier); name light briefs as light. Without `my-run`, say when it starts: an idle runner is prompted by a message in its session; an active runner handles its run's exit in the same turn or in a new turn if its wakeup is verified. The user can amend choices. Wait only if Design contradicts their words.
    - **Backlog conversion:** keep the item through drafting and Fresh read. If work remains, rewrite its scope with `board amend <id> --replace`. Once all covering briefs are queued or parked, retarget any waits on the item to the brief that fulfills them (check `board ls` and parked briefs), then immediately `board drop <id>`.
@@ -108,15 +108,16 @@ For simple changes whose design *is* the user's sentence (or a simple ready find
 
 ## Fresh read
 
-Before queueing or parking any non-light brief, a deep model from another supplier checks the draft against committed code (`board agent --tier deep --not-supplier <supplier>`, with your own supplier from `board agents`, run from the repo). Never skipped for non-light briefs (amendments get no fresh read).
+Before queueing or parking any non-light brief, a deep model checks the draft against committed code. In the repo, run `board agent --tier deep --not-supplier <supplier>` with your own supplier from `board agents` so other suppliers go first. Amendments skip the fresh read.
 
 - **Fallback:** if no agent answers or starts, use a fresh harness subagent with the same stdin and tell the user why. Name who answered from stderr's `answered by`. If it was your supplier, include the stderr lines explaining who failed or was skipped.
-- **Stdin:** only verbatim Source, the draft text (outside cwd), the four definitions above and these instructions: edit nothing, run nothing writing worker state (no tests/builds/migrations/dev server), read `git show HEAD:<path>` if the tree is dirty, and report only concrete findings of 5 kinds:
+- **Stdin:** only verbatim Source, the draft text (outside cwd), the four definitions above and these instructions: edit nothing, run nothing writing worker state (no tests/builds/migrations/dev server), read `git show HEAD:<path>` if the tree is dirty, and report only concrete findings of 6 kinds:
   1. Design adds beyond or contradicts Source without marking it as planner's choice.
   2. A Premise fails at HEAD (verified in code).
   3. Verification would pass with the change wrong.
   4. `Task` contains anything other than Prompt/Finding + attribution lines, or omits a need stated in Source.
   5. *(Finding-based parked brief with no design talk)* A choice marked as planner's is actually a user decision (outcomes differ for the user) — **never rebut this**: move the finding to `Spinoff`.
+  6. The brief asks for a worker tier too low for the work.
 - Fix or rebut findings and queue; pause and ask the user only if Design contradicts their words.
 
 ## Delegating

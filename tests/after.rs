@@ -57,7 +57,7 @@ fn brief_file(world: &World, number: u32) -> String {
 
 #[test]
 fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     // 2 is queued before 3, and waits on 1, a draft.
     draft(&a, 1);
@@ -85,7 +85,7 @@ fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
 
 #[test]
 fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &["--after", "c1"]);
@@ -109,7 +109,7 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
 
 #[test]
 fn a_queue_of_waiting_briefs_says_what_they_wait_on_and_changes_nothing() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for chore in ["one", "two"] {
         a.board(&["add", "chore", chore]).ok();
@@ -131,7 +131,7 @@ fn a_queue_of_waiting_briefs_says_what_they_wait_on_and_changes_nothing() {
 
 #[test]
 fn a_chain_is_taken_link_by_link() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &["--after", "c1"]);
@@ -154,7 +154,7 @@ fn a_chain_is_taken_link_by_link() {
 
 #[test]
 fn first_puts_a_queued_brief_first_and_the_latest_wins() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for number in 1..=3 {
         queued(&a, number, &[]);
@@ -187,7 +187,7 @@ fn first_puts_a_queued_brief_first_and_the_latest_wins() {
 
 #[test]
 fn a_first_brief_that_waits_is_skipped() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &[]);
@@ -201,7 +201,7 @@ fn a_first_brief_that_waits_is_skipped() {
 
 #[test]
 fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &[]);
@@ -238,7 +238,7 @@ fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
 
 #[test]
 fn a_wait_on_an_id_never_given_is_refused_and_changes_nothing() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     a.board(&["add", "backlog", "Search"]).ok();
@@ -271,7 +271,7 @@ fn a_wait_on_an_id_never_given_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_wait_on_itself_a_loop_or_by_a_started_brief_is_refused() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for chore in ["one", "two", "three"] {
         a.board(&["add", "chore", chore]).ok();
@@ -350,7 +350,7 @@ fn lint_reports_a_wait_on_itself_and_a_loop_made_by_hand() {
 
 #[test]
 fn after_sets_and_none_removes_the_line_and_nothing_else() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy", "--check", "it is up"])
         .ok();
@@ -417,7 +417,7 @@ fn after_sets_and_none_removes_the_line_and_nothing_else() {
 
 #[test]
 fn ls_ends_a_line_with_what_it_waits_on_until_the_wait_is_over() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy", "--check", "it is up"])
         .ok();
@@ -472,7 +472,7 @@ fn ls_lists_the_queued_briefs_in_queue_order() {
 
 #[test]
 fn a_legacy_closes_header_does_not_prevent_a_wait() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "backlog", "Search"]).ok();
     queued(&a, 1, &[]);
@@ -491,7 +491,7 @@ fn a_legacy_closes_header_does_not_prevent_a_wait() {
 /// `--first` on the brief that is first already, alone: no commit.
 #[test]
 fn first_on_the_first_brief_changes_nothing() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, &[]);
     queued(&a, 2, &["--first"]);

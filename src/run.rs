@@ -18,7 +18,10 @@ use crate::error::{Error, Exit};
 use crate::harness::{self, Harness, Work};
 use crate::id::BriefId;
 use crate::ops::{Assigned, RunClaim};
-use crate::roster::{Agent, Roster};
+use crate::roster::{Agent, Roster, Tier};
+
+pub(crate) type AssignWorker<'a> =
+    dyn Fn(&Roster, Tier, Option<&str>) -> Result<Assigned, String> + 'a;
 
 /// What `board run` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,10 +34,9 @@ pub enum Asked {
     Continue { id: BriefId, line: String },
 }
 
-/// Where a run is: the roster and the `PATH` that pick and find its agent,
-/// the directory its output goes under, and where a note is said.
+/// The `PATH` that finds the worker, the directory its output goes under,
+/// and where a note is said.
 pub struct Setting<'a> {
-    pub roster: &'a Roster,
     pub path: Option<&'a OsStr>,
     /// `$XDG_STATE_HOME`, else `~/.local/state`.
     pub state: &'a Path,
@@ -161,14 +163,14 @@ fn start(
     // Made before the assignment, so claude's run id is in its commit;
     // unused for a harness that makes its own.
     let picked = run_id()?;
-    let assign = |tier, previous: Option<&str>| {
-        let Some(agent) = setting.roster.worker(tier, setting.path, previous) else {
+    let assign = |roster: &Roster, tier, previous: Option<&str>| {
+        let Some(agent) = roster.worker(tier, setting.path, previous) else {
             return Err(format!(
-                "it asks for a {tier} agent, and the roster has none installed of that tier or above"
+                "it asks for a {tier} agent, and the roster has none installed with work at that tier or above"
             ));
         };
         Ok(Assigned {
-            agent: agent.name.clone(),
+            agent: agent.clone(),
             run: agent.harness.picks_run_id().then(|| picked.clone()),
         })
     };
@@ -184,10 +186,7 @@ fn start(
             RunClaim::Nothing(said) => return Ok((said, Exit::Ok)),
         },
     };
-    let agent = setting
-        .roster
-        .named(&assigned.agent)
-        .expect("agent from this roster");
+    let agent = &assigned.agent;
     let prompt = worker_prompt(id, kind, restart.is_some(), agent.harness);
     go(
         board,
@@ -211,6 +210,7 @@ fn resume(
     line: &str,
 ) -> Result<(String, Exit), Error> {
     let refused = |why: String| Error::Refused(format!("run --continue {id}: {why}"));
+    let roster = board.roster()?;
     let file = board.brief(id, &format!("run --continue {id}"))?;
     match file.status() {
         Ok(Status::Started) => {}
@@ -224,8 +224,7 @@ fn resume(
                 .to_owned(),
         ));
     };
-    let agent = setting
-        .roster
+    let agent = roster
         .named(&name)
         .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
     if !agent.installed(setting.path) {

@@ -563,7 +563,7 @@ fn next(machine: &Machine) -> String {
 
 #[test]
 fn a_brief_after_a_talk_waits_until_the_talk_is_filed_or_gone() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     add_talk(&a, "Decide", "words\n");
     add_talk(&a, "Other", "words\n");

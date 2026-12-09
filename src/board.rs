@@ -23,6 +23,7 @@ use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
 use crate::roster::{self, OneOff, Pick, Roster, Tier};
+use crate::run::AssignWorker;
 use crate::sync::{self, Fetched, Note};
 use crate::talk::{TalkFile, TalkStatus};
 
@@ -249,7 +250,7 @@ impl Board {
             })?;
         // A claim can promote the worker above the brief's requested tier.
         // Look up that worker in today's roster so the claim only needs its name.
-        let roster = Roster::load(&self.root)?;
+        let roster = self.roster()?;
         let builder = roster
             .named(&name)
             .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
@@ -433,7 +434,8 @@ impl Board {
             if let Some(target) = asked.after {
                 tx.require_given(&format!("queue {id}"), target)?;
             }
-            let queued = ops::queue(&mut tx.project, id, asked, now)?;
+            let load_roster = tx.roster_loader(&self.root);
+            let queued = ops::queue(&mut tx.project, id, asked, now, &load_roster)?;
             Ok((queued.clone(), queued))
         })
     }
@@ -451,7 +453,16 @@ impl Board {
             if let Some(target) = after {
                 tx.require_given(&format!("park {id}"), target)?;
             }
-            let parked = ops::park(&mut tx.project, id, after, worker, planning, now)?;
+            let load_roster = tx.roster_loader(&self.root);
+            let parked = ops::park(
+                &mut tx.project,
+                id,
+                after,
+                worker,
+                planning,
+                now,
+                &load_roster,
+            )?;
             Ok((parked.clone(), parked))
         })
     }
@@ -507,11 +518,14 @@ impl Board {
 
     /// `board run`'s claim ([`ops::claim_run`]): `next`'s, with the agent
     /// `assign` picks for the brief's tier written in the same commit.
-    pub(crate) fn claim_run(&self, assign: &ops::Assign<'_>) -> Result<ops::RunClaim, Error> {
+    pub(crate) fn claim_run(&self, assign: &AssignWorker<'_>) -> Result<ops::RunClaim, Error> {
         let now = now()?;
         self.refereed("run", &|tx| {
             tx.require_remote()?;
-            ops::claim_run(&mut tx.project, now, assign)
+            let roster = tx.roster_loader(&self.root)()?;
+            ops::claim_run(&mut tx.project, now, &|tier, previous| {
+                assign(&roster, tier, previous)
+            })
         })
     }
 
@@ -519,12 +533,19 @@ impl Board {
     pub(crate) fn restart_run(
         &self,
         id: BriefId,
-        assign: &ops::Assign<'_>,
+        assign: &AssignWorker<'_>,
     ) -> Result<(ops::Assigned, crate::brief::BriefKind), Error> {
         self.refereed("run --restart", &|tx| {
             tx.require_remote()?;
-            ops::restart_run(&mut tx.project, id, assign)
+            let roster = tx.roster_loader(&self.root)()?;
+            ops::restart_run(&mut tx.project, id, &|tier, previous| {
+                assign(&roster, tier, previous)
+            })
         })
+    }
+
+    pub(crate) fn roster(&self) -> Result<Roster, Error> {
+        Roster::load(&self.root)
     }
 
     /// Writes the harness's run id into the brief `board run` started.

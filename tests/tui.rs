@@ -66,7 +66,7 @@ fn text(bytes: Option<Vec<u8>>) -> String {
 }
 
 fn main() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     let b = world.b();
     let bin = world.dir().join("bin");

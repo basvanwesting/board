@@ -41,7 +41,7 @@ fn parked(machine: &Machine, number: u32, args: &[&str]) {
 
 #[test]
 fn legacy_worker_protocol_is_accepted_by_park_and_queue() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     draft(&a, 1);
     let path = "proj/briefs/1-b.md";
@@ -79,7 +79,7 @@ fn header(file: &str, key: &str) -> Option<String> {
 
 #[test]
 fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for (number, release) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
         parked(
@@ -87,12 +87,12 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
             number,
             &[
                 "--planner",
-                "agy/gemini-4-neon",
+                "planner",
                 "--plan-reviewer",
                 "subagent,subagent",
             ],
         );
-        let attribution = "\nplanner: agy/gemini-4-neon\nplan-reviewer: subagent\nparked: ";
+        let attribution = "\nplanner: planner\nplan-reviewer: subagent\nparked: ";
         let path = format!("proj/briefs/{number}-b.md");
         assert!(
             text(world.remote_file(&format!("proj/briefs/parked/{number}-b.md")))
@@ -124,31 +124,42 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
 }
 
 #[test]
-fn planner_defaults_fill_only_missing_attribution_on_drafts() {
-    let world = World::new();
+fn queue_and_park_validate_the_effective_planner() {
+    let world = World::with_planner();
     let a = world.a();
+    a.write(
+        "agents.md",
+        "planner claude m - deep x review\nother codex m - fast y agent\n",
+    );
     for (i, verb) in ["queue", "park"].into_iter().enumerate() {
-        for (j, (env, existing, explicit, expected)) in [
-            (" agy-std ", "", None, Some("agy-std")),
-            ("agy-std", "planner: by-hand\n", None, Some("by-hand")),
+        let cases = [
+            (" planner ", "", None, Ok("planner")),
+            ("retired", "planner: other\n", None, Ok("other")),
+            ("retired", "planner: by-hand\n", Some("other"), Ok("other")),
+            ("", "", None, Err("the draft has no planner")),
+            ("   ", "", None, Err("the draft has no planner")),
             (
-                "agy-std",
-                "planner: by-hand\n",
-                Some("codex-deep"),
-                Some("codex-deep"),
+                "planner",
+                "",
+                Some("retired"),
+                Err("planner `retired` is unknown"),
             ),
-            ("", "", None, None),
-            ("   ", "", None, None),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let number = (i * 5 + j + 1) as u32;
+            ("retired", "", None, Err("planner `retired` is unknown")),
+            (
+                "planner",
+                "planner: by-hand\n",
+                None,
+                Err("planner `by-hand` is unknown"),
+            ),
+            ("planner", "planner:\n", None, Err("planner `` is unknown")),
+        ];
+        for (j, (env, existing, explicit, expected)) in cases.into_iter().enumerate() {
+            let number = (i * cases.len() + j + 1) as u32;
             draft(&a, number);
             let path = format!("proj/briefs/{number}-b.md");
             let file = text(a.file(&path)).replacen("\n\n", &format!("\n{existing}\n"), 1);
             if !existing.is_empty() {
-                a.write(&path, file);
+                a.write(&path, &file);
             }
             let mut command = a.command();
             command
@@ -157,7 +168,22 @@ fn planner_defaults_fill_only_missing_attribution_on_drafts() {
             if let Some(name) = explicit {
                 command.args(["--planner", name]);
             }
-            run(&mut command).ok();
+            let ran = run(&mut command);
+            let expected = match expected {
+                Ok(name) => {
+                    ran.ok();
+                    name
+                }
+                Err(reason) => {
+                    let error = ran.failed(1);
+                    assert!(
+                        error.contains(reason) && error.contains("agents.md (`board agents`)"),
+                        "{error}"
+                    );
+                    assert_eq!(text(a.file(&path)), file);
+                    continue;
+                }
+            };
             let path = if verb == "park" {
                 format!("proj/briefs/parked/{number}-b.md")
             } else {
@@ -165,7 +191,7 @@ fn planner_defaults_fill_only_missing_attribution_on_drafts() {
             };
             assert_eq!(
                 header(&text(world.remote_file(&path)), "planner").as_deref(),
-                expected,
+                Some(expected),
                 "{verb} {number}"
             );
         }
@@ -173,8 +199,48 @@ fn planner_defaults_fill_only_missing_attribution_on_drafts() {
 }
 
 #[test]
-fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
+fn legacy_parked_briefs_release_and_reprioritize_without_a_roster() {
     let world = World::new();
+    let a = world.a();
+    for (number, args) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
+        let name = format!("{number}-b.md");
+        a.write(
+            &format!("proj/briefs/parked/{name}"),
+            format!("id: {number}\nstatus: parked\n\n{SECTIONS}"),
+        );
+        a.board(args).ok();
+        a.board(&["queue", &number.to_string(), "--first"]).ok();
+        assert_eq!(
+            header(&text(a.file(&format!("proj/briefs/{name}"))), "planner"),
+            None
+        );
+    }
+}
+
+#[test]
+fn draft_handoff_validates_the_roster_that_will_be_published() {
+    let world = World::with_planner();
+    let a = world.a();
+    let b = world.b();
+    draft(&a, 1);
+    draft(&a, 2);
+    b.git(&b.data(), ["pull", "-q"]);
+    b.write("agents.md", "replacement codex m - deep y review\n");
+    b.commit_and_push("replace planner");
+    assert!(
+        a.board(&["queue", "1"])
+            .failed(1)
+            .contains("planner `planner` is unknown")
+    );
+    assert_eq!(
+        a.board(&["park", "2", "--planner", "replacement"]).ok(),
+        "parked 2\n"
+    );
+}
+
+#[test]
+fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
@@ -224,7 +290,7 @@ fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
 
 #[test]
 fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     draft(&a, 1);
@@ -248,7 +314,7 @@ fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
     let rest = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|line| {
-                !["status: ", "parked: ", "after: "]
+                !["status: ", "parked: ", "after: ", "planner: "]
                     .iter()
                     .any(|key| line.starts_with(key))
             })
@@ -260,7 +326,7 @@ fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
 
 #[test]
 fn park_refuses_what_queue_refuses_and_changes_nothing() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     draft(&a, 1);
     a.board(&["queue", "1"]).ok();
@@ -293,7 +359,7 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
 
 #[test]
 fn next_never_takes_a_parked_brief() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     let before = world.remote_main();
@@ -307,7 +373,7 @@ fn next_never_takes_a_parked_brief() {
 
 #[test]
 fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     parked(&a, 2, &[]);
@@ -344,7 +410,7 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
 
 #[test]
 fn queue_parked_releases_all_in_one_commit() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for number in 1..=3 {
         parked(&a, number, &[]);
@@ -385,7 +451,7 @@ fn queue_parked_releases_all_in_one_commit() {
 
 #[test]
 fn a_parked_brief_is_out_of_the_lists_and_of_the_worker_s_commands() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
@@ -437,7 +503,7 @@ fn a_parked_brief_is_out_of_the_lists_and_of_the_worker_s_commands() {
 
 #[test]
 fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
@@ -447,7 +513,7 @@ fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
 
 #[test]
 fn file_not_built_has_its_own_outcome_and_conflicts_with_no_commits() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     for number in [1, 2] {
         draft(&a, number);
@@ -473,7 +539,7 @@ fn file_not_built_has_its_own_outcome_and_conflicts_with_no_commits() {
 
 #[test]
 fn lint_goes_by_the_place_of_a_parked_brief() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.write(
         "proj/briefs/parked/1-x.md",
@@ -507,7 +573,7 @@ fn lint_goes_by_the_place_of_a_parked_brief() {
 /// copy, as for a brief filed on one side and changed on the other.
 #[test]
 fn a_park_met_by_a_hand_edit_on_the_other_clone_keeps_one_file() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     draft(&a, 1);
     let b = world.b();
@@ -542,7 +608,7 @@ fn a_park_met_by_a_hand_edit_on_the_other_clone_keeps_one_file() {
 /// --parked`, which then releases none.
 #[test]
 fn a_release_goes_by_the_place_and_asks_for_a_written_brief() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     a.write(
         "proj/briefs/parked/1-x.md",
@@ -578,7 +644,7 @@ fn a_release_goes_by_the_place_and_asks_for_a_written_brief() {
 /// edit as a copy, which lint names.
 #[test]
 fn a_release_met_by_a_hand_edit_of_the_parked_file_keeps_a_copy() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     parked(&a, 1, &[]);
     let b = world.b();

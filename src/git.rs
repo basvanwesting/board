@@ -499,6 +499,13 @@ impl Git {
             .collect()
     }
 
+    pub(crate) fn file(&self, commit: &Oid, path: &str) -> Result<Option<Vec<u8>>, Failure> {
+        Ok(self
+            .cat_blobs(&[format!("{commit}:{path}")])?
+            .pop()
+            .flatten())
+    }
+
     /// The contents of the blobs `names` name (an id, `<commit>:<path>`), in
     /// the order asked; `None` for a name that names nothing.
     fn cat_blobs(&self, names: &[String]) -> Result<Vec<Option<Vec<u8>>>, Failure> {

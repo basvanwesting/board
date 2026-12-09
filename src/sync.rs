@@ -235,7 +235,18 @@ pub(crate) struct Tx<'a> {
     kind: Kind,
 }
 
-impl Tx<'_> {
+impl<'a> Tx<'a> {
+    /// A push retry can bring in roster edits. Use the same commit the
+    /// brief came from, even while the worktree still holds the old roster.
+    pub(crate) fn roster_loader<'r>(
+        &self,
+        root: &'r Path,
+    ) -> impl Fn() -> Result<roster::Roster, Error> + use<'a, 'r> {
+        let git = self.git;
+        let base = self.base.clone();
+        move || roster::Roster::load_commit(root, git, &base)
+    }
+
     pub(crate) fn alloc_chore(&mut self) -> Result<ChoreId, Error> {
         let number = self.alloc(ListKind::Chores)?;
         Ok(ChoreId::new(number).expect("a next id is past 0"))

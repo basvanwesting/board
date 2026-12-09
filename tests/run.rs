@@ -34,9 +34,9 @@ const CODEX_RETRY: &str = " If the sandbox refuses a command, request approval a
      through automatic approval review.";
 
 const ROSTER: &str = "\
-claude-fast claude haiku low fast anthropic
-codex-std codex gpt-6-luna low standard openai
-agy-deep agy gemini-4-hydrogen low deep google
+claude-fast claude haiku low fast anthropic work,review,agent
+codex-std codex gpt-6-luna low standard openai work,review,agent
+agy-deep agy gemini-4-hydrogen low deep google work,review,agent
 ";
 
 /// The directory of fakes, the whole `PATH` of `board run`, with `git`.
@@ -151,6 +151,12 @@ fn write_draft(machine: &Machine, number: u32, new: &[&str], sections: &str) {
     machine.board(&args).ok();
     let file = format!("proj/briefs/{number}-fix-it.md");
     let mut bytes = machine.file(&file).unwrap();
+    let roster = String::from_utf8(machine.file("agents.md").unwrap()).unwrap();
+    let planner = board::roster::Roster::parse(&roster).agents()[0]
+        .name
+        .clone();
+    bytes.pop(); // Leave the header open for the planner key.
+    bytes.extend_from_slice(format!("planner: {planner}\n\n").as_bytes());
     bytes.extend_from_slice(sections.as_bytes());
     machine.write(&file, bytes);
 }
@@ -183,6 +189,10 @@ fn header(text: &str, key: &str) -> Option<String> {
 fn agent_attribution_survives_the_full_brief_lifecycle() {
     let world = World::new();
     let a = world.a();
+    a.write(
+        "agents.md",
+        format!("{ROSTER}agy-std agy m - standard google review\n"),
+    );
     queued(
         &a,
         1,
@@ -194,7 +204,6 @@ fn agent_attribution_survives_the_full_brief_lifecycle() {
             "codex-deep, agy-deep,codex-deep",
         ],
     );
-    a.write("agents.md", ROSTER);
     let bin = bin(&world);
     fake(&bin, "codex");
     set(
@@ -539,10 +548,9 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
 }
 
 /// The tier: `--worker`, else fast for a light brief and standard for any
-/// other; the first installed entry of that tier in file order, else of
-/// the next tier above, never below.
+/// other. Consider installed workers at the lowest eligible tier first.
 #[test]
-fn the_agent_is_the_first_installed_of_the_tier_the_brief_asks_for_or_above() {
+fn work_uses_the_lowest_tier_with_an_installed_worker() {
     // The brief's flags, the roster, the harness not installed, the agent.
     type Case<'a> = (
         &'a [&'a str],
@@ -551,7 +559,7 @@ fn the_agent_is_the_first_installed_of_the_tier_the_brief_asks_for_or_above() {
         Option<&'a str>,
         &'a str,
     );
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
         (&[], &[], ROSTER, None, "codex-std"),
         (&["--light"], &[], ROSTER, None, "claude-fast"),
         (
@@ -561,12 +569,11 @@ fn the_agent_is_the_first_installed_of_the_tier_the_brief_asks_for_or_above() {
             None,
             "agy-deep",
         ),
-        // The first fast entry not installed: the next of its tier, in
-        // file order.
+        // The only installed entry with work at this tier.
         (
             &["--light"],
             &[],
-            "agy-a agy m - fast x\ncodex-b codex m - fast x\nclaude-c claude m - fast x\n",
+            "agy-a agy m - fast x work\ncodex-b codex m - fast x work\nclaude-c claude m - fast x review\n",
             Some("agy"),
             "codex-b",
         ),
@@ -574,8 +581,15 @@ fn the_agent_is_the_first_installed_of_the_tier_the_brief_asks_for_or_above() {
         (
             &[],
             &[],
-            "claude-a claude m - fast x\ncodex-b codex m - standard x\nagy-c agy m - deep x\n",
+            "claude-a claude m - fast x work,review,agent\ncodex-b codex m - standard x work,review,agent\nagy-c agy m - deep x work,review,agent\n",
             Some("codex"),
+            "agy-c",
+        ),
+        (
+            &[],
+            &[],
+            "codex-b codex m - standard x agent\nagy-c agy m - deep x work\n",
+            None,
             "agy-c",
         ),
     ];
@@ -598,6 +612,9 @@ fn the_agent_is_the_first_installed_of_the_tier_the_brief_asks_for_or_above() {
             Some(agent),
             "{roster}"
         );
+        if agent == "agy-c" {
+            assert!(!bin.join("codex.args").exists());
+        }
     }
 }
 
@@ -610,16 +627,21 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
     let bin = bin(&world);
     fake(&bin, "claude");
     act(&bin, "claude", 1, Some("report"));
-    // No roster.
+    // A prior queue stays queued when the roster goes away.
+    a.write("agents.md", ROSTER);
     queued(&a, 1, &["--light"], &["--worker", "standard"]);
+    fs::remove_file(a.data().join("agents.md")).unwrap();
     let said = board_run(&a, &bin, &[]).failed(1);
     assert!(said.starts_with("board: no roster at "), "{said}");
-    // Only a fast agent, the brief asks for standard.
-    a.write("agents.md", "claude-fast claude haiku low fast anthropic\n");
+    // The only standard entry is installed but lacks work.
+    a.write(
+        "agents.md",
+        "claude-std claude haiku low standard anthropic review\n",
+    );
     assert_eq!(
         board_run(&a, &bin, &[]).failed(1),
         "board: run: brief 1: it asks for a standard agent, and the roster has none installed \
-         of that tier or above\n"
+         with work at that tier or above\n"
     );
     // A `worker:` that is no tier, by hand.
     let file = "proj/briefs/1-fix-it.md";
@@ -643,6 +665,7 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
     assert_eq!(header(&text, "agent"), None);
     assert!(!world.remote_log().iter().any(|s| s == "proj: started 1"));
     a.write(file, text.replace("worker: quick", "worker: fast"));
+    a.write("agents.md", ROSTER);
 
     // Claimed and reported: the queue is empty.
     assert_eq!(board_run(&a, &bin, &[]).code, 0);
@@ -722,11 +745,11 @@ fn continue_refuses_what_it_cannot_continue() {
 }
 
 const RESTART_ROSTER: &str = "\
-old claude haiku low standard anthropic
-sibling claude opus low standard anthropic
-other codex gpt-6-luna low standard openai
-above agy gemini-4-hydrogen low deep google
-below codex gpt-6-luna low fast openai
+old claude haiku low standard anthropic work,review,agent
+sibling claude opus low standard anthropic work,review,agent
+other codex gpt-6-luna low standard openai work,review,agent
+above agy gemini-4-hydrogen low deep google work,review,agent
+below codex gpt-6-luna low fast openai work,review,agent
 ";
 
 fn started_with_agent(machine: &Machine, agent: &str, run: Option<&str>) {
@@ -746,9 +769,9 @@ fn restart_prefers_a_different_supplier_then_a_sibling_then_the_previous_agent()
         (RESTART_ROSTER, &["claude", "codex"][..], "old", "other"),
         (RESTART_ROSTER, &["claude"][..], "old", "sibling"),
         (RESTART_ROSTER, &["claude", "agy"][..], "old", "above"),
-        (RESTART_ROSTER, &["claude", "codex"][..], "retired", "old"),
+        (RESTART_ROSTER, &["codex"][..], "retired", "other"),
         (
-            "old claude haiku low standard anthropic\nbelow codex gpt-6-luna low fast openai\n",
+            "old claude haiku low standard anthropic work,review,agent\nbelow codex gpt-6-luna low fast openai work,review,agent\n",
             &["claude", "codex"][..],
             "old",
             "old",
@@ -774,11 +797,50 @@ fn restart_prefers_a_different_supplier_then_a_sibling_then_the_previous_agent()
 }
 
 #[test]
-fn restart_of_a_brief_claimed_by_next_uses_start_order_and_a_recovery_prompt() {
+fn losing_the_work_role_prevents_restart_but_allows_continue() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", RESTART_ROSTER);
+    a.write("agents.md", "codex-std codex m - standard openai work\n");
+    fake(&bin, "codex");
+    queued(&a, 1, &[], &[]);
+    a.board(&["next"]).ok();
+    started_with_agent(&a, "codex-std", Some("th-original"));
+    a.board(&["sync"]).ok();
+    // The restart's fetch brings in the role change while its local
+    // roster still permits work.
+    let b = world.b();
+    b.git(&b.data(), ["pull", "-q"]);
+    b.write("agents.md", "codex-std codex m - standard openai review\n");
+    b.commit_and_push("remove work role");
+    let before = brief(&world, 1);
+    let refused = board_run(&a, &bin, &["--restart", "1"]).failed(1);
+    assert!(
+        refused.contains("standard agent") && refused.contains("with work"),
+        "{refused}"
+    );
+    assert_eq!(brief(&world, 1), before);
+    assert!(!bin.join("codex.args").exists());
+    assert_eq!(
+        a.file("agents.md").unwrap(),
+        b"codex-std codex m - standard openai review\n"
+    );
+    act(&bin, "codex", 1, Some("report"));
+    let continued = board_run(&a, &bin, &["--continue", "1", "finish"]);
+    assert_eq!(continued.code, 0, "{continued:?}");
+    said(&continued.stdout, 1, "reported");
+    assert!(args(&bin, "codex").contains(&"th-original".to_owned()));
+}
+
+#[test]
+fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "old claude m - standard x work\nabove codex m - deep y work\n",
+    );
     fake(&bin, "claude");
     fake(&bin, "codex");
     act(&bin, "claude", 1, Some("block"));
@@ -1047,7 +1109,7 @@ fn a_run_that_cannot_start_blocks_its_brief() {
 /// as `--after` is, and a usage error for what is no tier.
 #[test]
 fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
-    let world = World::new();
+    let world = World::with_planner();
     let a = world.a();
     queued(&a, 1, &[], &["--worker", "deep"]);
     assert_eq!(header(&brief(&world, 1), "worker").as_deref(), Some("deep"));

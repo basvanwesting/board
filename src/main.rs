@@ -240,8 +240,8 @@ enum Command {
         /// The agent's name in the roster: that one answers or the command
         /// fails
         name: Option<String>,
-        /// The first installed agent of this tier or above, the lowest such
-        /// tier first; when it fails, the next: fast, standard or deep
+        /// Agents with the agent role, lowest fitting tier first, shuffled
+        /// by supplier then by entry: fast, standard or deep
         #[arg(long, conflicts_with = "name")]
         tier: Option<Tier>,
         /// With --tier: agents of this supplier last, after every other
@@ -262,7 +262,7 @@ enum Command {
 
 #[derive(Args)]
 struct PlanningArgs {
-    /// Agent who wrote the draft (defaults to BOARD_AGENT for a missing planner)
+    /// Roster name of the planner (defaults to BOARD_AGENT for a missing planner)
     #[arg(long, value_name = "NAME")]
     planner: Option<Line>,
     /// Agents who reviewed the draft, comma-separated in review order
@@ -628,9 +628,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             planning.with_default(Env::default_planner()?.as_ref()),
         )?),
         Run::Worker(asked) => {
-            let roster = Roster::load(&root)?;
             let setting = Setting {
-                roster: &roster,
                 path: path.as_deref(),
                 state: &state,
                 notes: &|note| complain(&note),
@@ -1113,6 +1111,7 @@ mod local {
 mod docs {
     use board::brief::BriefKind;
     use board::harness::Harness;
+    use board::roster::Roster;
     use board::run::worker_prompt;
     use board::talk::TalkStatus;
     use board::{BriefId, Status};
@@ -1128,6 +1127,23 @@ mod docs {
     const PLAN: &str = include_str!("../skill/my-plan.SKILL.md");
     const RUN: &str = include_str!("../skill/my-run.SKILL.md");
     const README: &str = include_str!("../README.md");
+
+    #[test]
+    fn the_readme_roster_example_parses() {
+        let (_, agents) = README.split_once("## Agents\n").unwrap();
+        let (_, example) = agents.split_once("```text\n").unwrap();
+        let (example, _) = example.split_once("\n```").unwrap();
+        let roster = Roster::parse(example);
+        assert!(!roster.agents().is_empty());
+        assert_eq!(roster.problems(), []);
+    }
+
+    #[test]
+    fn a_fresh_read_checks_the_requested_worker_tier() {
+        let (_, read) = PLAN.split_once("## Fresh read\n").unwrap();
+        let (read, _) = read.split_once("\n## ").unwrap();
+        assert!(read.contains("The brief asks for a worker tier too low for the work."));
+    }
 
     #[test]
     fn each_skill_is_at_most_24000_bytes() {
