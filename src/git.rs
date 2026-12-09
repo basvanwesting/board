@@ -2,11 +2,11 @@
 //! everywhere else), so every call gets the same clean surroundings.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -183,7 +183,7 @@ impl Git {
     }
 
     /// Starts `git <args>` in the directory and waits for it.
-    fn spawn(&self, args: &[&str], call: Call) -> Result<Output, Failure> {
+    fn spawn(&self, args: &[impl AsRef<OsStr>], call: Call) -> Result<Output, Failure> {
         #[expect(
             clippy::disallowed_methods,
             reason = "this is the one place that spawns git"
@@ -275,6 +275,65 @@ impl Git {
         self.path(&["rev-parse", "--show-toplevel"])
     }
 
+    pub(crate) fn git_dir(&self) -> Result<PathBuf, Failure> {
+        self.path(&["rev-parse", "--absolute-git-dir"])
+    }
+
+    /// Run at the checkout root. Diff untracked files individually so even
+    /// a prompt preview can include them without creating a temporary index.
+    pub(crate) fn pending_diff(&self) -> Result<Vec<u8>, Failure> {
+        let flags = [
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        let mut tracked = vec![
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "diff",
+            "--patch",
+            "--no-relative",
+            "--ignore-submodules=none",
+        ];
+        tracked.extend(flags);
+        // A worktree edit can undo what is staged. Show both layers so
+        // that review still sees the content a commit would publish.
+        let mut staged = tracked.clone();
+        staged.extend(["--cached", "HEAD", "--"]);
+        tracked.push("--");
+        let mut diff = Vec::new();
+        append_patch(&mut diff, b"Staged changes\n\n", &self.run(&staged)?);
+        append_patch(&mut diff, b"Unstaged changes\n\n", &self.run(&tracked)?);
+        let untracked = self.run(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let mut args = vec!["diff", "--no-index"];
+        args.extend(flags);
+        args.extend(["--", "/dev/null"]);
+        let mut new_files = Vec::new();
+        for path in untracked
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            // Git reports a nested repository as a directory, without listing
+            // its files as untracked in this repository.
+            if path.ends_with(b"/") {
+                continue;
+            }
+            let mut command: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            // In a no-index diff, a bare dash means stdin even after `--`.
+            let path = if path == b"-" { b"./-" } else { path };
+            command.push(OsStr::from_bytes(path));
+            let output = self.spawn(&command, Call::default())?;
+            if output.status.code() == Some(1) && !output.stdout.is_empty() {
+                new_files.extend(output.stdout);
+            } else {
+                new_files.extend(succeeded(&args, output)?);
+            }
+        }
+        append_patch(&mut diff, b"Untracked files\n\n", &new_files);
+        Ok(diff)
+    }
+
     /// The git directory of the repository the directory's work tree was
     /// added to with `git worktree add`; `None` in a work tree that is its
     /// repository's own.
@@ -286,7 +345,7 @@ impl Git {
     /// tree", and `git worktree list` gives the git directory, not the work
     /// tree, as the first one of a submodule.
     pub(crate) fn added_to(&self) -> Result<Option<PathBuf>, Failure> {
-        let own = self.path(&["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        let own = self.git_dir()?;
         let shared = self.path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         Ok((own != shared).then_some(shared))
     }
@@ -839,6 +898,14 @@ fn without_terminal(command: &mut Command) {
             }
             Ok(())
         });
+    }
+}
+
+fn append_patch(diff: &mut Vec<u8>, heading: &[u8], patch: &[u8]) {
+    if !patch.is_empty() {
+        diff.extend_from_slice(heading);
+        diff.extend_from_slice(patch);
+        diff.push(b'\n');
     }
 }
 

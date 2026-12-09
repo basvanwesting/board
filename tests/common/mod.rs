@@ -170,7 +170,11 @@ impl World {
     }
 
     /// Runs git and gives what it did, failed or not.
-    fn git_output<S: AsRef<OsStr>>(&self, dir: &Path, args: impl IntoIterator<Item = S>) -> Output {
+    pub fn git_output<S: AsRef<OsStr>>(
+        &self,
+        dir: &Path,
+        args: impl IntoIterator<Item = S>,
+    ) -> Output {
         #[expect(
             clippy::disallowed_methods,
             reason = "the harness builds repositories around the product, not through it"

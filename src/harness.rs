@@ -11,7 +11,6 @@
 //! Every call is an argument vector, never a shell line: a prompt or a
 //! model name is one argument whatever it holds.
 
-use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -26,8 +25,6 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-
-use crate::roster::OneOff;
 
 /// A harness `board` starts, by the name of its command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +82,13 @@ impl Harness {
     /// (`None`: the harness's default, no flag), with its harness-specific
     /// restrictions. Codex uses a read-only sandbox; agy gets a read-only
     /// instruction in the prompt as a net against parallel writes.
-    fn one_off(self, one_off: OneOff, model: &str, effort: Option<&str>, prompt: &str) -> Call {
+    fn one_off(
+        self,
+        model: &str,
+        effort: Option<&str>,
+        prompt: &str,
+        diff_file: Option<&Path>,
+    ) -> Call {
         let mut args: Vec<String> = Vec::new();
         let mut arg = |word: &str| args.push(word.to_owned());
         match self {
@@ -104,8 +107,6 @@ impl Harness {
             //   `git diff`, `git log` and `git show` write any file with
             //   `--output=<file>` (shown by the trial, then refused with
             //   the deny; git takes no abbreviation of it).
-            // Direct calls take the text answer. Reviews also need the
-            // tool events: a denied call can still yield a normal answer.
             Harness::Claude => {
                 for word in ["-p", "--model", model] {
                     arg(word);
@@ -133,15 +134,9 @@ impl Harness {
                     "Bash(*--output*)",
                     "--no-session-persistence",
                     "--output-format",
+                    "text",
                 ] {
                     arg(word);
-                }
-                match one_off {
-                    OneOff::Agent => arg("text"),
-                    OneOff::Review(_) => {
-                        arg("stream-json");
-                        arg("--verbose");
-                    }
                 }
             }
             // Brief 63, item 5: the sandbox refuses a write; `--ephemeral`
@@ -170,8 +165,9 @@ impl Harness {
             // read-only prompt reduces unintended parallel writes.
             // Brief 102: Agy 1.5.25 denied the headless HEAD read until
             // given this file rule. File and shell writes to .git still
-            // failed. Under Codex 0.174.0, TMPDIR did not move agentapi
-            // out of the read-only home directory, so review can fall back.
+            // failed. A large review permits the exact spill path as well:
+            // the headless Read trial denied an unlisted path, and the
+            // exact rule worked in both a clone and a linked worktree.
             // Keep the caller's prompt intact. The stream-json input
             // line needs stream-json output.
             Harness::Agy => {
@@ -190,7 +186,11 @@ impl Harness {
                     arg(effort);
                 }
                 arg("--settings");
-                arg(r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#);
+                let mut allow = vec!["read_file(.git/HEAD)".to_owned()];
+                if let Some(path) = diff_file {
+                    allow.push(format!("read_file({})", path.display()));
+                }
+                arg(&json!({"permissions": {"allow": allow}}).to_string());
             }
         }
         let stdin = match self {
@@ -210,9 +210,8 @@ impl Harness {
     ///
     /// An empty answer is a failure, including when agy reports a denial
     /// without having produced anything useful.
-    fn answer(self, output: &Output, one_off: OneOff) -> Result<Answer, Failed> {
+    fn answer(self, output: &Output) -> Result<Answer, Failed> {
         let answer = match self {
-            Harness::Claude if matches!(one_off, OneOff::Review(_)) => claude_review(output)?,
             Harness::Claude | Harness::Codex => {
                 if !output.status.success() {
                     return Err(Failed::Exit(exited(output)));
@@ -222,40 +221,25 @@ impl Harness {
                     note: None,
                 }
             }
-            Harness::Agy => {
-                let answer = agy_answer(output)?;
-                if matches!(one_off, OneOff::Review(_))
-                    && let Some(mut why) = agy_review_start_failure(&output.stdout)
-                {
-                    if let Some(note) = answer.note {
-                        why.push_str("; ");
-                        why.push_str(&note);
-                    }
-                    return Err(Failed::Exit(why));
-                }
-                answer
-            }
+            Harness::Agy => agy_answer(output)?,
         };
         if answer.text.trim().is_empty() {
             return Err(Failed::Empty);
         }
-        Ok(Answer {
-            text: answer.text.trim().to_owned(),
-            note: answer.note,
-        })
+        Ok(answer)
     }
 
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(
         self,
-        one_off: OneOff,
         program: &Path,
         cwd: &Path,
         model: &str,
         effort: Option<&str>,
         prompt: &str,
+        diff_file: Option<&Path>,
     ) -> Result<Answer, Failed> {
-        let call = self.one_off(one_off, model, effort, prompt);
+        let call = self.one_off(model, effort, prompt, diff_file);
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -283,7 +267,7 @@ impl Harness {
             child.wait_with_output()
         })
         .map_err(|source| Failed::Start(source.to_string()))?;
-        self.answer(&output, one_off)
+        self.answer(&output)
     }
 }
 
@@ -663,150 +647,6 @@ impl fmt::Display for Failed {
     }
 }
 
-fn claude_review(output: &Output) -> Result<Answer, Failed> {
-    let mut lines = output
-        .stdout
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty());
-    let result = lines
-        .next_back()
-        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|event| event["type"] == "result")
-        .ok_or_else(|| {
-            Failed::Exit(if output.status.success() {
-                "no result line in its output".to_owned()
-            } else {
-                exited(output)
-            })
-        })?;
-    let text = result["result"].as_str().unwrap_or_default();
-    if !output.status.success() || result["is_error"] != false || result["subtype"] != "success" {
-        let mut why = format!("{}: ", output.status);
-        append_one_line(
-            &mut why,
-            if text.is_empty() {
-                result["subtype"].as_str().unwrap_or("Claude review failed")
-            } else {
-                text
-            },
-        );
-        return Err(Failed::Exit(why));
-    }
-    // The final denial list records permission decisions. An executed
-    // Bash call can also return is_error, for example Git exit 128.
-    let denied = result["permission_denials"]
-        .as_array()
-        .is_some_and(|denials| !denials.is_empty());
-    if denied && !claude_read_diff(lines) {
-        return Err(Failed::Exit(
-            "tool permission denied and no successful read of the pending diff".to_owned(),
-        ));
-    }
-    Ok(Answer {
-        text: text.to_owned(),
-        note: denied
-            .then(|| "tool permission denied; successful read of the pending diff".to_owned()),
-    })
-}
-
-/// Pair the literal review command with what Claude actually received.
-/// A successful status or historical diff can also follow a denied read.
-/// Guessing the meaning of arbitrary shell commands would credit those.
-fn claude_read_diff<'a>(lines: impl Iterator<Item = &'a [u8]>) -> bool {
-    let mut calls = HashSet::new();
-    let mut saved_patches = HashSet::new();
-    for line in lines {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let Some(blocks) = event["message"]["content"].as_array() else {
-            continue;
-        };
-        for block in blocks {
-            match (event["type"].as_str(), block["type"].as_str()) {
-                (Some("assistant"), Some("tool_use"))
-                    if block["name"] == "Bash"
-                        && block["input"]["command"].as_str().map(str::trim)
-                            == Some("git diff HEAD")
-                        && let Some(id) = block["id"].as_str() =>
-                {
-                    calls.insert(id.to_owned());
-                }
-                (Some("user"), Some("tool_result")) if block["is_error"] != true => {
-                    let result = &event["tool_use_result"];
-                    let file = &result["file"];
-                    // A preview can be followed by a denial of the actual
-                    // file. Read's structured result names the path it read.
-                    if result["type"] == "text"
-                        && file["filePath"]
-                            .as_str()
-                            .is_some_and(|path| saved_patches.contains(path))
-                        && file["content"]
-                            .as_str()
-                            .is_some_and(|text| !text.is_empty())
-                    {
-                        return true;
-                    }
-                    if !block["tool_use_id"]
-                        .as_str()
-                        .is_some_and(|id| calls.contains(id))
-                    {
-                        continue;
-                    }
-                    if let Some(path) = result["persistedOutputPath"].as_str() {
-                        if result["stdout"]
-                            .as_str()
-                            .is_some_and(|text| text.starts_with("diff --git "))
-                        {
-                            saved_patches.insert(path.to_owned());
-                        }
-                    } else if block["content"]
-                        .as_str()
-                        .is_some_and(|text| text.starts_with("diff --git "))
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-/// Agy marks even a failure to launch the shell DONE. Only decline the
-/// review when its tool output identifies a failed start and no other
-/// command ran. A named agent may answer entirely from stdin.
-fn agy_review_start_failure(stdout: &[u8]) -> Option<String> {
-    let mut failure = None;
-    for line in stdout.split(|&byte| byte == b'\n') {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let step = &event["step_update"];
-        if event["event"] != "step_update"
-            || step["step_type"] != "tool"
-            || step["tool_name"] != "run_command"
-            || step["state"] != "DONE"
-        {
-            continue;
-        }
-        let output = step["tool_info"]["output"].as_str()?;
-        let mut lines = output.lines();
-        let mut status = lines.next()?;
-        if status.starts_with("Duration: ") {
-            status = lines.next()?;
-        }
-        // The tool puts the launch or exit status before the command's
-        // own output. An ordinary nonzero exit still ran the command.
-        let why = status.strip_prefix("Command failed to run: ")?;
-        let mut detail = String::from("no command ran: ");
-        append_one_line(&mut detail, why);
-        failure = Some(detail);
-    }
-    failure
-}
-
 /// agy's answer: `result.response` of the last line of its stream-json.
 fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -993,7 +833,7 @@ mod tests {
     use super::*;
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
-        harness.one_off(OneOff::Agent, "m1", effort, "p").args
+        harness.one_off("m1", effort, "p", None).args
     }
 
     #[test]
@@ -1087,9 +927,7 @@ mod tests {
     #[test]
     fn agy_one_off_allows_reading_only_head_in_its_session_rule() {
         assert_eq!(
-            Harness::Agy
-                .one_off(OneOff::Agent, "m", None, "review")
-                .args,
+            Harness::Agy.one_off("m", None, "review", None).args,
             [
                 "--input-format",
                 "stream-json",
@@ -1106,7 +944,7 @@ mod tests {
     #[test]
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
         let prompt = "two\nlines with \"quotes\" and 'these'";
-        let stdin = Harness::Agy.one_off(OneOff::Agent, "m", None, prompt).stdin;
+        let stdin = Harness::Agy.one_off("m", None, prompt, None).stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);
         let line: Value = serde_json::from_str(&text).unwrap();

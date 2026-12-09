@@ -22,6 +22,7 @@ use crate::ops::{
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
+use crate::review;
 use crate::roster::{self, OneOff, Pick, Roster, Tier};
 use crate::run::AssignWorker;
 use crate::sync::{self, Fetched, Note};
@@ -233,32 +234,52 @@ impl Board {
     pub fn review(
         &self,
         id: BriefId,
-        prompt: &str,
+        note: Option<&str>,
+        preview: bool,
         path: Option<&OsStr>,
         notes: &dyn Fn(String),
     ) -> Result<String, Error> {
         let command = OneOff::Review(id);
         let refused = |why: String| Error::Refused(format!("{command}: {why}"));
-        let name = self
-            .brief(id, &command.to_string())?
-            .brief
-            .agent()
-            .ok_or_else(|| {
+        let checkout = review::Checkout::open(&self.cwd, id)?;
+        let brief = self.brief(id, &command.to_string());
+        if preview {
+            return Ok(checkout.prompt(id, &brief?.brief, note, true)?.text);
+        }
+        let prepared = (|| {
+            let brief = brief?.brief;
+            let name = brief.agent().ok_or_else(|| {
                 refused(
                     "its header has no `agent:`; use `board agent` to choose a reviewer".to_owned(),
                 )
             })?;
-        // A claim can promote the worker above the brief's requested tier.
-        // Look up that worker in today's roster so the claim only needs its name.
-        let roster = self.roster()?;
-        let builder = roster
-            .named(&name)
-            .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
-        let pick = Pick::Tier {
-            tier: builder.tier,
-            not_supplier: Some(builder.supplier.clone()),
+            // A claim can promote the worker above the brief's requested tier.
+            // Look up that worker in today's roster so the claim only needs its name.
+            let roster = self.roster()?;
+            let builder = roster
+                .named(&name)
+                .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
+            let pick = Pick::Tier {
+                tier: builder.tier,
+                not_supplier: Some(builder.supplier.clone()),
+            };
+            Ok((roster, pick, checkout.prompt(id, &brief, note, false)?))
+        })();
+        let (roster, pick, mut prompt) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = checkout.clear_stale();
+                return Err(error);
+            }
         };
-        roster.ask(command, &pick, prompt, &self.cwd, path, notes)
+        let answer = roster.review(id, &pick, &mut prompt, &checkout.root, path, notes);
+        if !matches!(answer, Err(Error::HarnessState(_))) {
+            let cleanup = prompt.clean_up();
+            if answer.is_ok() {
+                cleanup?;
+            }
+        }
+        answer
     }
 
     /// The findings of this project, then the roster's, which is every

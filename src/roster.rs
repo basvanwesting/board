@@ -27,6 +27,7 @@ use crate::harness::{Failed, Harness, Unavailable, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
+use crate::review;
 
 /// The roster's path, relative to the board-data root.
 pub const FILE: &str = "agents.md";
@@ -379,10 +380,52 @@ impl Roster {
         path: Option<&OsStr>,
         notes: &dyn Fn(String),
     ) -> Result<String, Error> {
+        self.ask_with(command, pick, Input::Plain(prompt), cwd, path, notes)
+    }
+
+    pub(crate) fn review(
+        &self,
+        id: BriefId,
+        pick: &Pick,
+        prompt: &mut review::Prompt<'_>,
+        cwd: &Path,
+        path: Option<&OsStr>,
+        notes: &dyn Fn(String),
+    ) -> Result<String, Error> {
+        self.ask_with(
+            OneOff::Review(id),
+            pick,
+            Input::Review(prompt),
+            cwd,
+            path,
+            notes,
+        )
+    }
+
+    fn ask_with(
+        &self,
+        command: OneOff,
+        pick: &Pick,
+        mut input: Input<'_, '_>,
+        cwd: &Path,
+        path: Option<&OsStr>,
+        notes: &dyn Fn(String),
+    ) -> Result<String, Error> {
         let mut failures = Vec::new();
         let mut blocked = false;
         let mut attempted = false;
         for Try { agent, fallback } in self.order(command, pick, &mut random_words())? {
+            let diff_file = input.diff_file();
+            // Claude's restricted Read refuses paths outside the launch
+            // directory. In a linked worktree the spill lives outside it.
+            if agent.harness == Harness::Claude
+                && diff_file.is_some_and(|file| !file.starts_with(cwd))
+            {
+                let why = "the diff file is outside the checkout and Claude's restricted Read cannot open it";
+                notes(format!("note: {} passed over: {why}", agent.name));
+                failures.push(format!("{}: {why}", agent.name));
+                continue;
+            }
             let program = match agent.launchable(path, notes) {
                 Ok(program) => program,
                 Err(why) => {
@@ -396,19 +439,30 @@ impl Roster {
                     continue;
                 }
             };
+            if !attempted && let Input::Review(prompt) = &mut input {
+                prompt.prepare()?;
+            }
             attempted = true;
-            match agent.harness.ask(
-                command,
-                &program,
-                cwd,
-                &agent.model,
-                agent.effort.as_deref(),
-                prompt,
-            ) {
-                Ok(answer) => {
+            match agent
+                .harness
+                .ask(
+                    &program,
+                    cwd,
+                    &agent.model,
+                    agent.effort.as_deref(),
+                    input.text(),
+                    input.diff_file(),
+                )
+                .and_then(|answer| {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));
                     }
+                    input
+                        .verify(&answer.text)
+                        .map(str::to_owned)
+                        .ok_or_else(|| Failed::Exit("did not read the diff file".to_owned()))
+                }) {
+                Ok(text) => {
                     notes(match (fallback, command) {
                         (true, OneOff::Agent) => format!(
                             "answered by {}, of {}: the supplier --not-supplier names, \
@@ -422,7 +476,7 @@ impl Roster {
                         ),
                         (false, _) => format!("answered by {}", agent.name),
                     });
-                    return Ok(answer.text);
+                    return Ok(text);
                 }
                 Err(failed) => {
                     notes(format!("note: {} failed: {failed}", agent.name));
@@ -437,6 +491,34 @@ impl Roster {
             "{command}: no agent answered ({})",
             failures.join("; ")
         )))
+    }
+}
+
+enum Input<'a, 'checkout> {
+    Plain(&'a str),
+    Review(&'a mut review::Prompt<'checkout>),
+}
+
+impl Input<'_, '_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Review(prompt) => &prompt.text,
+        }
+    }
+
+    fn diff_file(&self) -> Option<&Path> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Review(prompt) => prompt.diff_file(),
+        }
+    }
+
+    fn verify<'a>(&self, answer: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Plain(_) => Some(answer.trim()),
+            Self::Review(prompt) => prompt.verify(answer),
+        }
     }
 }
 

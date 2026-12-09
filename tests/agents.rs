@@ -13,6 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Duration;
 use std::{env, fs};
 
 use common::{Machine, Ran, World};
@@ -33,15 +34,11 @@ const ANSWER: Fake = Fake {
     code: 0,
 };
 
-const CLAUDE_REVIEW: Fake = Fake {
-    stdout: r#"{"type":"result","subtype":"success","is_error":false,"result":"Looks right.","permission_denials":[]}"#,
-    code: 0,
-};
-
 #[test]
 fn one_offs_refuse_unwritable_harnesses_before_launch() {
     let world = World::new();
     let a = world.a();
+    fs::write(a.proj().join("pending"), "patch content\n").unwrap();
     let bin = bin(&world);
     let claude = a.home().join(".claude");
     let codex = a.home().join(".codex");
@@ -49,6 +46,9 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
     world.unwritable_dir(&claude);
     world.unwritable_dir(&codex);
     world.unwritable_dir(&gemini);
+    // An unremovable stale entry must not hide the harness-state exit code.
+    let stale = a.proj().join(".git/board-review-8.diff");
+    fs::create_dir(&stale).unwrap();
     a.write(
         "agents.md",
         "claude-fast claude m - fast anthropic review,agent\n\
@@ -57,9 +57,9 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
-    fake(&bin, "claude", &CLAUDE_REVIEW);
+    fake(&bin, "claude", &ANSWER);
     fake(&bin, "codex", &ANSWER);
     fake(&bin, "agy", &ANSWER);
 
@@ -93,6 +93,8 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
         assert_eq!(stderr.matches("is not writable here").count(), 1);
         assert_eq!(args(&bin, "claude"), None);
     }
+    assert!(stale.is_dir());
+    fs::remove_dir(&stale).unwrap();
 
     // Codex's first launch gets a writable parent while Claude stays blocked.
     fs::remove_file(&codex).unwrap();
@@ -178,9 +180,9 @@ fn bin(world: &World) -> PathBuf {
 /// the fakes' directory.
 fn fake(bin: &Path, name: &str, fake: &Fake) {
     let file = bin.join(name);
-    fs::write(
+    executable(
         &file,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              printf '%s\\0' \"$@\" > \"$0.args\"\n\
              /bin/cat > \"$0.stdin\"\n\
@@ -191,9 +193,12 @@ fn fake(bin: &Path, name: &str, fake: &Fake) {
             quoted(fake.stdout),
             fake.code
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+}
+
+fn executable(file: &Path, script: &str) {
+    fs::write(file, script).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// The arguments a fake was called with, or `None` when it was not.
@@ -216,16 +221,28 @@ fn stdin(bin: &Path, name: &str) -> String {
 /// `board <args>` on `machine` in `cwd`, with only `bin` on the `PATH` and
 /// `input` on stdin.
 fn board(machine: &Machine, bin: &Path, cwd: &Path, args: &[&str], input: &str) -> Ran {
-    let mut child = machine
-        .command()
+    run_board(&mut board_command(machine, bin, cwd, args), input)
+}
+
+fn board_command(
+    machine: &Machine,
+    bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> std::process::Command {
+    let mut command = machine.command();
+    command
         .env("PATH", bin)
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run board");
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_board(command: &mut std::process::Command, input: &str) -> Ran {
+    let mut child = command.spawn().expect("run board");
     // A refused command may exit before it reads: its answer is judged
     // from its output, not from this write.
     let _ = child
@@ -243,6 +260,14 @@ fn board(machine: &Machine, bin: &Path, cwd: &Path, args: &[&str], input: &str) 
         stdout,
         stderr: String::from_utf8(stderr).unwrap(),
     }
+}
+
+fn review_fixture(a: &Machine, builder: &str) {
+    a.write(
+        "proj/briefs/1-build.md",
+        format!("id: 1\nstatus: started\nagent: {builder}\n\n# Build\n\n## Task\nBuild it.\n"),
+    );
+    fs::write(a.proj().join("pending"), "patch content\n").unwrap();
 }
 
 fn ask(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
@@ -477,6 +502,7 @@ claude-fast claude haiku - fast anthropic work,review,agent
 fn review_uses_the_builders_roster_tier_and_supplier() {
     let world = World::new();
     let a = world.a();
+    fs::write(a.proj().join("pending"), "patch content\n").unwrap();
     let bin = bin(&world);
     a.write(
         "agents.md",
@@ -496,10 +522,10 @@ codex-fast codex gpt-mini - fast openai work,review,agent
         },
     );
     fake(&bin, "codex", &ANSWER);
-    fake(&bin, "claude", &CLAUDE_REVIEW);
+    fake(&bin, "claude", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nworker: fast\nplanner: claude-std\nagent: codex-std\n\n# Build\n",
+        "id: 1\nstatus: started\nworker: fast\nplanner: claude-std\nagent: codex-std\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let cwd = a.proj().join("subdir");
     fs::create_dir(&cwd).unwrap();
@@ -514,16 +540,16 @@ codex-fast codex gpt-mini - fast openai work,review,agent
     );
     assert_eq!(args(&bin, "agy"), None);
     assert_eq!(args(&bin, "codex"), None);
-    assert_eq!(stdin(&bin, "claude"), PROMPT);
+    assert!(stdin(&bin, "claude").contains("Build it."));
     assert_eq!(
         fs::read_to_string(bin.join("claude.cwd")).unwrap(),
-        format!("{}\n", cwd.display())
+        format!("{}\n", a.proj().display())
     );
     fs::remove_file(bin.join("claude.args")).unwrap();
 
     a.write(
         "proj/briefs/2-build.md",
-        "id: 2\nstatus: reported\nworker: fast\nagent: agy-fast\n\n# Build\n",
+        "id: 2\nstatus: reported\nworker: fast\nagent: agy-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let second = board(&a, &bin, &cwd, &["review", "2"], PROMPT);
     assert_eq!(
@@ -540,229 +566,355 @@ codex-fast codex gpt-mini - fast openai work,review,agent
     );
     assert_eq!(args(&bin, "agy"), None);
     assert_eq!(args(&bin, "claude"), None);
-    assert_eq!(stdin(&bin, "codex"), PROMPT);
+    assert_eq!(stdin(&bin, "codex"), stdin(&bin, "claude"));
     assert!(!a.data().join(".git/board.lock").exists());
 }
 
 #[test]
-fn claude_review_pairs_a_diff_result_with_its_call_after_denial() {
+fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
+    let cwd = a.proj();
     a.write(
         "agents.md",
-        ROSTER.replace("low fast openai", "low standard openai"),
+        "codex-fast codex m - fast openai work,review\n",
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: agy-fast\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\n  task marker  \n\n\
+         ## Design\nprivate design marker\n\n## Amendments\n  amendment marker  \n\n\
+         ## Worker protocol\nprivate protocol marker\n\n## Report\nprivate report marker\n",
     );
     fake(&bin, "codex", &ANSWER);
-    // Same answer throughout. Only the tool events distinguish these turns.
-    let events: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/claude-review-events.json")).unwrap();
-    let cases: &[(&[&str], bool, &str)] = &[
-        (&[], true, "codex-fast"),
-        (&["diff_call", "diff_result"], true, "claude-fast"),
-        (&["diff_call", "preview_result"], true, "codex-fast"),
-        (
-            &["diff_call", "preview_result", "read_saved"],
-            true,
-            "claude-fast",
-        ),
-        (&["read_saved"], true, "codex-fast"),
-        (&["status_call", "status_result"], true, "codex-fast"),
-        (&["diff_call", "unborn_result"], true, "codex-fast"),
-        (
-            &["diff_call", "status_call", "status_result"],
-            true,
-            "codex-fast",
-        ),
-        (&["status_call", "diff_result"], true, "codex-fast"),
-        (&["diff_call", "unborn_result"], false, "claude-fast"),
-    ];
-    for &(steps, denied, reviewer) in cases {
-        let mut lines = Vec::new();
-        let mut answer = events["answer"].clone();
-        if denied {
-            lines.extend(["denial_call", "denial_result"].map(|key| events[key].to_string()));
-        } else {
-            answer["permission_denials"] = serde_json::json!([]);
-        }
-        lines.extend(steps.iter().map(|key| events[key].to_string()));
-        lines.push(answer.to_string());
-        let stream = lines.join("\n");
-        fake(
-            &bin,
-            "claude",
-            &Fake {
-                stdout: &stream,
-                code: 0,
-            },
-        );
-        let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
-        assert_eq!(
-            (ran.code, ran.stdout.as_slice()),
-            (0, ANSWER.stdout.as_bytes())
-        );
-        let note = if reviewer == "codex-fast" {
-            "board: note: claude-fast failed: tool permission denied and no successful read of the pending diff\n"
-        } else if denied {
-            "board: note: claude-fast: tool permission denied; successful read of the pending diff\n"
-        } else {
-            ""
-        };
-        assert_eq!(
-            ran.stderr,
-            format!("{note}board: answered by {reviewer}\n"),
-            "{steps:?}"
-        );
-        assert!(args(&bin, "claude").unwrap().ends_with(&[
-            "--output-format".into(),
-            "stream-json".into(),
-            "--verbose".into()
-        ]));
-        if steps.is_empty() {
-            // Replay these exact bytes. Direct calls still request text and
-            // return their stdout verbatim, even when it happens to be JSON.
-            let direct = ask(&a, &bin, &["claude-fast"]);
-            assert_eq!(direct.code, 0);
-            assert_eq!(direct.stderr, "board: answered by claude-fast\n");
-            assert_eq!(direct.stdout, format!("{stream}\n").as_bytes());
-        }
-    }
-    fake(
+    fs::write(cwd.join("new"), "new file marker\n").unwrap();
+    let preview = board(
+        &a,
         &bin,
-        "claude",
-        &Fake {
-            stdout: r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
-            code: 0,
-        },
+        &cwd,
+        &["review", "1", "--prompt", "--note"],
+        PROMPT,
     );
-    let failed = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
+    assert_eq!(preview.code, 0, "{}", preview.stderr);
+    assert_eq!(args(&bin, "codex"), None);
+    let ran = board(&a, &bin, &cwd, &["review", "1", "--note"], PROMPT);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let prompt = stdin(&bin, "codex");
+    assert_eq!(preview.stdout, prompt.as_bytes());
+    let ordered = [
+        "Judge the diff against the Task and any Amendments.",
+        "Edit nothing and run nothing that writes.",
+        "Read only inside this checkout",
+        "Report concrete failures or costs, no taste.",
+        "check each claim against the diff.",
+        "## Task\n  task marker  \n",
+        "These later answers and decisions also apply to the build.",
+        "## Amendments\n  amendment marker  \n",
+        "Builder's note",
+        PROMPT,
+        "diff --git a/new b/new",
+        "+new file marker\n",
+    ];
+    let mut remaining = prompt.as_str();
+    for wanted in ordered {
+        remaining = remaining
+            .split_once(wanted)
+            .unwrap_or_else(|| panic!("missing or out of order: {wanted:?} in {prompt}"))
+            .1;
+    }
+    assert!(!prompt.contains("private "));
+    assert_eq!(board(&a, &bin, &cwd, &["review", "1"], PROMPT).code, 0);
+    assert!(!stdin(&bin, "codex").contains(PROMPT));
     assert!(
-        failed
-            .stderr
-            .contains("error_max_turns\nboard: answered by codex-fast\n")
+        board(&a, &bin, &cwd, &["review", "1", "--note"], " \n")
+            .failed(2)
+            .contains("no text on stdin")
     );
+
+    review_fixture(&a, "codex-fast");
+    assert_eq!(board(&a, &bin, &cwd, &["review", "1"], "").code, 0);
+    let prompt = stdin(&bin, "codex");
+    assert!(!prompt.contains("## Amendments"));
+    assert!(!prompt.contains("Builder's note"));
 }
 
 #[test]
-fn agy_command_start_failures_only_disqualify_reviews_where_no_command_ran() {
+fn review_without_note_answers_with_stdin_still_open() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
     a.write(
         "agents.md",
-        "codex-fast codex m - fast openai work,review,agent\nagy-fast agy m - fast google work,review,agent\nclaude-fast claude m - standard anthropic work,review,agent\n",
+        "codex-fast codex m - fast openai work,review\n",
     );
-    a.write(
-        "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
-    );
-    fake(&bin, "claude", &CLAUDE_REVIEW);
+    review_fixture(&a, "codex-fast");
+    fake(&bin, "codex", &ANSWER);
+    let mut child = board_command(&a, &bin, &a.proj(), &["review", "1"])
+        .spawn()
+        .unwrap();
+    let open = child.stdin.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        send.send(child.wait_with_output()).unwrap();
+    });
+    let result = receive.recv_timeout(Duration::from_secs(3));
+    drop(open);
+    waiter.join().unwrap();
+    let output = result.expect("review waited for EOF").unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, ANSWER.stdout.as_bytes());
+}
 
-    // Terminal tool and result events from the trial, with neutral paths and marker.
-    let events: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/agy-review-events.json")).unwrap();
-    let review = ["review", "1"];
-    let agent = ["agent", "agy-fast"];
-    let cases: &[(_, &[&str], _, _)] = &[
-        (review, &["failed_start"], "failure_response", true),
-        (review, &["failed_start"], "plain_response", true),
-        (
-            review,
-            &["failed_start", "exit_zero"],
-            "plain_response",
-            false,
-        ),
-        (review, &["exit_one"], "plain_response", false),
-        (
-            review,
-            &["exit_one", "failed_start"],
-            "plain_response",
-            false,
-        ),
-        (review, &[], "plain_response", false),
-        (agent, &["failed_start"], "failure_response", false),
-    ];
-    for &(command, steps, result, fallback) in cases {
-        let output = steps
-            .iter()
-            .copied()
-            .chain([result])
-            .map(|key| events[key].to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+#[test]
+fn review_collects_pending_changes_without_touching_the_index() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let cwd = a.proj();
+    let index = cwd.join(".git/index");
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai work,review\n",
+    );
+    review_fixture(&a, "codex-fast");
+    for path in ["staged", "unstaged", "restored"] {
+        fs::write(cwd.join(path), "old\n").unwrap();
+    }
+    fs::write(cwd.join(".gitignore"), "ignored\n").unwrap();
+    a.git(
+        &cwd,
+        ["add", ".gitignore", "staged", "unstaged", "restored"],
+    );
+    a.git(&cwd, ["commit", "-qm", "base"]);
+    fs::write(cwd.join("staged"), "staged marker\n").unwrap();
+    fs::write(cwd.join("restored"), "staged then reverted marker\n").unwrap();
+    a.git(&cwd, ["add", "staged", "restored"]);
+    fs::write(cwd.join("restored"), "old\n").unwrap();
+    fs::write(cwd.join("unstaged"), "unstaged marker\n").unwrap();
+    fs::write(cwd.join("-"), "dash marker\n").unwrap();
+    fs::write(cwd.join("binary"), b"\0binary marker").unwrap();
+    fs::write(cwd.join("ignored"), "ignored marker\n").unwrap();
+    fake(&bin, "codex", &ANSWER);
+    let status = || world.git_output(&cwd, ["status", "--porcelain"]).stdout;
+    let before = status();
+    let index_before = fs::read(&index).unwrap();
+    let ran = board(&a, &bin, &cwd, &["review", "1"], "");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let prompt = stdin(&bin, "codex");
+    for patch in [
+        "+staged marker",
+        "+staged then reverted marker",
+        "-staged then reverted marker",
+        "+unstaged marker",
+        "+patch content",
+        "+dash marker",
+        "Binary files /dev/null and b/binary differ",
+    ] {
+        assert!(prompt.contains(patch), "missing {patch:?} in {prompt}");
+    }
+    assert!(!prompt.contains("ignored"));
+    assert_eq!(fs::read(&index).unwrap(), index_before);
+    assert_eq!(status(), before);
+}
+
+#[test]
+fn review_refuses_an_empty_diff_without_starting_a_reviewer() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    review_fixture(&a, "codex-fast");
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai work,review\n",
+    );
+    fs::remove_file(a.proj().join("pending")).unwrap();
+    fake(&bin, "codex", &ANSWER);
+    for command in [&["review", "1"][..], &["review", "1", "--prompt"]] {
+        assert!(
+            board(&a, &bin, &a.proj(), command, "")
+                .failed(1)
+                .contains("no pending diff against HEAD")
+        );
+    }
+    assert_eq!(args(&bin, "codex"), None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    review_fixture(&a, "codex-fast");
+    a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
+    let clone = a.proj();
+    let linked = world.dir().join("linked");
+    a.git(
+        &clone,
+        [
+            Path::new("worktree"),
+            Path::new("add"),
+            Path::new("-qb"),
+            Path::new("linked"),
+            &linked,
+        ],
+    );
+    fs::copy(clone.join("pending"), linked.join("pending")).unwrap();
+    for (cwd, dir) in [
+        (&clone, clone.join(".git")),
+        (&linked, clone.join(".git/worktrees/linked")),
+    ] {
+        let spill = dir.join("board-review-1.diff");
+        let stale = dir.join("board-review-9.diff");
+        let run = |args| {
+            run_board(
+                board_command(&a, &bin, cwd, args).env("BOARD_TEST_REVIEW_INLINE_BYTES", "1"),
+                "",
+            )
+        };
+        fs::write(&stale, "stale diff").unwrap();
+        let preview = run(&["review", "1", "--prompt"]);
+        assert_eq!(preview.code, 0, "{}", preview.stderr);
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("+patch content"));
+        assert!(stale.exists());
+        assert!(!spill.exists());
+        assert_eq!(args(&bin, "codex"), None);
+
+        fake(&bin, "claude", &ANSWER);
+        executable(
+            &bin.join("codex"),
+            &format!(
+                "#!/bin/sh\n\
+             /bin/cat > \"$0.stdin\"\n\
+             printf 'called' > \"$0.args\"\n\
+             /bin/grep -Fq -- {} \"$0.stdin\" || exit 91\n\
+             /bin/grep -Fq -- '+patch content' {} || exit 92\n\
+             printf '\\n  '; /bin/tail -n 1 {}\n\
+             printf 'Looks right.\\n'\n",
+                quoted(&format!("Read the entire diff file at {}", spill.display())),
+                quoted(spill.to_str().unwrap()),
+                quoted(spill.to_str().unwrap()),
+            ),
+        );
+        let ran = run(&["review", "1"]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
+        if cwd == &clone {
+            assert!(
+                ran.stderr
+                    .contains("claude-fast failed: did not read the diff file")
+            );
+        } else {
+            assert!(
+                ran.stderr
+                    .contains("claude-fast passed over: the diff file is outside the checkout")
+            );
+            assert_eq!(args(&bin, "claude"), None);
+        }
+        assert!(ran.stderr.contains("answered by codex-fast"));
+        assert!(!spill.exists());
+        assert!(!stale.exists());
+
+        fake(&bin, "codex", &ANSWER);
+        assert!(
+            run(&["review", "1"])
+                .failed(4)
+                .contains("codex-fast failed: did not read the diff file")
+        );
+        assert!(!spill.exists());
+
+        a.write(
+            "agents.md",
+            "codex-fast codex m - fast openai work\nagy-fast agy m - fast google review\n",
+        );
+        let denied = agy_lines(
+            r#"{"status":"SUCCESS","response":"Partial reply","denied_actions":[{"action":"read_file"}]}"#,
+        );
         fake(
             &bin,
             "agy",
             &Fake {
-                stdout: &output,
+                stdout: &denied,
                 code: 0,
             },
         );
-        let ran = board(&a, &bin, &a.proj(), &command, PROMPT);
-        let (stderr, answer) = if fallback {
-            (
-                "board: note: agy-fast failed: no command ran: failed to build host shell injection: failed to write agentapi script: open /home/user/.gemini/antigravity-cli/bin/agentapi: read-only file system.\nboard: answered by claude-fast\n",
-                ANSWER.stdout,
-            )
-        } else {
-            (
-                "board: answered by agy-fast\n",
-                events[result]["result"]["response"].as_str().unwrap(),
-            )
-        };
-        assert_eq!(ran.stderr, stderr, "{command:?} {steps:?} {result}");
-        assert_eq!((ran.code, ran.stdout.as_slice()), (0, answer.as_bytes()));
+        let stderr = run(&["review", "1"]).failed(4);
+        assert!(stderr.contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]"));
+        assert!(stderr.contains("agy-fast failed: did not read the diff file"));
+        assert!(!spill.exists());
+        a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
+
+        fs::write(&spill, "stale diff").unwrap();
+        fs::remove_file(cwd.join("pending")).unwrap();
+        assert!(run(&["review", "1"]).failed(1).contains("no pending diff"));
+        assert!(!spill.exists());
+        for name in ["claude", "codex"] {
+            let _ = fs::remove_file(bin.join(format!("{name}.args")));
+        }
     }
 }
 
 #[test]
-fn agy_review_keeps_the_denial_note_after_a_timed_launch_failure() {
+fn claude_review_is_credited_even_when_a_tool_permission_was_denied() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    a.write("agents.md", ROSTER);
+    review_fixture(&a, "codex-fast");
     a.write(
-        "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n",
+        "agents.md",
+        "claude-fast claude m - fast anthropic review\ncodex-fast codex m - fast openai work\n",
     );
-    let mut events: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/agy-review-events.json")).unwrap();
-    let output = &mut events["failed_start"]["step_update"]["tool_info"]["output"];
-    *output = format!("Duration: 2s\n{}", output.as_str().unwrap()).into();
-    events["failure_response"]["result"]["denied_actions"] =
-        serde_json::json!([{"action":"read_file"}]);
-    let stream = format!("{}\n{}", events["failed_start"], events["failure_response"]);
+    // A Claude turn with denials still emits the answer in text mode.
+    executable(
+        &bin.join("claude"),
+        r##"#!/bin/sh
+for arg; do
+    if [ "$arg" = stream-json ]; then
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Looks right.","permission_denials":[{}]}'
+        exit 0
+    fi
+done
+printf 'Looks right.\n'
+"##,
+    );
+    let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
+    assert_eq!(ran.stderr, "board: answered by claude-fast\n");
+    assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
+}
+
+#[test]
+fn agy_review_is_credited_when_no_command_ran_and_it_answered() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    review_fixture(&a, "codex-fast");
+    a.write(
+        "agents.md",
+        "agy-fast agy m - fast google review\ncodex-fast codex m - fast openai work\n",
+    );
+    let stream = concat!(
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"Duration: 2s\nCommand failed to run: read-only file system."}}}"#,
+        "\n",
+        r#"{"event":"result","result":{"status":"SUCCESS","response":"Looks right.\n"}}"#,
+    );
     fake(
         &bin,
         "agy",
         &Fake {
-            stdout: &stream,
+            stdout: stream,
             code: 0,
         },
     );
-    fake(&bin, "claude", &CLAUDE_REVIEW);
-    let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
-    assert_eq!(ran.code, 0);
-    let note = ran
-        .stderr
-        .lines()
-        .find(|line| line.starts_with("board: note: agy-fast failed: no command ran:"))
-        .unwrap();
-    assert!(
-        note.contains("read-only file system.; denied actions: [{\"action\":\"read_file\"}]"),
-        "{note}"
-    );
-    assert!(ran.stderr.contains("board: answered by claude-fast"));
+    let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
+    assert_eq!(ran.stderr, "board: answered by agy-fast\n");
+    assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
 }
 
 #[test]
 fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
     let world = World::new();
     let a = world.a();
+    fs::write(a.proj().join("pending"), "patch content\n").unwrap();
     let bin = bin(&world);
     a.write(
         "agents.md",
@@ -770,7 +922,7 @@ fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let failure = Fake {
         stdout: "",
@@ -808,11 +960,11 @@ fn review_refuses_a_brief_without_a_builder_in_the_roster() {
     fake(&bin, "codex", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\n\n# Build\n",
+        "id: 1\nstatus: started\n\n# Build\n\n## Task\nBuild it.\n",
     );
     a.write(
         "proj/briefs/2-build.md",
-        "id: 2\nstatus: started\nagent: gone\n\n# Build\n",
+        "id: 2\nstatus: started\nagent: gone\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let review = |id| board(&a, &bin, &a.proj(), &["review", id], PROMPT);
     assert_eq!(
@@ -986,7 +1138,7 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
     fake(&bin, "codex", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let review = || board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     let file = a.data().join("agents.md");
@@ -1037,7 +1189,7 @@ fn malformed_roles_refuse_every_selection_and_are_reported_by_lint() {
     fake(&bin, "codex", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     for (roles, diagnostic) in [
         ("", "6 words where an agent has seven"),
@@ -1084,16 +1236,17 @@ fn an_explicit_name_can_ask_an_entry_without_the_agent_role() {
 fn review_skips_entries_without_the_review_role_even_as_fallback() {
     let world = World::new();
     let a = world.a();
+    fs::write(a.proj().join("pending"), "patch content\n").unwrap();
     let bin = bin(&world);
     fake(&bin, "codex", &ANSWER);
-    fake(&bin, "claude", &CLAUDE_REVIEW);
+    fake(&bin, "claude", &ANSWER);
     a.write(
         "agents.md",
         "builder codex m - fast openai work\nother claude m - fast anthropic agent\n",
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: builder\n\n# Build\n",
+        "id: 1\nstatus: started\nagent: builder\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     assert!(ran.failed(1).contains("no eligible agent"));

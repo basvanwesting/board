@@ -249,12 +249,17 @@ enum Command {
         #[arg(long, requires = "tier", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
     },
-    /// Ask for a brief's review in this directory, at the builder's tier
-    /// or above, with other suppliers first. Stdin is the prompt, stdout
-    /// the answer alone, stderr the notes. Writes nothing on the board
+    /// Ask for a brief's review of this checkout's pending diff, at the
+    /// builder's tier or above, with other suppliers first
     Review {
         /// The brief's number, like 128
         id: BriefId,
+        /// Read a builder's note from stdin
+        #[arg(long)]
+        note: bool,
+        /// Print the review prompt with the diff inline, without starting a reviewer
+        #[arg(long)]
+        prompt: bool,
     },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
@@ -554,7 +559,11 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             };
             Run::Agent(pick, stdin_prompt("agent")?)
         }
-        Some(Command::Review { id }) => Run::Review(id, stdin_prompt("review")?),
+        Some(Command::Review { id, note, prompt }) => Run::Review(
+            id,
+            note.then(|| stdin_prompt("review --note")).transpose()?,
+            prompt,
+        ),
     };
     // A note is written as it comes, before the command goes on: `waiting
     // for lock` has to show while the command waits.
@@ -607,8 +616,15 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
-        Run::Review(id, prompt) => {
-            line(board.review(id, &prompt, path.as_deref(), &|note| complain(&note))?)
+        Run::Review(id, note, preview) => {
+            let result = board.review(id, note.as_deref(), preview, path.as_deref(), &|note| {
+                complain(&note)
+            })?;
+            if preview {
+                Ok((result.into_bytes(), Exit::Ok))
+            } else {
+                line(result)
+            }
         }
         Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
         Run::Queue(id, after, first, worker, planning) => line(board.queue(
@@ -821,7 +837,7 @@ enum Run {
     Migrate,
     Agents,
     Agent(Pick, String),
-    Review(BriefId, String),
+    Review(BriefId, Option<String>, bool),
 }
 
 /// `retitle`: what the command line alone rules out is a usage error, before
@@ -1578,6 +1594,12 @@ mod docs {
                         "{kind:?} {restart} {harness:?}: {wrong:?}"
                     );
                     assert!(names(&prompt, REVIEW), "{prompt}");
+                    assert!(names(&prompt, "board review 128 --note"), "{prompt}");
+                    assert!(names(&prompt, "board review 128 --prompt"), "{prompt}");
+                    assert!(
+                        names(&prompt, "board review 128 --prompt --note"),
+                        "{prompt}"
+                    );
                     assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
                     assert!(prompt.contains(WAIT), "{prompt}");
                     assert!(
@@ -1625,7 +1647,7 @@ mod docs {
             ("board show 128", "board shwo 128"),
             (REVIEW, "board reivew 128"),
         ] {
-            assert_eq!(failing_code(&prompt.replace(command, typo)), [typo]);
+            assert_eq!(failing_code(&prompt.replacen(command, typo, 1)), [typo]);
         }
     }
 

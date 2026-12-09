@@ -129,13 +129,13 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          never its value; do not repeat or copy the value elsewhere. A key can be rotated; an \
          unreported leak is the real damage. Reporting it is the right resolution: do not hide \
          it, silently clean it up or omit it from the report or block.\n\
-         - Mark new files with `git add -N`. Run `board review {id}` here, even for trivial \
-         edits, with only verbatim Task and instructions: judge `git diff HEAD`, edit nothing, \
-         report concrete failures/costs. It tries other suppliers at your tier or above first. \
-         Add findings/resolutions for round two or draft commit message for claim check. Name \
-         the reviewer in commit and report. If your supplier answered, include stderr for \
-         agents skipped or failed. If none answered or started, give a fresh harness subagent \
-         the same input and report why.\n\
+         - Run `board review {id}` here, even for trivial edits. It tries other suppliers at \
+         your tier or above first. For round two or a commit message claim check, run \
+         `board review {id} --note` with findings and resolutions or the draft commit message \
+         on stdin. Name the reviewer in commit and report. If your supplier answered, include \
+         stderr for agents skipped or failed. If none answered or started, give a fresh harness \
+         subagent the output of `board review {id} --prompt` or \
+         `board review {id} --prompt --note` and report why.\n\
          - Wait for your own subagents before you report (some harnesses kill them on exit).\n\
          - Commit when green without asking; every commit carries trailer `Brief: {id}`. Never \
          commit red. If a test also fails at `base:`, you found its cause and the fix is small \
@@ -403,7 +403,7 @@ fn file_stamp() -> Result<String, Error> {
 
 /// A new run id, as `uuidgen` makes one (version 4): the form claude's
 /// `--session-id` takes. From `/dev/urandom`, on Linux and macOS alike.
-fn run_id() -> Result<String, Error> {
+pub(crate) fn run_id() -> Result<String, Error> {
     let source = Path::new("/dev/urandom");
     let mut bytes = [0u8; 16];
     File::open(source)
