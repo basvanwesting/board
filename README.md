@@ -137,7 +137,30 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 ## Agents
 
-A planner hands a review, a fresh read or an exploration to another model with `board agent <name>`: stdin is the prompt, stdout the answer alone, from a run of another harness (Claude Code `claude`, Codex `codex`, Antigravity `agy`) in the directory it is called from. Whether it can write depends on the harness; agy gets a read-only instruction before the prompt as a net against parallel writes. See SPEC.md, Commands. Who answers comes from the roster, `agents.md` at the root of the board-data clone, one file for every project, one agent per line:
+A full brief has two stages. A planner writes the brief and a fresh reader checks it, then a worker builds it and a reviewer checks the build. A light brief starts at the work stage. Each check tries other suppliers first, then the writer's supplier if nobody else answers. If the roster yields no answer, the caller uses a fresh subagent in its own harness. The planner and worker record who answered in the brief's header.
+
+Board coordinates the claim, agent selection, review prompt and diff. The harness supplies the judgment and enforces its own permissions. The owner sets which roles each roster entry may take, and Board checks whether the harness can start in the calling shell.
+
+### Roles
+
+- **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft requires a planner name from the roster, with any role. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
+- **Worker** (`work`) is the unattended shell runner started by `board run`. It edits, tests and commits in the checkout, calls a reviewer, and reports or blocks on the board.
+- **Reviewer** (`review`) reads the Task, amendments, supplied diff and checkout, then reports findings.
+- **Reader** (`agent`) answers a one-off prompt, consulting the checkout as needed. Planners use readers for fresh reads and exploration.
+
+| Backend | Planner | Worker | Reviewer | Reader |
+|---|---|---|---|---|
+| Claude Code | Yes, interactive | Yes, Auto mode | Yes, file reads and four Git reads only | Yes, same read tools |
+| Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with approval review for refused commands | Yes, unproven in build review, read-only sandbox | Yes, read-only sandbox |
+| Antigravity | Yes, bypass the terminal sandbox for each board call | No, unattended settings skip permission prompts and a shell wrapper bypasses the push deny. Revisit when Auto reports reliably in a repeat of brief 89's trial. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
+
+This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25. The table describes the example below. Board uses the roles in your roster to decide eligibility.
+
+For one-offs, Claude disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity selects its own headless mode, gets a read-only instruction and receives a session rule for reading `.git/HEAD` and, when needed, the supplied patch. For unattended workers, Claude uses Auto and Codex uses workspace write access, network access and automatic approval review. If the roster permits an Antigravity worker, Board skips permission prompts on start and continue and passes a session rule denying commands that begin with `git push`. See [SPEC.md, Commands](SPEC.md#commands) for the settings and trial results.
+
+### The roster
+
+`agents.md` at the root of the board-data clone serves all projects. Each entry has seven whitespace-separated fields in this order.
 
 ```text
 # name       harness  model              effort  tier      supplier   roles
@@ -146,26 +169,38 @@ codex-std    codex    gpt-6-luna         low     standard  openai     work,revie
 agy-deep     agy      gemini-4-hydrogen  high    deep      google     review,agent
 ```
 
-The tiers are `fast`, `standard` and `deep`. An effort of `-` uses the harness's default. Every line needs a comma-separated list of one or more distinct roles. Use `work` to start or restart briefs, `review` to review builds, and `agent` for one-offs picked by tier. Any roster entry can plan. `board agents` prints the roster, with `(not installed)` after an agent whose harness is absent from the `PATH`. `board agent <name>` asks that entry regardless of its roles. `board agent --tier <tier>` tries entries with the agent role from the lowest fitting tier upward. At each tier it shuffles suppliers, then tries each supplier's entries together in shuffled order. `board agent --tier <tier> --not-supplier <supplier>` tries every other supplier before falling back to that supplier:
+The tiers, in ascending order, are `fast`, `standard` and `deep`. An effort of `-` uses the harness's default. The supplier names the model provider independently of its harness. The last field is a comma-separated list of one or more distinct roles. Blank lines and lines starting with `#` are skipped. `board agents` prints the roster, with `(not installed)` after entries whose harness is absent from the `PATH`. Edit the roster by hand and the next board write commits it.
+
+When upgrading from a six-word roster, pause roster-dependent commands during the cutover. Install the updated binary on every machine, add roles to every entry in the shared `agents.md`, and sync the roster to each clone with `board sync` before resuming. Each binary accepts only its own roster format.
+
+### Selection
+
+Use the roster to admit backends with the permissions each role needs. For example, a worker needs to report unattended as well as edit and commit, so the example keeps Antigravity eligible for reads and reviews only. For a one-off that needs particular tools, name an entry whose harness provides them. Automatic selection uses role, tier, supplier and launchability. The worker runs the tests as part of the build, so the supplied diff can be reviewed by a harness with only read tools.
+
+When choosing by tier, Board starts at the requested tier and works upward. At each tier it shuffles suppliers, then shuffles the entries within each supplier and tries them together. When a supplier goes last, Board tries other suppliers at every fitting tier before considering that supplier.
+
+- `board agent <name>` asks that entry regardless of its roles. `board agent --tier <tier>` tries entries with the reader role. Use `board agent --tier <tier> --not-supplier <supplier>` to put one supplier last. For a full brief's fresh read, the planner asks for `deep` and puts the planner's supplier last. These commands read the prompt on stdin, run in the calling directory and need no project.
+- `board review <id>` tries entries with the reviewer role at the builder's current roster tier or above, with the builder's supplier last. It uses the builder named in the brief's `agent:` header. If the brief has no `agent:`, choose a reviewer with `board agent <name>`.
+- `board run` tries entries with the worker role from the brief's requested tier upward and starts the first that passes the launch check. All suppliers are eligible, including the planner's. `board run --restart <id>` prefers another supplier, then another worker from the previous supplier, then the previous worker if still eligible. Each preference uses the same tier and shuffle rules.
 
 ```sh
 $ git diff | board agent --tier deep --not-supplier anthropic
 <the answer>
 ```
 
-On stderr it says who answered (`board: answered by agy-deep`) and who was passed over or failed before. An answer exits 0. If eligible entries exist and none answer, the command exits 4 except for the state-directory refusal below. A missing or malformed roster, an unknown name, or a tier with no eligible entry exits 1. Both commands need no project: they run anywhere, the board-data clone included. The roster is a board file: edit it by hand and the next write commits it.
+For one-off reads and reviews, stdout carries the answer and stderr names the agent that answered, whether its supplier was the fallback, and entries passed over or failed. Antigravity can return a partial answer with a denial note. An answer exits 0. A missing or malformed roster, unknown name, or no eligible entry exits 1. If eligible entries exist and none answers, the command exits 4, subject to the launch check below. If every attempt fails, the caller handles the subagent fallback.
 
-`board agent <name>`, `board agent --tier <tier>`, `board review <id>` and `board run` pass over harnesses missing from the `PATH` or whose state directory cannot be written in the current shell. If the state directory is absent, the check uses its nearest existing parent. If no candidate can start and at least one state directory failed the check, the command exits 5. Rerun the same command outside the sandbox. Codex workers should request automatic approval for the retry.
+Before launching a candidate for a one-off read, review or worker run, Board checks for an executable harness on the `PATH` and probes its state directory by creating and removing a file. If the directory is absent, it probes the nearest existing parent. An unwritable directory is named on stderr. If no harness can start and at least one fails the state check, the command exits 5. Rerun the same command outside the sandbox before falling back. In Codex, request automatic approval for the retry. A refused start or restart publishes no worker assignment. If no worker fits and none fails the state check, run or restart exits 1 with the requested tier.
 
-When upgrading from a six-word roster, pause roster-dependent commands during the cutover. Install the updated binary on every machine, add roles to every entry in the shared `agents.md`, and sync the roster to each clone with `board sync` before resuming. Each binary accepts only its own roster format.
+### What a reviewer is given
 
-From the project's checkout, use `board review <id>` to review a brief built by `board run`. It reads the brief's `agent:` and uses that entry in the current roster to try entries with the review role at the builder's tier or above. It uses the same tier and shuffle rules as a one-off and tries the builder's supplier last. For the other stage, the planner uses a deep one-off for the fresh read, with the planner's supplier last. Board supplies the Task, any later Amendments, and the pending diff against `HEAD`, including untracked files Git does not ignore. Reviewers work read-only inside the checkout. In a linked worktree, the supplied diff may be in the checkout's Git directory outside the worktree. The supplied diff replaces the Claude and Agy checks that depended on the reviewer fetching it. Use `board review <id> --note` to pipe in findings and resolutions or a draft commit message. Use `board review <id> --prompt` for the same input with the diff inline, without starting a reviewer. Redirect the preview output to capture it in full if your tool truncates it. Large reviews use a temporary file in the checkout's Git directory and require the reviewer to return the token at its end. Stdout carries the answer and stderr names the reviewer, including when the builder's own supplier answered as a fallback. Review uses the same exit codes as a one-off. For a brief without `agent:`, pick a reviewer with `board agent <name>`.
+Run `board review <id>` from the project's checkout. Board supplies read-only instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
 
-In the brief 102 trial, headless Agy 1.5.25 denied a file read of `.git/HEAD`. Agy one-offs now pass the session rule `read_file(.git/HEAD)`, which let the reviewer read the branch. A file write to HEAD and a shell write under `.git` still failed. Under Codex 0.174.0, Agy’s shell tool failed before Git started because it tried to write `~/.gemini/antigravity-cli/bin/agentapi` in the read-only home directory. A writable `TMPDIR` and a separate `ANTIGRAVITY_AGENTAPI_EXE` override each produced the same error, so board checks the state directory before starting Agy. If all installed reviewers have unwritable state directories, review exits 5 before launching a harness.
+Large live reviews use a temporary file in the checkout's Git directory and require the reviewer to return the token on the file's last line. In a linked worktree that file can be outside the worktree. Board passes over Claude for a patch outside its permitted read path and tries another reviewer.
 
-Harness permissions differ between one-offs and workers. A one-off Codex runs in its read-only sandbox; Claude has no edit tools, user or project settings, or MCP server, and allows only four Git reads while denying commands that request output files; Agy lets headless startup select the mode and puts a read-only instruction before the prompt. That instruction reduces unintended parallel writes. Auto can approve workspace edits. Workers run unattended: Codex uses automatic approval review in its workspace sandbox, with network access. Its start and restart prompts tell it to request approval and retry a refused command. Claude uses Auto mode. The owner is disabling Agy for new worker runs in the shared roster pending chore c63. Its harness skips permission prompts on start and continue with a session-only deny for commands beginning `git push`. Agy 1.5.25 entered Auto after login when left to select its mode. Explicitly selecting Auto checks eligibility too early. Two of three Auto trial workers reported to the bare board remote. Auto denied the third worker's unsandboxed `board report <id>` even with the saved `command(board)` allow rule. Auto also denied the unsandboxed report retry in a separate empty-allow control. The worker keeps skipping prompts so it can finish reports. Revisit this after a new Agy release. Earlier allow rules needed retries and did not review intent. The deny rule matched a direct push on continuation with permission skipping and in a separate Auto trial. Earlier trials with permission skipping found that shell-wrapped pushes bypassed the deny. A separate Auto probe wrote a file outside the checkout and board-data clone. See SPEC.md, Commands for the full settings and trial results.
+### The worker run
 
-The worker runs on the roster too. `board run`, in the project's checkout, claims the next brief as `board next` does and picks a random supplier and then a random worker of that supplier that can start at the lowest fitting tier. `board queue <id> --worker deep` (or `board park <id> --worker deep`) sets the tier, and without it a light brief asks for `fast` and any other for `standard`. The brief's header gets `agent:` with the claim and `run:` with the harness's run id as soon as it is known; `board run` waits for the run to end and prints what became of the brief, with the file its output went to:
+In the project's checkout, `board run` claims the next brief as `board next` does. Set the tier with `board queue <id> --worker deep` or `board park <id> --worker deep`. By default a light brief asks for `fast` and any other brief asks for `standard`. The header gets `agent:` with the claim and `run:` when the harness's run id is known. Board prints the run id on stderr when available and waits for the run to end. The outcome and the path to its output appear on stdout.
 
 ```sh
 $ board run
@@ -176,11 +211,11 @@ $ board run --continue 1 "The answer is in brief 1 under Amendments: continue it
 
 The start time is in each filename; a numeric suffix distinguishes runs started in the same second.
 
-`board run` supplies the current Worker protocol on start and restart using the brief's header. Older briefs with an embedded protocol still queue and park.
+`board run` supplies the current Worker protocol on start and restart using the brief's header. A Codex worker's prompt tells it to request approval and retry a refused command. Older briefs with an embedded protocol still queue and park.
 
 `<id> reported` and `<id> blocked` exit 0; `<id> started: the run ended without a report (exit <n>)` exits 1. `board run --continue <id> "<line>"` continues the run of a started brief on the same agent and model even if that entry has lost its work role. A failed launch check leaves the brief untouched. Use the double-dash separator before a line that starts with a dash or matches a board option, as in `board run --continue <id> -- "--help"`. Ending `board run` ends its run. `board next` claims a brief without starting a worker.
 
-Use `board run --restart <id>` to start a fresh run of a `started` brief after its previous run has ended or after claiming it by hand. It prefers a worker that can start from another supplier, then another worker of the same supplier, then the previous worker if still eligible. Within each preference it uses the usual tier and shuffle rules. If a candidate passes the launch check, it replaces the prior assignment before launch and directs the worker to inspect the previous run's work. For a blocked brief, answer with `board amend <id>` first.
+Use `board run --restart <id>` to start a fresh run of a `started` brief after its previous run has ended or after claiming it by hand. If a candidate passes the launch check, Board replaces the prior assignment before launch and directs the worker to inspect the previous run's work. For a blocked brief, answer with `board amend <id>` first.
 
 ## The planner skill
 
