@@ -38,6 +38,96 @@ const CLAUDE_REVIEW: Fake = Fake {
     code: 0,
 };
 
+#[test]
+fn one_offs_refuse_unwritable_harnesses_before_launch() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let claude = a.home().join(".claude");
+    let codex = a.home().join(".codex");
+    let gemini = a.home().join(".gemini");
+    world.unwritable_dir(&claude);
+    world.unwritable_dir(&codex);
+    world.unwritable_dir(&gemini);
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic review,agent\n\
+         codex-std codex m - standard openai review,agent\n\
+         agy-deep agy m - deep google review,agent\n",
+    );
+    a.write(
+        "proj/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n",
+    );
+    fake(&bin, "claude", &CLAUDE_REVIEW);
+    fake(&bin, "codex", &ANSWER);
+    fake(&bin, "agy", &ANSWER);
+
+    for (command, skipped) in [
+        (&["agent", "--tier", "fast"][..], 3),
+        (&["agent", "claude-fast"][..], 1),
+        (&["review", "1"][..], 3),
+    ] {
+        let stderr = board(&a, &bin, &a.proj(), command, PROMPT).failed(5);
+        assert!(stderr.contains(
+            "request approval and run the same command again outside the sandbox before falling back"
+        ));
+        assert_eq!(stderr.matches("is not writable here").count(), skipped);
+        assert!(stderr.contains(&format!(
+            "note: claude-fast passed over: {} is not writable here",
+            claude.display()
+        )));
+        assert_eq!(args(&bin, "claude"), None);
+        assert_eq!(args(&bin, "codex"), None);
+        assert_eq!(args(&bin, "agy"), None);
+    }
+
+    fs::remove_file(bin.join("codex")).unwrap();
+    fs::remove_file(bin.join("agy")).unwrap();
+    for command in [
+        &["agent", "--tier", "fast"][..],
+        &["agent", "claude-fast"][..],
+        &["review", "1"][..],
+    ] {
+        let stderr = board(&a, &bin, &a.proj(), command, PROMPT).failed(5);
+        assert_eq!(stderr.matches("is not writable here").count(), 1);
+        assert_eq!(args(&bin, "claude"), None);
+    }
+
+    // Codex's first launch gets a writable parent while Claude stays blocked.
+    fs::remove_file(&codex).unwrap();
+    fake(&bin, "codex", &ANSWER);
+    let command = ["agent", "--tier", "fast"];
+    let ran = board(&a, &bin, &a.proj(), &command, PROMPT);
+    assert!(ran.stderr.contains("note: claude-fast passed over"));
+    assert!(ran.stderr.ends_with("board: answered by codex-std\n"));
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
+    assert_eq!(args(&bin, "claude"), None);
+    assert!(args(&bin, "codex").is_some());
+    assert!(!codex.exists());
+    assert!(fs::read_dir(a.home()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".board-write-")
+    }));
+
+    fake(
+        &bin,
+        "codex",
+        &Fake {
+            stdout: "",
+            code: 1,
+        },
+    );
+    let stderr = board(&a, &bin, &a.proj(), &command, PROMPT).failed(4);
+    assert!(stderr.contains("note: codex-std failed"));
+    assert!(stderr.contains("no agent answered"));
+    assert_eq!(args(&bin, "claude"), None);
+}
+
 /// agy's stream-json: an init line, a step, and the result line the answer
 /// is read from (brief 64, item 5).
 fn agy_lines(result: &str) -> String {

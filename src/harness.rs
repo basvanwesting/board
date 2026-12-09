@@ -15,11 +15,12 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -52,6 +53,32 @@ impl Harness {
         Harness::ALL
             .into_iter()
             .find(|harness| harness.command() == word)
+    }
+
+    pub(crate) fn launchable(self, path: Option<&OsStr>) -> Result<PathBuf, Unavailable> {
+        let program = find(self.command(), path).ok_or(Unavailable::Missing(self.command()))?;
+        let dir = self.state_dir();
+        if !writable(&dir) {
+            return Err(Unavailable::State(dir));
+        }
+        Ok(program)
+    }
+
+    fn state_dir(self) -> PathBuf {
+        // Codex 0.174.0 documents CODEX_HOME, Claude Code 2.1.337
+        // documents CLAUDE_CONFIG_DIR. Agy 1.5.25 uses HOME for its
+        // documented app-data directory, including the agentapi helper
+        // (brief 102); there is no documented directory override.
+        let (override_var, default) = match self {
+            Self::Codex => (Some("CODEX_HOME"), ".codex"),
+            Self::Claude => (Some("CLAUDE_CONFIG_DIR"), ".claude"),
+            Self::Agy => (None, ".gemini/antigravity-cli"),
+        };
+        override_var
+            .and_then(env::var_os)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(default))
     }
 
     /// The one-off: `prompt` answered on `model`, at `effort`
@@ -257,6 +284,50 @@ impl Harness {
         })
         .map_err(|source| Failed::Start(source.to_string()))?;
         self.answer(&output, one_off)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Unavailable {
+    Missing(&'static str),
+    State(PathBuf),
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(command) => write!(f, "{command} is not installed"),
+            Self::State(dir) => write!(f, "{} is not writable here", dir.display()),
+        }
+    }
+}
+
+fn writable(dir: &Path) -> bool {
+    let Ok(absolute) = std::path::absolute(dir) else {
+        return false;
+    };
+    // Let a first launch create its own state directories. Mode bits
+    // alone miss sandbox mounts; attempt the same kind of write instead.
+    for parent in absolute.ancestors() {
+        match fs::symlink_metadata(parent) {
+            Ok(_) => return probe_write(parent),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn probe_write(dir: &Path) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".board-write-{}-{number}", std::process::id()));
+        match File::options().write(true).create_new(true).open(&probe) {
+            Ok(_) => return fs::remove_file(probe).is_ok(),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
+        }
     }
 }
 

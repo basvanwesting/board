@@ -15,13 +15,13 @@ use crate::board::Board;
 use crate::brief::{BriefKind, Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
-use crate::harness::{self, Harness, Work};
+use crate::harness::{self, Harness, Unavailable, Work};
 use crate::id::BriefId;
 use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster, Tier};
 
 pub(crate) type AssignWorker<'a> =
-    dyn Fn(&Roster, Tier, Option<&str>) -> Result<Assigned, String> + 'a;
+    dyn Fn(&Roster, Tier, Option<&str>, &str) -> Result<Assigned, Error> + 'a;
 
 /// What `board run` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,14 +163,11 @@ fn start(
     // Made before the assignment, so claude's run id is in its commit;
     // unused for a harness that makes its own.
     let picked = run_id()?;
-    let assign = |roster: &Roster, tier, previous: Option<&str>| {
-        let Some(agent) = roster.worker(tier, setting.path, previous) else {
-            return Err(format!(
-                "it asks for a {tier} agent, and the roster has none installed with work at that tier or above"
-            ));
-        };
+    let assign = |roster: &Roster, tier, previous: Option<&str>, what: &str| {
+        let (agent, program) = roster.worker(tier, setting.path, previous, setting.notes, what)?;
         Ok(Assigned {
             agent: agent.clone(),
+            program,
             run: agent.harness.picks_run_id().then(|| picked.clone()),
         })
     };
@@ -193,6 +190,7 @@ fn start(
         setting,
         id,
         agent,
+        &assigned.program,
         Work::Start {
             prompt: &prompt,
             run: assigned.run.as_deref(),
@@ -201,7 +199,7 @@ fn start(
 }
 
 /// `--continue`: refused, nothing started, unless the brief is `started`
-/// and its header names an agent of the roster that is installed and the
+/// and its header names an agent of the roster that can start and the
 /// run to continue. A brief claimed by `next` has neither line.
 fn resume(
     board: &Board,
@@ -227,17 +225,19 @@ fn resume(
     let agent = roster
         .named(&name)
         .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
-    if !agent.installed(setting.path) {
-        return Err(refused(format!(
-            "agent {name}: {} is not installed",
-            agent.harness.command()
-        )));
-    }
+    let program = match agent.launchable(setting.path, setting.notes) {
+        Ok(program) => program,
+        Err(why @ Unavailable::Missing(_)) => return Err(refused(format!("agent {name}: {why}"))),
+        Err(Unavailable::State(_)) => {
+            return Err(Error::harness_state(format_args!("run --continue {id}")));
+        }
+    };
     go(
         board,
         setting,
         id,
         agent,
+        &program,
         Work::Continue { run: &run, line },
     )
 }
@@ -250,6 +250,7 @@ fn go(
     setting: &Setting<'_>,
     id: BriefId,
     agent: &Agent,
+    program: &Path,
     work: Work<'_>,
 ) -> Result<(String, Exit), Error> {
     let known = match work {
@@ -268,21 +269,18 @@ fn go(
             create_output_files(&dir, id, &stamp)
                 .map_err(|source| format!("cannot make run output: {source}"))
         });
-    let program = harness::find(agent.harness.command(), setting.path)
-        .ok_or_else(|| format!("{} is not installed", agent.harness.command()));
     let (out, files) = match files {
         Ok((out, stdout, stderr)) => (Some(out), Ok((stdout, stderr))),
         Err(error) => (None, Err(error)),
     };
     let ended = files.and_then(|(stdout, stderr)| {
-        let program = program?;
         if let Some(run) = known {
             (setting.notes)(format!("run {id}: {run}"));
         }
         let args = agent
             .harness
             .work(&agent.model, agent.effort.as_deref(), work);
-        harness::work(&program, &args, board.cwd(), stdout, stderr, &|line| {
+        harness::work(program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;
             }

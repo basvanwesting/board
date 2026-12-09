@@ -44,6 +44,21 @@ pub struct World {
 }
 
 impl World {
+    /// Symlink to the kernel's descriptor filesystem. It refuses regular
+    /// file creation for root too. The fixture owns only the removable link.
+    pub fn unwritable_dir(&self, link: &Path) {
+        assert!(link.starts_with(self.dir()));
+        std::os::unix::fs::symlink("/dev/fd", link).unwrap();
+        assert!(fs::metadata(link).unwrap().is_dir());
+        assert!(
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(link.join("board-probe"))
+                .is_err()
+        );
+    }
+
     pub fn new() -> World {
         Self::setup(None)
     }

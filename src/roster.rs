@@ -18,12 +18,12 @@ use std::fmt;
 use std::fs;
 use std::hash::BuildHasher;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::Error;
 use crate::git::{Git, Oid};
-use crate::harness::{Failed, Harness, find};
+use crate::harness::{Failed, Harness, Unavailable, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
@@ -113,6 +113,18 @@ impl Agent {
     /// Whether its harness's command is on `path`, the `PATH`'s value.
     pub fn installed(&self, path: Option<&OsStr>) -> bool {
         find(self.harness.command(), path).is_some()
+    }
+
+    pub(crate) fn launchable(
+        &self,
+        path: Option<&OsStr>,
+        notes: &dyn Fn(String),
+    ) -> Result<PathBuf, Unavailable> {
+        self.harness.launchable(path).inspect_err(|why| {
+            if matches!(why, Unavailable::State(_)) {
+                notes(format!("note: {} passed over: {why}", self.name));
+            }
+        })
     }
 }
 
@@ -301,37 +313,53 @@ impl Roster {
 
     /// A run starts one worker. On restart, try the old supplier's other
     /// workers ahead of the old worker, since a failure can be entry-specific.
-    pub fn worker(
+    pub(crate) fn worker(
         &self,
         tier: Tier,
         path: Option<&OsStr>,
         previous: Option<&str>,
-    ) -> Option<&Agent> {
+        notes: &dyn Fn(String),
+        what: &str,
+    ) -> Result<(&Agent, PathBuf), Error> {
         let previous = previous.and_then(|name| self.named(name));
-        let fit = self.agents.iter().filter(|agent| {
-            agent.tier >= tier && agent.roles.contains(&Role::Work) && agent.installed(path)
-        });
+        let fit = self
+            .agents
+            .iter()
+            .filter(|agent| agent.tier >= tier && agent.roles.contains(&Role::Work));
         let same_supplier =
             |agent: &Agent| previous.is_some_and(|old| old.supplier == agent.supplier);
         let mut random = random_words();
-        by_tier(
+        let others = by_tier(
             fit.clone().filter(|agent| !same_supplier(agent)),
             tier,
             &mut random,
-        )
-        .into_iter()
-        .next()
-        .or_else(|| {
-            by_tier(
-                fit.clone()
-                    .filter(|agent| same_supplier(agent) && Some(*agent) != previous),
-                tier,
-                &mut random,
-            )
+        );
+        let siblings = by_tier(
+            fit.clone()
+                .filter(|agent| same_supplier(agent) && Some(*agent) != previous),
+            tier,
+            &mut random,
+        );
+        let mut blocked = false;
+        // Check in launch order, inside the claim transaction. An
+        // unavailable worker never becomes the published assignment.
+        for agent in others
             .into_iter()
-            .next()
-        })
-        .or_else(|| fit.clone().find(|agent| Some(*agent) == previous))
+            .chain(siblings)
+            .chain(fit.filter(|agent| Some(*agent) == previous))
+        {
+            match agent.launchable(path, notes) {
+                Ok(program) => return Ok((agent, program)),
+                Err(Unavailable::State(_)) => blocked = true,
+                Err(Unavailable::Missing(_)) => {}
+            }
+        }
+        if blocked {
+            return Err(Error::harness_state(what));
+        }
+        Err(Error::Refused(format!(
+            "{what}: it asks for a {tier} agent, and the roster has none installed with work at that tier or above"
+        )))
     }
 
     /// The entry with this name.
@@ -340,8 +368,7 @@ impl Roster {
     }
 
     /// Asks `prompt` of the first entry of [`Roster::order`] that answers,
-    /// in `cwd`. `find` says where a harness's command is, `None` when it is
-    /// not installed. Each entry passed over or failed is a note, and so
+    /// in `cwd`. Each entry passed over or failed is a note, and so
     /// is the one that answered.
     pub fn ask(
         &self,
@@ -353,13 +380,23 @@ impl Roster {
         notes: &dyn Fn(String),
     ) -> Result<String, Error> {
         let mut failures = Vec::new();
+        let mut blocked = false;
+        let mut attempted = false;
         for Try { agent, fallback } in self.order(command, pick, &mut random_words())? {
-            let Some(program) = find(agent.harness.command(), path) else {
-                let why = format!("{} is not installed", agent.harness.command());
-                notes(format!("note: {} passed over: {why}", agent.name));
-                failures.push(format!("{}: {why}", agent.name));
-                continue;
+            let program = match agent.launchable(path, notes) {
+                Ok(program) => program,
+                Err(why) => {
+                    match why {
+                        Unavailable::State(_) => blocked = true,
+                        Unavailable::Missing(_) => {
+                            notes(format!("note: {} passed over: {why}", agent.name));
+                        }
+                    }
+                    failures.push(format!("{}: {why}", agent.name));
+                    continue;
+                }
             };
+            attempted = true;
             match agent.harness.ask(
                 command,
                 &program,
@@ -392,6 +429,9 @@ impl Roster {
                     failures.push(format!("{}: {}", agent.name, brief(&failed)));
                 }
             }
+        }
+        if blocked && !attempted {
+            return Err(Error::harness_state(command));
         }
         Err(Error::Harness(format!(
             "{command}: no agent answered ({})",

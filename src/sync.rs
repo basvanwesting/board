@@ -1027,9 +1027,9 @@ fn build<T>(
                     )?,
                     Some(Ok(value)),
                 ),
-                Err(refusal @ (Error::Refused(_) | Error::NeedsRemote(_))) => {
-                    (base, Some(Err(refusal)))
-                }
+                Err(
+                    refusal @ (Error::Refused(_) | Error::NeedsRemote(_) | Error::HarnessState(_)),
+                ) => (base, Some(Err(refusal))),
                 Err(error) => return Err(error),
             }
         }

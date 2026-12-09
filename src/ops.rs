@@ -450,10 +450,11 @@ fn claim(project: &mut Project, now: Stamp, what: &str) -> Result<Claim, Error> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Assigned {
     pub(crate) agent: Agent,
+    pub(crate) program: PathBuf,
     pub(crate) run: Option<String>,
 }
 
-pub(crate) type Assign<'a> = dyn Fn(Tier, Option<&str>) -> Result<Assigned, String> + 'a;
+pub(crate) type Assign<'a> = dyn Fn(Tier, Option<&str>, &str) -> Result<Assigned, Error> + 'a;
 
 pub(crate) enum RunClaim {
     Claimed(BriefId, Assigned, BriefKind),
@@ -476,11 +477,12 @@ pub(crate) fn claim_run(
     let Claim::Claimed(number, _) = &claim else {
         return Ok((RunClaim::Nothing(claim.to_string()), String::new()));
     };
-    let refused = |why: String| Error::Refused(format!("run: brief {number}: {why}"));
+    let what = format!("run: brief {number}");
+    let refused = |why: String| Error::Refused(format!("{what}: {why}"));
     let file = project
         .brief_mut(*number)
         .map_err(|why| refused(no_brief(*number, why)))?;
-    let assigned = assign_run(file, None, assign).map_err(refused)?;
+    let assigned = assign_run(file, None, &what, assign)?;
     Ok((
         RunClaim::Claimed(*number, assigned, file.brief.kind()),
         claim.to_string(),
@@ -492,21 +494,27 @@ pub(crate) fn restart_run(
     number: BriefId,
     assign: &Assign<'_>,
 ) -> Result<((Assigned, BriefKind), String), Error> {
-    let refused = |why: String| Error::Refused(format!("run --restart {number}: {why}"));
+    let what = format!("run --restart {number}");
+    let refused = |why: String| Error::Refused(format!("{what}: {why}"));
     // An answer to a block moves the brief to Started before a new run
     // can take over. Liveness belongs to the planner that ran the worker.
     let file = started(project, number).map_err(refused)?;
     let previous = file.brief.agent();
-    let assigned = assign_run(file, previous.as_deref(), assign).map_err(refused)?;
+    let assigned = assign_run(file, previous.as_deref(), &what, assign)?;
     Ok(((assigned, file.brief.kind()), format!("restarted {number}")))
 }
 
 fn assign_run(
     file: &mut BriefFile,
     previous: Option<&str>,
+    what: &str,
     assign: &Assign<'_>,
-) -> Result<Assigned, String> {
-    let assigned = assign(file.brief.worker()?, previous)?;
+) -> Result<Assigned, Error> {
+    let tier = file
+        .brief
+        .worker()
+        .map_err(|why| Error::Refused(format!("{what}: {why}")))?;
+    let assigned = assign(tier, previous, what)?;
     file.brief.set_agent(&assigned.agent.name);
     match assigned.run.as_deref() {
         Some(run) => file.brief.set_run(run),

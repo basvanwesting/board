@@ -523,8 +523,8 @@ impl Board {
         self.refereed("run", &|tx| {
             tx.require_remote()?;
             let roster = tx.roster_loader(&self.root)()?;
-            ops::claim_run(&mut tx.project, now, &|tier, previous| {
-                assign(&roster, tier, previous)
+            ops::claim_run(&mut tx.project, now, &|tier, previous, what| {
+                assign(&roster, tier, previous, what)
             })
         })
     }
@@ -538,8 +538,8 @@ impl Board {
         self.refereed("run --restart", &|tx| {
             tx.require_remote()?;
             let roster = tx.roster_loader(&self.root)()?;
-            ops::restart_run(&mut tx.project, id, &|tier, previous| {
-                assign(&roster, tier, previous)
+            ops::restart_run(&mut tx.project, id, &|tier, previous, what| {
+                assign(&roster, tier, previous, what)
             })
         })
     }

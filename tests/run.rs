@@ -241,6 +241,65 @@ fn board_run(machine: &Machine, bin: &Path, args: &[&str]) -> Ran {
     run(machine.command().env("PATH", bin).args(&all))
 }
 
+#[test]
+fn run_checks_workers_before_publishing_an_assignment() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let blocked = world.dir().join("blocked");
+    world.unwritable_dir(&blocked);
+    let writable = world.dir().join("new-claude-home");
+    let run = |claude_home: &Path, args: &[&str]| {
+        run(a
+            .command()
+            .env("PATH", &bin)
+            .env("CODEX_HOME", blocked.join("codex"))
+            .env("CLAUDE_CONFIG_DIR", claude_home)
+            .arg("run")
+            .args(args))
+    };
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai work\nclaude-std claude m - standard anthropic work\n",
+    );
+    fake(&bin, "codex");
+    fake(&bin, "claude");
+    queued(&a, 1, &["--light"], &[]);
+    let queued_tip = world.remote_main();
+    let before = brief(&world, 1);
+    let stderr = run(&blocked, &[]).failed(5);
+    assert!(stderr.contains("run: brief 1: this shell cannot start an agent"));
+    assert!(stderr.contains(&format!(
+        "note: codex-fast passed over: {} is not writable here",
+        blocked.join("codex").display()
+    )));
+    assert_eq!(world.remote_main(), queued_tip);
+    assert_eq!(brief(&world, 1), before);
+    assert_eq!(header(&before, "status").as_deref(), Some("queued"));
+    assert!(!bin.join("codex.args").exists());
+    assert!(!bin.join("claude.args").exists());
+
+    let ran = run(&writable, &[]);
+    assert!(ran.stderr.contains("note: codex-fast passed over"));
+    assert_eq!(ran.code, 1, "{ran:?}"); // The chosen fake exits without a report.
+    assert!(!bin.join("codex.args").exists());
+    fs::remove_file(bin.join("claude.args")).unwrap();
+    let started_tip = world.remote_main();
+    let before = brief(&world, 1);
+    assert_eq!(header(&before, "agent").as_deref(), Some("claude-std"));
+    assert!(header(&before, "run").is_some());
+
+    for command in [&["--restart", "1"][..], &["--continue", "1", "go on"][..]] {
+        let stderr = run(&blocked, command).failed(5);
+        assert!(stderr.contains("note: claude-std passed over"));
+        assert!(stderr.contains("run the same command again outside the sandbox"));
+        assert_eq!(world.remote_main(), started_tip);
+        assert_eq!(brief(&world, 1), before);
+        assert!(!bin.join("codex.args").exists());
+        assert!(!bin.join("claude.args").exists());
+    }
+}
+
 /// `board run` started, its stderr read until the note of the run id.
 fn spawn_run(
     machine: &Machine,
@@ -607,6 +666,7 @@ fn work_uses_the_lowest_tier_with_an_installed_worker() {
         queued(&a, 1, new, flags);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 0, "{agent}: {ran:?}");
+        assert!(!ran.stderr.contains("is not installed"), "{ran:?}");
         assert_eq!(
             header(&brief(&world, 1), "agent").as_deref(),
             Some(agent),

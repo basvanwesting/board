@@ -14,6 +14,7 @@ use std::process::ExitCode;
 /// | 2 | usage, or project unresolved |
 /// | 3 | remote needed and not reached |
 /// | 4 | git, io, setup or harness failure |
+/// | 5 | no harness can start because its state directory cannot be written |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Ok = 0,
@@ -21,6 +22,7 @@ pub enum Exit {
     Usage = 2,
     NoRemote = 3,
     Failure = 4,
+    HarnessState = 5,
 }
 
 impl From<Exit> for ExitCode {
@@ -48,6 +50,8 @@ pub enum Error {
     Git(String),
     /// No harness gave the answer asked for (`board agent`).
     Harness(String),
+    /// No candidate passed the state-directory check.
+    HarnessState(String),
     Io {
         /// `read`, `list`, …
         action: &'static str,
@@ -57,6 +61,14 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn harness_state(what: impl fmt::Display) -> Error {
+        Error::HarnessState(format!(
+            "{what}: this shell cannot start an agent because the harness state directories are \
+             read-only here; if sandboxed, request approval and run the same command again \
+             outside the sandbox before falling back"
+        ))
+    }
+
     pub(crate) fn io(action: &'static str, path: &Path, source: io::Error) -> Error {
         Error::Io {
             action,
@@ -70,6 +82,7 @@ impl Error {
             Error::Refused(_) => Exit::Refused,
             Error::Usage(_) => Exit::Usage,
             Error::NeedsRemote(_) => Exit::NoRemote,
+            Error::HarnessState(_) => Exit::HarnessState,
             Error::Setup(_) | Error::Git(_) | Error::Harness(_) | Error::Io { .. } => Exit::Failure,
         }
     }
@@ -83,6 +96,7 @@ impl fmt::Display for Error {
             | Error::NeedsRemote(text)
             | Error::Setup(text)
             | Error::Git(text)
+            | Error::HarnessState(text)
             | Error::Harness(text) => f.write_str(text),
             Error::Io {
                 action,
@@ -102,6 +116,7 @@ impl std::error::Error for Error {
             | Error::NeedsRemote(_)
             | Error::Setup(_)
             | Error::Git(_)
+            | Error::HarnessState(_)
             | Error::Harness(_) => None,
         }
     }
