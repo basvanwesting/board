@@ -21,6 +21,7 @@ mod raw;
 mod review;
 pub mod roster;
 pub mod run;
+mod session;
 mod sync;
 pub mod talk;
 pub mod tui;

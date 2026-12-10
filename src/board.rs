@@ -23,10 +23,55 @@ use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
 use crate::review;
-use crate::roster::{self, OneOff, Pick, Roster, Tier};
+use crate::roster::{self, Input, OneOff, Pick, Roster, Sessions, Tier};
 use crate::run::AssignWorker;
+use crate::session::{Kept, Scope, Stage};
 use crate::sync::{self, Fetched, Note};
 use crate::talk::{TalkFile, TalkStatus};
+
+/// What `board review` was asked, and what it runs with.
+pub struct Reviewing<'a> {
+    pub stage: ReviewStage<'a>,
+    /// The caller wants another reviewer: the stage's session is not
+    /// continued, and the reviewer that kept it is asked after the others.
+    pub fresh: bool,
+    /// `$XDG_STATE_HOME`, else `~/.local/state`: where a stage's reviewer
+    /// session is recorded.
+    pub state: &'a Path,
+    pub path: Option<&'a OsStr>,
+    pub notes: &'a dyn Fn(String),
+}
+
+/// The two stages of a brief (SPEC.md, `board review`).
+#[derive(Debug, Clone, Copy)]
+pub enum ReviewStage<'a> {
+    /// A worker run's pending diff, with the builder's note if any;
+    /// `preview` prints the prompt and starts nobody.
+    Build {
+        note: Option<&'a str>,
+        preview: bool,
+    },
+    /// The draft's fresh read, on the planner's prompt.
+    Brief {
+        prompt: &'a str,
+        not_supplier: Option<&'a str>,
+    },
+}
+
+/// Records the session of the reviewer that answered, or drops the record
+/// when it kept none. A record that cannot be written is a note: the
+/// review is answered, and the next call selects afresh.
+fn remember(scope: &Scope, kept: Option<&Kept>, command: OneOff, notes: &dyn Fn(String)) {
+    let written = match kept {
+        Some(kept) => scope.keep(kept),
+        None => scope.forget(),
+    };
+    if let Err(error) = written {
+        notes(format!(
+            "note: {command}: the review session is not recorded, so the next call selects afresh: {error}"
+        ));
+    }
+}
 
 pub struct Board {
     /// Absolute: a path the board prints is one an agent can open from
@@ -231,13 +276,23 @@ impl Board {
         }
     }
 
-    pub fn review(
+    /// `board review`: the review of a stage of brief `id`, by the roster.
+    pub fn review(&self, id: BriefId, asked: &Reviewing<'_>) -> Result<String, Error> {
+        match asked.stage {
+            ReviewStage::Build { note, preview } => self.review_build(id, note, preview, asked),
+            ReviewStage::Brief {
+                prompt,
+                not_supplier,
+            } => self.review_brief(id, prompt, not_supplier, asked),
+        }
+    }
+
+    fn review_build(
         &self,
         id: BriefId,
         note: Option<&str>,
         preview: bool,
-        path: Option<&OsStr>,
-        notes: &dyn Fn(String),
+        asked: &Reviewing<'_>,
     ) -> Result<String, Error> {
         let command = OneOff::Review(id);
         let refused = |why: String| Error::Refused(format!("{command}: {why}"));
@@ -263,23 +318,103 @@ impl Board {
                 tier: builder.tier,
                 not_supplier: Some(builder.supplier.clone()),
             };
-            Ok((roster, pick, checkout.prompt(id, &brief, note, false)?))
+            // A reviewer session is a worker run's: a restart is a new run
+            // with a fresh context, and its review starts as fresh. Without
+            // `run:` (a run id that never came) no session can be told from
+            // an earlier run's, so none is kept or continued.
+            let scope = brief.run().map(|run| {
+                Scope::new(
+                    asked.state,
+                    &self.project,
+                    id,
+                    Stage::Build { run: &run },
+                    &checkout.root,
+                )
+            });
+            if scope.is_none() {
+                (asked.notes)(format!(
+                    "note: {command}: its header has no `run:`, so no review session is kept"
+                ));
+            }
+            Ok((
+                roster,
+                pick,
+                scope,
+                checkout.prompt(id, &brief, note, false)?,
+            ))
         })();
-        let (roster, pick, mut prompt) = match prepared {
+        let (roster, pick, scope, mut prompt) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = checkout.clear_stale();
                 return Err(error);
             }
         };
-        let answer = roster.review(id, &pick, &mut prompt, &checkout.root, path, notes);
+        let kept = scope.as_ref().and_then(Scope::kept);
+        let answer = roster.ask_with(
+            command,
+            &pick,
+            Input::Review(&mut prompt),
+            &checkout.root,
+            asked.path,
+            asked.notes,
+            match &scope {
+                Some(_) => Sessions::Keep {
+                    kept: kept.as_ref(),
+                    another: asked.fresh,
+                },
+                None => Sessions::None,
+            },
+        );
         if !matches!(answer, Err(Error::HarnessState(_))) {
             let cleanup = prompt.clean_up();
             if answer.is_ok() {
                 cleanup?;
             }
         }
-        answer
+        let answer = answer?;
+        if let Some(scope) = &scope {
+            remember(scope, answer.kept.as_ref(), command, asked.notes);
+        }
+        Ok(answer.text)
+    }
+
+    /// The fresh read of a draft, which was `board agent --tier deep
+    /// --not-supplier <supplier>` before a follow-up could continue it:
+    /// the same deep readers in the same order, on the caller's prompt, in
+    /// the calling directory. The brief only has to be on the board: the
+    /// read is asked for a draft, and a later one of a parked brief is the
+    /// planner's call.
+    fn review_brief(
+        &self,
+        id: BriefId,
+        prompt: &str,
+        not_supplier: Option<&str>,
+        asked: &Reviewing<'_>,
+    ) -> Result<String, Error> {
+        let command = OneOff::BriefReview(id);
+        self.brief(id, &command.to_string())?;
+        let roster = self.roster()?;
+        let pick = Pick::Tier {
+            tier: Tier::Deep,
+            not_supplier: not_supplier.map(str::to_owned),
+        };
+        let scope = Scope::new(asked.state, &self.project, id, Stage::Brief, &self.cwd);
+        let kept = scope.kept();
+        let answer = roster.ask_with(
+            command,
+            &pick,
+            Input::Plain(prompt),
+            &self.cwd,
+            asked.path,
+            asked.notes,
+            Sessions::Keep {
+                kept: kept.as_ref(),
+                another: asked.fresh,
+            },
+        )?;
+        remember(&scope, answer.kept.as_ref(), command, asked.notes);
+        Ok(answer.text)
     }
 
     /// The findings of this project, then the roster's, which is every

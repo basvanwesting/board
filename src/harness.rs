@@ -82,12 +82,21 @@ impl Harness {
     /// (`None`: the harness's default, no flag), with its harness-specific
     /// restrictions. Codex uses a read-only sandbox; agy gets a read-only
     /// instruction in the prompt as a net against parallel writes.
+    ///
+    /// A kept or continued session takes the same restrictions as a
+    /// one-off without one: every harness reads them from the call, not
+    /// from the session, so a follow-up is as read-only as the first turn.
+    /// Trials of brief 115 (Claude Code 2.1.340, Codex 0.175.0, Agy
+    /// 1.5.27): each recalled the first turn in the second; claude denied
+    /// a shell write in the resumed turn and codex's failed on its
+    /// read-only mount; an unknown id failed all three (exit 1).
     fn one_off(
         self,
         model: &str,
         effort: Option<&str>,
         prompt: &str,
         diff_file: Option<&Path>,
+        session: Session<'_>,
     ) -> Call {
         let mut args: Vec<String> = Vec::new();
         let mut arg = |word: &str| args.push(word.to_owned());
@@ -129,36 +138,66 @@ impl Harness {
                 for command in GIT_READS {
                     arg(&format!("Bash({command}:*)"));
                 }
-                for word in [
-                    "--disallowedTools",
-                    "Bash(*--output*)",
-                    "--no-session-persistence",
-                    "--output-format",
-                    "text",
-                ] {
+                for word in ["--disallowedTools", "Bash(*--output*)"] {
+                    arg(word);
+                }
+                match session {
+                    Session::None => arg("--no-session-persistence"),
+                    Session::Start { picked } => {
+                        arg("--session-id");
+                        arg(picked);
+                    }
+                    Session::Continue(id) => {
+                        arg("--resume");
+                        arg(id);
+                    }
+                }
+                for word in ["--output-format", "text"] {
                     arg(word);
                 }
             }
             // Brief 63, item 5: the sandbox refuses a write; `--ephemeral`
             // keeps no session file; `-` reads the prompt from stdin; the
             // last message alone on stdout.
+            //
+            // A kept session leaves `--ephemeral` out and asks for
+            // `--json`: only the events name the thread to resume, so the
+            // answer is read from them (`codex_answer`). `resume` takes no
+            // `-s`: the sandbox is an exec option, before it, and held in
+            // the resumed turn of brief 115's trial.
             Harness::Codex => {
-                for word in ["exec", "-m", model] {
-                    arg(word);
+                arg("exec");
+                let model_and_effort = |arg: &mut dyn FnMut(&str)| {
+                    arg("-m");
+                    arg(model);
+                    if let Some(effort) = effort {
+                        arg("-c");
+                        arg(&format!("model_reasoning_effort={effort}"));
+                    }
+                };
+                match session {
+                    Session::None => {
+                        model_and_effort(&mut arg);
+                        for word in ["-s", "read-only", "--ephemeral", "--skip-git-repo-check"] {
+                            arg(word);
+                        }
+                    }
+                    Session::Start { .. } => {
+                        model_and_effort(&mut arg);
+                        for word in ["-s", "read-only", "--skip-git-repo-check", "--json"] {
+                            arg(word);
+                        }
+                    }
+                    Session::Continue(id) => {
+                        for word in ["-s", "read-only", "--skip-git-repo-check", "resume"] {
+                            arg(word);
+                        }
+                        model_and_effort(&mut arg);
+                        arg("--json");
+                        arg(id);
+                    }
                 }
-                if let Some(effort) = effort {
-                    arg("-c");
-                    arg(&format!("model_reasoning_effort={effort}"));
-                }
-                for word in [
-                    "-s",
-                    "read-only",
-                    "--ephemeral",
-                    "--skip-git-repo-check",
-                    "-",
-                ] {
-                    arg(word);
-                }
+                arg("-");
             }
             // Let agy select the headless mode after login. In 1.5.25,
             // explicit --mode auto checks eligibility too early. The
@@ -185,6 +224,11 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
+                // Agy keeps every conversation; the result line names it.
+                if let Session::Continue(id) = session {
+                    arg("--conversation");
+                    arg(id);
+                }
                 arg("--settings");
                 let mut allow = vec!["read_file(.git/HEAD)".to_owned()];
                 if let Some(path) = diff_file {
@@ -210,19 +254,28 @@ impl Harness {
     ///
     /// An empty answer is a failure, including when agy reports a denial
     /// without having produced anything useful.
-    fn answer(self, output: &Output) -> Result<Answer, Failed> {
-        let answer = match self {
-            Harness::Claude | Harness::Codex => {
-                if !output.status.success() {
-                    return Err(Failed::Exit(exited(output)));
-                }
-                Answer {
-                    text: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    note: None,
-                }
+    fn answer(self, output: &Output, session: Session<'_>) -> Result<Answer, Failed> {
+        let plain = |session: Option<&str>| {
+            if !output.status.success() {
+                return Err(Failed::Exit(exited(output)));
             }
-            Harness::Agy => agy_answer(output)?,
+            Ok(Answer {
+                text: String::from_utf8_lossy(&output.stdout).into_owned(),
+                note: None,
+                session: session.map(str::to_owned),
+            })
         };
+        let mut answer = match (self, session) {
+            (Harness::Claude, Session::None) | (Harness::Codex, Session::None) => plain(None)?,
+            (Harness::Claude, Session::Start { picked: id } | Session::Continue(id)) => {
+                plain(Some(id))?
+            }
+            (Harness::Codex, Session::Start { .. } | Session::Continue(_)) => codex_answer(output)?,
+            (Harness::Agy, _) => agy_answer(output)?,
+        };
+        if session == Session::None {
+            answer.session = None;
+        }
         if answer.text.trim().is_empty() {
             return Err(Failed::Empty);
         }
@@ -230,16 +283,9 @@ impl Harness {
     }
 
     /// Runs the one-off with `program` in `cwd`.
-    pub(crate) fn ask(
-        self,
-        program: &Path,
-        cwd: &Path,
-        model: &str,
-        effort: Option<&str>,
-        prompt: &str,
-        diff_file: Option<&Path>,
-    ) -> Result<Answer, Failed> {
-        let call = self.one_off(model, effort, prompt, diff_file);
+    pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
+        let session = ask.session;
+        let call = self.one_off(ask.model, ask.effort, ask.prompt, ask.diff_file, session);
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -267,8 +313,33 @@ impl Harness {
             child.wait_with_output()
         })
         .map_err(|source| Failed::Start(source.to_string()))?;
-        self.answer(&output)
+        self.answer(&output, session)
     }
+}
+
+/// What a one-off is asked, and on what.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ask<'a> {
+    pub(crate) model: &'a str,
+    /// `None`: the harness's default.
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) prompt: &'a str,
+    /// A spilled review's patch, which the harness has to be let read.
+    pub(crate) diff_file: Option<&'a Path>,
+    pub(crate) session: Session<'a>,
+}
+
+/// Whether a one-off keeps a harness session for a follow-up turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Session<'a> {
+    /// Nothing kept: `board agent`.
+    None,
+    /// Kept for a follow-up. `picked` is the id for the harness that takes
+    /// one at the start (claude); codex and agy make their own, read from
+    /// their output.
+    Start { picked: &'a str },
+    /// One more turn in a kept session.
+    Continue(&'a str),
 }
 
 #[derive(Debug)]
@@ -624,11 +695,12 @@ pub(crate) struct Call {
 }
 
 /// An answer, with a diagnostic to put on stderr when the harness also
-/// reports a denied action.
+/// reports a denied action, and the session to continue when one was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) note: Option<String>,
+    pub(crate) session: Option<String>,
 }
 
 /// Why a one-off gave no answer.
@@ -656,6 +728,53 @@ impl fmt::Display for Failed {
     }
 }
 
+/// codex's answer from its `--json` events: the last agent message, as the
+/// plain output prints the last message alone, and the thread to resume.
+fn codex_answer(output: &Output) -> Result<Answer, Failed> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (mut session, mut text, mut error) = (None, None, None);
+    for event in stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let string = |value: &Value| value.as_str().map(str::to_owned);
+        match kind {
+            "thread.started" => session = string(&event["thread_id"]),
+            "item.completed" if event["item"]["type"] == "agent_message" => {
+                text = string(&event["item"]["text"]);
+            }
+            "error" => error = string(&event["message"]),
+            "turn.failed" => error = string(&event["error"]["message"]).or(error),
+            _ => {}
+        }
+    }
+    if !output.status.success() {
+        // The events are the output, so its last line is no reason: the
+        // error event is, else what the harness said on stderr.
+        let status = match output.status.code() {
+            Some(code) => format!("exit {code}"),
+            None => "killed".to_owned(),
+        };
+        let why = error.or_else(|| {
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_owned())
+        });
+        return Err(Failed::Exit(match why {
+            Some(why) => format!("{status}: {why}"),
+            None => status,
+        }));
+    }
+    Ok(Answer {
+        text: text.unwrap_or_default(),
+        note: None,
+        session: session.filter(|id| !id.is_empty()),
+    })
+}
+
 /// agy's answer: `result.response` of the last line of its stream-json.
 fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -664,6 +783,12 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|line| line["event"] == "result")
         .map(|line| line["result"].clone());
+    let session = result.as_ref().and_then(|result| {
+        result["conversation_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    });
     let Some(result) = result else {
         return Err(Failed::Exit(if output.status.success() {
             "no result line in its output".to_owned()
@@ -746,6 +871,7 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
         return Ok(Answer {
             text: response,
             note: Some(note),
+            session,
         });
     }
     if !output.status.success() || result["status"] != "SUCCESS" {
@@ -758,6 +884,7 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     Ok(Answer {
         text: result["response"].as_str().unwrap_or_default().to_owned(),
         note: None,
+        session,
     })
 }
 
@@ -842,7 +969,7 @@ mod tests {
     use super::*;
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
-        harness.one_off("m1", effort, "p", None).args
+        harness.one_off("m1", effort, "p", None, Session::None).args
     }
 
     #[test]
@@ -934,10 +1061,72 @@ mod tests {
         }
     }
 
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn codex_s_events_give_the_last_message_the_thread_and_the_error() {
+        let events = concat!(
+            r#"{"type":"thread.started","thread_id":"t-1"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Reading."}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"command_execution","text":"ls"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"No findings."}}"#,
+            "\n",
+        );
+        let answer = codex_answer(&output(0, events, "noise")).unwrap();
+        assert_eq!(
+            (answer.text.as_str(), answer.session.as_deref()),
+            ("No findings.", Some("t-1"))
+        );
+        // A thread with no message is an empty answer, not a kept session.
+        let silent = output(0, r#"{"type":"thread.started","thread_id":"t-1"}"#, "");
+        let start = Session::Start { picked: "unused" };
+        assert_eq!(Harness::Codex.answer(&silent, start), Err(Failed::Empty));
+        let failed = concat!(
+            r#"{"type":"thread.started","thread_id":"t-1"}"#,
+            "\n",
+            r#"{"type":"error","message":"model not supported"}"#,
+            "\n",
+            r#"{"type":"turn.failed","error":{"message":"the turn failed"}}"#,
+            "\n",
+        );
+        assert_eq!(
+            codex_answer(&output(1, failed, "noise")),
+            Err(Failed::Exit("exit 1: the turn failed".to_owned()))
+        );
+        assert_eq!(
+            codex_answer(&output(1, "", "banner\nno rollout found\n")),
+            Err(Failed::Exit("exit 1: no rollout found".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_session_is_dropped_from_the_answer_of_a_one_off_that_keeps_none() {
+        let result = r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"ok"}}"#;
+        let ran = output(0, result, "");
+        let session = |session| Harness::Agy.answer(&ran, session).unwrap().session;
+        assert_eq!(session(Session::None), None);
+        assert_eq!(
+            session(Session::Start { picked: "unused" }).as_deref(),
+            Some("c-1")
+        );
+    }
+
     #[test]
     fn agy_one_off_allows_reading_only_head_in_its_session_rule() {
         assert_eq!(
-            Harness::Agy.one_off("m", None, "review", None).args,
+            Harness::Agy
+                .one_off("m", None, "review", None, Session::None)
+                .args,
             [
                 "--input-format",
                 "stream-json",
@@ -954,7 +1143,9 @@ mod tests {
     #[test]
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
         let prompt = "two\nlines with \"quotes\" and 'these'";
-        let stdin = Harness::Agy.one_off("m", None, prompt, None).stdin;
+        let stdin = Harness::Agy
+            .one_off("m", None, prompt, None, Session::None)
+            .stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);
         let line: Value = serde_json::from_str(&text).unwrap();

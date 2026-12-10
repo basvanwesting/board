@@ -23,11 +23,13 @@ use std::str::FromStr;
 
 use crate::error::Error;
 use crate::git::{Git, Oid};
-use crate::harness::{Failed, Harness, Unavailable, find};
+use crate::harness::{Ask, Failed, Harness, Session, Unavailable, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
 use crate::review;
+use crate::run::run_id;
+use crate::session::Kept;
 
 /// The roster's path, relative to the board-data root.
 pub const FILE: &str = "agents.md";
@@ -380,29 +382,23 @@ impl Roster {
         path: Option<&OsStr>,
         notes: &dyn Fn(String),
     ) -> Result<String, Error> {
-        self.ask_with(command, pick, Input::Plain(prompt), cwd, path, notes)
-    }
-
-    pub(crate) fn review(
-        &self,
-        id: BriefId,
-        pick: &Pick,
-        prompt: &mut review::Prompt<'_>,
-        cwd: &Path,
-        path: Option<&OsStr>,
-        notes: &dyn Fn(String),
-    ) -> Result<String, Error> {
         self.ask_with(
-            OneOff::Review(id),
+            command,
             pick,
-            Input::Review(prompt),
+            Input::Plain(prompt),
             cwd,
             path,
             notes,
+            Sessions::None,
         )
+        .map(|asked| asked.text)
     }
 
-    fn ask_with(
+    /// As [`Roster::ask`], for a review too: the reviewer `sessions` names
+    /// is asked first, in its session, and the one that answers keeps a
+    /// session for the next call.
+    #[expect(clippy::too_many_arguments, reason = "one call site per command")]
+    pub(crate) fn ask_with(
         &self,
         command: OneOff,
         pick: &Pick,
@@ -410,11 +406,60 @@ impl Roster {
         cwd: &Path,
         path: Option<&OsStr>,
         notes: &dyn Fn(String),
-    ) -> Result<String, Error> {
+        sessions: Sessions<'_>,
+    ) -> Result<Asked, Error> {
         let mut failures = Vec::new();
         let mut blocked = false;
         let mut attempted = false;
-        for Try { agent, fallback } in self.order(command, pick, &mut random_words())? {
+        let mut order = self.order(command, pick, &mut random_words())?;
+        // The kept reviewer goes first, in its session, while today's
+        // selection still holds it: its role and tier are the order's, and
+        // so is whether its supplier is the fallback. If its turn fails,
+        // the order follows as if nothing was kept, that entry included:
+        // reuse is a preference, and a lost session is no lost reviewer.
+        let mut kept = None;
+        if let Sessions::Keep {
+            kept: Some(before),
+            another,
+        } = sessions
+        {
+            match order
+                .iter()
+                .position(|entry| entry.agent.name == before.agent)
+            {
+                None => notes(format!(
+                    "note: {} kept a review session but is no longer eligible, so selecting afresh",
+                    before.agent
+                )),
+                // Another reviewer was asked for: the one that answered
+                // before comes after the others of its kind (its own
+                // supplier's fallback entries stay last), so a second
+                // reviewer answers wherever the roster has one, and the
+                // same one, without its session, where it has none. A
+                // plain new draw would pick the same entry again whenever
+                // it is alone at the lowest fitting tier.
+                Some(at) if another => {
+                    let entry = order.remove(at);
+                    let end = order
+                        .iter()
+                        .rposition(|other| other.fallback == entry.fallback)
+                        .map_or(at, |last| last + 1);
+                    order.insert(end, entry);
+                }
+                Some(at) => kept = Some((order[at], Some(before.session.as_str()))),
+            }
+        }
+        let tries = kept
+            .into_iter()
+            .chain(order.iter().map(|entry| (*entry, None)));
+        // The kept reviewer, once a check before its launch passed it
+        // over: the same check would pass over its fresh try, so that try
+        // is left out and the entry is noted and counted once.
+        let mut passed_over = None;
+        for (Try { agent, fallback }, continued) in tries {
+            if passed_over == Some(agent.name.as_str()) {
+                continue;
+            }
             let diff_file = input.diff_file();
             // Claude's restricted Read refuses paths outside the launch
             // directory. In a linked worktree the spill lives outside it.
@@ -424,6 +469,9 @@ impl Roster {
                 let why = "the diff file is outside the checkout and Claude's restricted Read cannot open it";
                 notes(format!("note: {} passed over: {why}", agent.name));
                 failures.push(format!("{}: {why}", agent.name));
+                if continued.is_some() {
+                    passed_over = Some(agent.name.as_str());
+                }
                 continue;
             }
             let program = match agent.launchable(path, notes) {
@@ -436,6 +484,9 @@ impl Roster {
                         }
                     }
                     failures.push(format!("{}: {why}", agent.name));
+                    if continued.is_some() {
+                        passed_over = Some(agent.name.as_str());
+                    }
                     continue;
                 }
             };
@@ -443,28 +494,53 @@ impl Roster {
                 prompt.prepare()?;
             }
             attempted = true;
+            // Claude takes the id of a new session, and refuses one in use:
+            // a new one per try, as two entries can share the harness.
+            let picked = match (sessions, continued) {
+                (Sessions::Keep { .. }, None) => Some(run_id()?),
+                _ => None,
+            };
+            let session = match (continued, &picked) {
+                (Some(id), _) => Session::Continue(id),
+                (None, Some(picked)) => Session::Start { picked },
+                (None, None) => Session::None,
+            };
+            // The whole current input goes into a follow-up too: the draft
+            // or the diff changed since the session's last turn, and a
+            // failed follow-up falls back to a reader that saw nothing.
+            let text = match continued {
+                Some(_) => format!("{CONTINUED}\n\n{}", input.text()),
+                None => input.text().to_owned(),
+            };
             match agent
                 .harness
                 .ask(
                     &program,
                     cwd,
-                    &agent.model,
-                    agent.effort.as_deref(),
-                    input.text(),
-                    input.diff_file(),
+                    &Ask {
+                        model: &agent.model,
+                        effort: agent.effort.as_deref(),
+                        prompt: &text,
+                        diff_file: input.diff_file(),
+                        session,
+                    },
                 )
                 .and_then(|answer| {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));
                     }
-                    input
+                    let text = input
                         .verify(&answer.text)
                         .map(str::to_owned)
-                        .ok_or_else(|| Failed::Exit("did not read the diff file".to_owned()))
+                        .ok_or_else(|| Failed::Exit("did not read the diff file".to_owned()))?;
+                    Ok((text, answer.session))
                 }) {
-                Ok(text) => {
+                Ok((text, session)) => {
+                    if continued.is_some() {
+                        notes(format!("note: {} continued its review session", agent.name));
+                    }
                     notes(match (fallback, command) {
-                        (true, OneOff::Agent) => format!(
+                        (true, OneOff::Agent | OneOff::BriefReview(_)) => format!(
                             "answered by {}, of {}: the supplier --not-supplier names, \
                              as no other answered",
                             agent.name, agent.supplier
@@ -476,11 +552,26 @@ impl Roster {
                         ),
                         (false, _) => format!("answered by {}", agent.name),
                     });
-                    return Ok(text);
+                    return Ok(Asked {
+                        text,
+                        kept: session.map(|session| Kept {
+                            agent: agent.name.clone(),
+                            session,
+                        }),
+                    });
                 }
                 Err(failed) => {
-                    notes(format!("note: {} failed: {failed}", agent.name));
-                    failures.push(format!("{}: {}", agent.name, brief(&failed)));
+                    // A failed continue and a failed fresh try of the same
+                    // entry are two failures, told apart in both places.
+                    let (to_continue, continuing) = match continued {
+                        Some(_) => (" to continue its review session", " (continuing)"),
+                        None => ("", ""),
+                    };
+                    notes(format!(
+                        "note: {} failed{to_continue}: {failed}",
+                        agent.name
+                    ));
+                    failures.push(format!("{}{continuing}: {}", agent.name, brief(&failed)));
                 }
             }
         }
@@ -494,7 +585,31 @@ impl Roster {
     }
 }
 
-enum Input<'a, 'checkout> {
+/// What opens a follow-up turn in a kept session.
+const CONTINUED: &str = "This continues your earlier review in this session. The input below is \
+the current one and replaces what you were given before: judge it as it stands now.";
+
+/// Whether a review keeps a reviewer session, and the one kept before.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Sessions<'a> {
+    /// A one-off that leaves nothing behind.
+    None,
+    /// The reviewer that answers keeps a session. `kept` answered before:
+    /// it is asked first, in its session, or with `another` after the
+    /// other reviewers, without it.
+    Keep {
+        kept: Option<&'a Kept>,
+        another: bool,
+    },
+}
+
+/// An answer, and the session its reviewer kept for a follow-up.
+pub(crate) struct Asked {
+    pub(crate) text: String,
+    pub(crate) kept: Option<Kept>,
+}
+
+pub(crate) enum Input<'a, 'checkout> {
     Plain(&'a str),
     Review(&'a mut review::Prompt<'checkout>),
 }
@@ -526,13 +641,18 @@ impl Input<'_, '_> {
 #[derive(Clone, Copy)]
 pub enum OneOff {
     Agent,
+    /// The review of a worker run's build.
     Review(BriefId),
+    /// The fresh read of a brief's draft.
+    BriefReview(BriefId),
 }
 
 impl OneOff {
     fn role(self) -> Role {
         match self {
-            Self::Agent => Role::Agent,
+            // The fresh read is a reader's, as it was through `board agent`:
+            // which entries may take it is the roster's, unchanged.
+            Self::Agent | Self::BriefReview(_) => Role::Agent,
             Self::Review(_) => Role::Review,
         }
     }
@@ -543,6 +663,7 @@ impl fmt::Display for OneOff {
         match self {
             Self::Agent => f.write_str("agent"),
             Self::Review(id) => write!(f, "review {id}"),
+            Self::BriefReview(id) => write!(f, "review {id} --brief"),
         }
     }
 }

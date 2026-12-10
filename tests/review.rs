@@ -1,0 +1,753 @@
+//! The reviewer session a review stage keeps, through the binary: `board
+//! review <id>` for a worker run's build and `board review <id> --brief`
+//! for a draft's fresh read (owner, 2026-12-10, talks t47 and t48).
+//!
+//! The harnesses are fakes, as in `tests/agents.rs`, that keep a session
+//! the way the real ones do (trials of brief 115): claude takes the id it
+//! is given and prints text, codex prints events that name its thread, agy
+//! a result line that names its conversation. Each call's arguments and
+//! stdin are kept by number, and a session can be lost between calls.
+
+mod common;
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::{env, fs};
+
+use common::{Machine, Ran, World};
+
+/// The fakes' directory, the whole `PATH` but for git.
+fn bin(world: &World) -> PathBuf {
+    let bin = world.dir().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = env::var_os("PATH").expect("PATH set");
+    let git = env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| {
+            fs::metadata(git)
+                .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+        })
+        .expect("git installed");
+    std::os::unix::fs::symlink(std::path::absolute(git).unwrap(), bin.join("git")).unwrap();
+    bin
+}
+
+/// The start of every fake: the call's number in `n`, its arguments, stdin
+/// and directory kept under that number, and `continued` set when an
+/// argument is the harness's word for a session to continue.
+fn recording(word: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         n=0\n\
+         [ -f \"$0.n\" ] && read -r n < \"$0.n\"\n\
+         n=$((n+1))\n\
+         printf '%s\\n' \"$n\" > \"$0.n\"\n\
+         printf '%s\\0' \"$@\" > \"$0.args.$n\"\n\
+         /bin/cat > \"$0.stdin.$n\"\n\
+         pwd > \"$0.cwd.$n\"\n\
+         continued=no\n\
+         json=no\n\
+         for arg; do\n\
+         \x20   [ \"$arg\" = {word} ] && continued=yes\n\
+         \x20   [ \"$arg\" = --json ] && json=yes\n\
+         done\n\
+         lost=no\n\
+         [ $continued = yes ] && [ -e \"$0.lost\" ] && lost=yes\n\
+         answer=fresh\n\
+         [ $continued = yes ] && answer=continued\n"
+    )
+}
+
+fn executable(file: &Path, script: &str) {
+    fs::write(file, script).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Installs the three fakes. Each answers `fresh by <harness>` or
+/// `continued by <harness>`, and fails a continue as the real one fails an
+/// unknown id while `<harness>.lost` is there.
+fn fakes(bin: &Path) {
+    executable(
+        &bin.join("claude"),
+        &format!(
+            "{}\
+             if [ $lost = yes ]; then\n\
+             \x20   printf 'No conversation found with session ID: x\\n'\n\
+             \x20   exit 1\n\
+             fi\n\
+             printf '%s by claude\\n' \"$answer\"\n",
+            recording("--resume")
+        ),
+    );
+    // A new thread per start, numbered by the call; a resumed turn names
+    // the thread it resumed. Two agent messages: the last is the answer.
+    // Without `--json` it is the plain one-off: the last message alone.
+    executable(
+        &bin.join("codex"),
+        &format!(
+            "{}\
+             if [ $lost = yes ]; then\n\
+             \x20   printf 'Error: thread/resume: no rollout found for thread id x\\n' >&2\n\
+             \x20   exit 1\n\
+             fi\n\
+             if [ $json = no ]; then\n\
+             \x20   printf 'plain by codex\\n'\n\
+             \x20   exit 0\n\
+             fi\n\
+             thread=\"t-$n\"\n\
+             if [ $continued = yes ]; then\n\
+             \x20   for arg; do previous=$last; last=$arg; done\n\
+             \x20   thread=$previous\n\
+             fi\n\
+             printf '{{\"type\":\"thread.started\",\"thread_id\":\"%s\"}}\\n' \"$thread\"\n\
+             printf '{{\"type\":\"turn.started\"}}\\n'\n\
+             printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"I will read the diff first.\"}}}}\\n'\n\
+             printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"%s by codex\"}}}}\\n' \"$answer\"\n\
+             printf '{{\"type\":\"turn.completed\",\"usage\":{{}}}}\\n'\n",
+            recording("resume")
+        ),
+    );
+    executable(
+        &bin.join("agy"),
+        &format!(
+            "{}\
+             if [ $lost = yes ]; then\n\
+             \x20   printf '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"x\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"conversation \\\\\"x\\\\\" not found\"}}}}\\n'\n\
+             \x20   exit 1\n\
+             fi\n\
+             printf '{{\"event\":\"init\",\"conversation_id\":\"c-1\",\"init\":{{\"model\":\"m\"}}}}\\n'\n\
+             printf '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"%s by agy\\\\n\",\"num_turns\":1}}}}\\n' \"$answer\"\n",
+            recording("--conversation")
+        ),
+    );
+}
+
+/// How often a fake was called.
+fn calls(bin: &Path, name: &str) -> usize {
+    fs::read_to_string(bin.join(format!("{name}.n")))
+        .map_or(0, |count| count.trim().parse().unwrap())
+}
+
+/// The arguments of a fake's `call`, counted from 1.
+fn args(bin: &Path, name: &str, call: usize) -> Vec<String> {
+    let text = fs::read_to_string(bin.join(format!("{name}.args.{call}"))).unwrap();
+    text.strip_suffix('\0')
+        .unwrap()
+        .split('\0')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The prompt a fake's `call` was given: its stdin, or for agy the content
+/// of the one message on it.
+fn prompt(bin: &Path, name: &str, call: usize) -> String {
+    let stdin = fs::read_to_string(bin.join(format!("{name}.stdin.{call}"))).unwrap();
+    if name != "agy" {
+        return stdin;
+    }
+    let line: serde_json::Value = serde_json::from_str(&stdin).unwrap();
+    line["message"]["content"].as_str().unwrap().to_owned()
+}
+
+fn board(machine: &Machine, bin: &Path, cwd: &Path, args: &[&str], input: &str) -> Ran {
+    let mut child = machine
+        .command()
+        .env("PATH", bin)
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run board");
+    let _ = child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(input.as_bytes());
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().expect("wait for board");
+    Ran {
+        code: status.code().expect("an exit code"),
+        stdout,
+        stderr: String::from_utf8(stderr).unwrap(),
+    }
+}
+
+/// `board review <args>` in the project, as a worker calls it.
+fn review(a: &Machine, bin: &Path, args: &[&str], input: &str) -> (i32, String, String) {
+    let mut all = vec!["review"];
+    all.extend_from_slice(args);
+    let ran = board(a, bin, &a.proj(), &all, input);
+    (ran.code, String::from_utf8(ran.stdout).unwrap(), ran.stderr)
+}
+
+fn answered(by: &str, how: &str, notes: &str) -> (i32, String, String) {
+    (
+        0,
+        format!("{how} by {by}\n"),
+        format!("{notes}board: answered by rev\n"),
+    )
+}
+
+const CONTINUED: &str = "board: note: rev continued its review session\n";
+
+fn brief(a: &Machine, id: u32, header: &str) {
+    a.write(
+        &format!("proj/briefs/{id}-build.md"),
+        format!("id: {id}\nstatus: started\n{header}\n# Build\n\n## Task\nBuild it.\n"),
+    );
+}
+
+/// One reviewer on `harness`, and a builder of another supplier.
+fn roster(a: &Machine, harness: &str) {
+    a.write(
+        "agents.md",
+        format!(
+            "rev {harness} m low deep r review,agent\nbuilder claude m - fast b work\n\
+             planner claude m - deep p work\n"
+        ),
+    );
+}
+
+const CLAUDE_RESTRICTIONS: [&str; 16] = [
+    "--restricted",
+    "--tools",
+    "Read,Grep,Glob,Bash",
+    "--strict-mcp-config",
+    "--permission-mode",
+    "dontAsk",
+    "--allowedTools",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git status:*)",
+    "--disallowedTools",
+    "Bash(*--output*)",
+    "<session flag>",
+    "<session id>",
+    "--output-format",
+];
+
+/// The call that starts a session and the one that continues `session`:
+/// what makes the one-off read-only is in both, whole.
+fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
+    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+    match harness {
+        "claude" => {
+            let call = |flag: &str| {
+                let mut call = vec!["-p", "--model", "m", "--effort", "low"];
+                call.extend(CLAUDE_RESTRICTIONS);
+                call.push("text");
+                call.iter()
+                    .map(|word| match *word {
+                        "<session flag>" => flag.to_owned(),
+                        "<session id>" => session.to_owned(),
+                        word => word.to_owned(),
+                    })
+                    .collect()
+            };
+            (call("--session-id"), call("--resume"))
+        }
+        "codex" => (
+            words(&[
+                "exec",
+                "-m",
+                "m",
+                "-c",
+                "model_reasoning_effort=low",
+                "-s",
+                "read-only",
+                "--skip-git-repo-check",
+                "--json",
+                "-",
+            ]),
+            words(&[
+                "exec",
+                "-s",
+                "read-only",
+                "--skip-git-repo-check",
+                "resume",
+                "-m",
+                "m",
+                "-c",
+                "model_reasoning_effort=low",
+                "--json",
+                session,
+                "-",
+            ]),
+        ),
+        "agy" => {
+            let settings = r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#;
+            let start = [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "m",
+                "--effort",
+                "low",
+            ];
+            (
+                words(&[&start[..], &["--settings", settings]].concat()),
+                words(
+                    &[
+                        &start[..],
+                        &["--conversation", session, "--settings", settings],
+                    ]
+                    .concat(),
+                ),
+            )
+        }
+        other => panic!("no harness {other}"),
+    }
+}
+
+/// The session a fake's start call made: claude's is the id it was given.
+fn session_of(bin: &Path, harness: &str, call: usize) -> String {
+    match harness {
+        "claude" => {
+            let args = args(bin, harness, call);
+            let at = args.iter().position(|arg| arg == "--session-id").unwrap();
+            args[at + 1].clone()
+        }
+        "codex" => format!("t-{call}"),
+        _ => "c-1".to_owned(),
+    }
+}
+
+/// Per harness, the build review of one worker run: the first call starts
+/// a session, a follow-up continues it with the same read-only call and
+/// the current note and diff, `--fresh` selects afresh, and a session the
+/// harness lost costs a note, not the review.
+#[test]
+fn each_harness_continues_its_review_session_read_only_with_the_current_input() {
+    for harness in ["claude", "codex", "agy"] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        fakes(&bin);
+        roster(&a, harness);
+        brief(&a, 1, "agent: builder\nrun: r1\n");
+        fs::write(a.proj().join("pending"), "first\n").unwrap();
+
+        assert_eq!(
+            review(&a, &bin, &["1"], ""),
+            answered(harness, "fresh", ""),
+            "{harness}"
+        );
+        let session = session_of(&bin, harness, 1);
+        let (start, resume) = expected(harness, &session);
+        assert_eq!(args(&bin, harness, 1), start, "{harness}");
+        let first = prompt(&bin, harness, 1);
+        assert!(first.contains("+first"), "{first}");
+        assert!(!first.contains("continues your earlier review"), "{first}");
+
+        // Round two: the diff changed and the builder says what it did.
+        fs::write(a.proj().join("pending"), "second\n").unwrap();
+        assert_eq!(
+            review(&a, &bin, &["1", "--note"], "Fixed finding 1."),
+            answered(harness, "continued", CONTINUED),
+            "{harness}"
+        );
+        assert_eq!(args(&bin, harness, 2), resume, "{harness}");
+        let second = prompt(&bin, harness, 2);
+        for part in [
+            "This continues your earlier review in this session.",
+            "Edit nothing and run nothing that writes.",
+            "## Task\nBuild it.",
+            "Fixed finding 1.",
+            "+second",
+        ] {
+            assert!(second.contains(part), "{harness}: no {part} in {second}");
+        }
+        assert!(!second.contains("+first"), "{harness}: {second}");
+        if harness == "agy" {
+            assert!(
+                second.starts_with("This is a read-only one-off: change no files"),
+                "{second}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(bin.join(format!("{harness}.cwd.2"))).unwrap(),
+            format!("{}\n", a.proj().display())
+        );
+
+        // Another reviewer on request: a new session, which the next call
+        // continues in place of the first.
+        assert_eq!(
+            review(&a, &bin, &["1", "--fresh"], ""),
+            answered(harness, "fresh", ""),
+            "{harness}"
+        );
+        let renewed = session_of(&bin, harness, 3);
+        assert_eq!(args(&bin, harness, 3), expected(harness, &renewed).0);
+        if harness != "agy" {
+            assert_ne!(renewed, session, "{harness}");
+        }
+        assert_eq!(
+            review(&a, &bin, &["1"], ""),
+            answered(harness, "continued", CONTINUED),
+            "{harness}"
+        );
+        assert_eq!(args(&bin, harness, 4), expected(harness, &renewed).1);
+
+        // The harness no longer has the session: the continue fails, the
+        // selection starts over and its answer is the review.
+        fs::write(bin.join(format!("{harness}.lost")), "").unwrap();
+        let (code, stdout, stderr) = review(&a, &bin, &["1"], "");
+        assert_eq!(
+            (code, stdout.as_str()),
+            (0, format!("fresh by {harness}\n").as_str()),
+            "{harness}: {stderr}"
+        );
+        let (failed, answered_by) = stderr.split_once('\n').unwrap();
+        assert!(
+            failed.starts_with("board: note: rev failed to continue its review session: "),
+            "{harness}: {stderr}"
+        );
+        assert!(
+            ["not found", "No conversation found", "no rollout found"]
+                .iter()
+                .any(|why| failed.contains(why)),
+            "{harness}: {stderr}"
+        );
+        assert_eq!(answered_by, "board: answered by rev\n");
+        assert_eq!(calls(&bin, harness), 6, "{harness}");
+        assert_eq!(args(&bin, harness, 5), expected(harness, &renewed).1);
+        let last = session_of(&bin, harness, 6);
+        assert_eq!(args(&bin, harness, 6), expected(harness, &last).0);
+        let fresh = prompt(&bin, harness, 6);
+        assert!(!fresh.contains("continues your earlier review"), "{fresh}");
+    }
+}
+
+/// A session is one project's, one brief's, one stage's and one worker
+/// run's: a call outside that scope starts afresh and leaves the kept
+/// session to its own scope.
+#[test]
+fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 2, "agent: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    let fresh = || answered("codex", "fresh", "");
+    let continued = || answered("codex", "continued", CONTINUED);
+    let thread = |call: usize| {
+        let args = args(&bin, "codex", call);
+        args.contains(&"resume".to_owned())
+            .then(|| args[args.len() - 2].clone())
+    };
+
+    assert_eq!(review(&a, &bin, &["1"], ""), fresh());
+    // Another brief, of the same builder and run id.
+    assert_eq!(review(&a, &bin, &["2"], ""), fresh());
+    assert_eq!(thread(2), None);
+    // The other stage of the same brief, and its own follow-up.
+    let draft = ["1", "--brief", "--not-supplier", "p"];
+    assert_eq!(review(&a, &bin, &draft, "Read the draft."), fresh());
+    assert_eq!(thread(3), None);
+    assert_eq!(review(&a, &bin, &draft, "Read it again."), continued());
+    assert_eq!(thread(4).as_deref(), Some("t-3"));
+    // Each kept its own.
+    assert_eq!(review(&a, &bin, &["1"], ""), continued());
+    assert_eq!(thread(5).as_deref(), Some("t-1"));
+    assert_eq!(review(&a, &bin, &["2"], ""), continued());
+    assert_eq!(thread(6).as_deref(), Some("t-2"));
+
+    // A restart: the same worker agent, a new run.
+    brief(&a, 1, "agent: builder\nrun: r2\n");
+    assert_eq!(review(&a, &bin, &["1"], ""), fresh());
+    assert_eq!(thread(7), None);
+    assert_eq!(review(&a, &bin, &["1"], ""), continued());
+    assert_eq!(thread(8).as_deref(), Some("t-7"));
+    // The draft's reader is no run's.
+    assert_eq!(review(&a, &bin, &draft, "And again."), continued());
+    assert_eq!(thread(9).as_deref(), Some("t-3"));
+
+    // Another project with a brief of the same number, builder and run.
+    let other = a.repository("Work/other");
+    a.git(&other, ["commit", "-q", "--allow-empty", "-m", "start"]);
+    a.write(
+        "other/briefs/1-build.md",
+        "id: 1\nstatus: started\nagent: builder\nrun: r2\n\n# Build\n\n## Task\nBuild it.\n",
+    );
+    fs::write(other.join("pending"), "first\n").unwrap();
+    let ran = board(&a, &bin, &other, &["review", "1"], "");
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (0, &b"fresh by codex\n"[..], "board: answered by rev\n")
+    );
+    assert_eq!(thread(10), None);
+    assert_eq!(review(&a, &bin, &["1"], ""), continued());
+    assert_eq!(thread(11).as_deref(), Some("t-7"));
+}
+
+/// Without `run:` nothing tells a session from an earlier run's: every
+/// call is the plain one-off, said in a note, and none is continued.
+#[test]
+fn a_build_review_without_a_run_id_keeps_no_session() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
+
+    brief(&a, 1, "agent: builder\n");
+    let plain = [
+        "exec",
+        "-m",
+        "m",
+        "-c",
+        "model_reasoning_effort=low",
+        "-s",
+        "read-only",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "-",
+    ];
+    for call in [2, 3] {
+        assert_eq!(
+            review(&a, &bin, &["1"], ""),
+            answered(
+                "codex",
+                "plain",
+                "board: note: review 1: its header has no `run:`, so no review session is kept\n"
+            )
+        );
+        assert_eq!(args(&bin, "codex", call), plain);
+    }
+    // The calls without a run id left the record of run `r1` alone: it is
+    // still that run's when the header names it again.
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        answered("codex", "continued", CONTINUED)
+    );
+    assert_eq!(args(&bin, "codex", 4)[10], "t-1");
+}
+
+/// The fresh read of a draft: a deep reader, the planner's supplier last,
+/// the caller's prompt whole, in the calling directory.
+#[test]
+fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    a.write(
+        "agents.md",
+        "own claude m - deep p agent\n\
+         shallow agy m - standard r agent\n\
+         reviewer agy m - deep r review\n\
+         rev codex m low deep r agent\n",
+    );
+    a.write("proj/briefs/1-plan.md", "id: 1\nstatus: draft\n\n# Plan\n");
+    let cwd = a.proj().join("sub");
+    fs::create_dir(&cwd).unwrap();
+    let draft = ["review", "1", "--brief", "--not-supplier", "p"];
+    let ran = board(&a, &bin, &cwd, &draft, "Source and draft.\n");
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (0, &b"fresh by codex\n"[..], "board: answered by rev\n")
+    );
+    assert_eq!(calls(&bin, "claude") + calls(&bin, "agy"), 0);
+    assert_eq!(prompt(&bin, "codex", 1), "Source and draft.\n");
+    assert_eq!(
+        fs::read_to_string(bin.join("codex.cwd.1")).unwrap(),
+        format!("{}\n", cwd.display())
+    );
+    let ran = board(&a, &bin, &cwd, &draft, "Source and the draft as fixed.\n");
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            &b"continued by codex\n"[..],
+            format!("{CONTINUED}board: answered by rev\n").as_str()
+        )
+    );
+    let second = prompt(&bin, "codex", 2);
+    assert!(
+        second.starts_with("This continues your earlier review in this session."),
+        "{second}"
+    );
+    assert!(
+        second.ends_with("\n\nSource and the draft as fixed.\n"),
+        "{second}"
+    );
+
+    // The planner's own supplier, when no other answers: named as such.
+    fs::remove_file(bin.join("codex")).unwrap();
+    let ran = board(
+        &a,
+        &bin,
+        &cwd,
+        &["review", "1", "--brief", "--fresh", "--not-supplier", "p"],
+        "Source and draft.\n",
+    );
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            &b"fresh by claude\n"[..],
+            "board: note: rev passed over: codex is not installed\n\
+             board: answered by own, of p: the supplier --not-supplier names, as no other answered\n"
+        )
+    );
+
+    // Refused before any reader starts: no such brief, and no prompt.
+    let calls_before = calls(&bin, "claude");
+    let missing = board(&a, &bin, &cwd, &["review", "9", "--brief"], "Source.\n");
+    assert_eq!(missing.code, 1, "{}", missing.stderr);
+    assert!(
+        missing.stderr.contains("review 9 --brief"),
+        "{}",
+        missing.stderr
+    );
+    let empty = board(&a, &bin, &cwd, &["review", "1", "--brief"], "");
+    assert_eq!(empty.code, 2, "{}", empty.stderr);
+    assert_eq!(calls(&bin, "claude"), calls_before);
+}
+
+/// The kept reviewer left the roster's selection: a note, and a fresh one.
+#[test]
+fn a_kept_reviewer_no_longer_eligible_is_replaced_by_a_fresh_selection() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
+    a.write(
+        "agents.md",
+        "rev codex m low deep r agent\nnext agy m low deep r review\nbuilder claude m - fast b work\n",
+    );
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        (
+            0,
+            "fresh by agy\n".to_owned(),
+            "board: note: rev kept a review session but is no longer eligible, so selecting afresh\n\
+             board: answered by next\n"
+                .to_owned()
+        )
+    );
+    assert_eq!(calls(&bin, "codex"), 1);
+}
+
+/// `--fresh` asks for another reviewer, so the one that answered before
+/// goes after the others: a new draw alone would pick it again whenever
+/// it is the only entry at the lowest fitting tier.
+#[test]
+fn fresh_asks_the_other_reviewers_before_the_one_that_answered() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    a.write(
+        "agents.md",
+        "low codex m low fast r review\nhigh agy m low deep s review\n\
+         own claude m - deep b review\nbuilder claude m - fast b work\n",
+    );
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    let by = |harness: &str, name: &str, how: &str, notes: &str| {
+        (
+            0,
+            format!("{how} by {harness}\n"),
+            format!("{notes}board: answered by {name}\n"),
+        )
+    };
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        by("codex", "low", "fresh", "")
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            review(&a, &bin, &["1", "--fresh"], ""),
+            by("agy", "high", "fresh", "")
+        );
+        assert_eq!(
+            review(&a, &bin, &["1"], ""),
+            by(
+                "agy",
+                "high",
+                "continued",
+                "board: note: high continued its review session\n"
+            )
+        );
+        assert_eq!(
+            review(&a, &bin, &["1", "--fresh"], ""),
+            by("codex", "low", "fresh", "")
+        );
+    }
+    // The builder's own supplier stays the last resort.
+    assert_eq!(calls(&bin, "claude"), 0);
+}
+
+/// The kept reviewer cannot start: noted and counted once, not once for
+/// its session and once more for its place in the selection. And a
+/// reviewer whose continue and fresh try both fail is named for each.
+#[test]
+fn a_kept_reviewer_that_cannot_start_is_passed_over_once() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
+
+    executable(
+        &bin.join("codex"),
+        "#!/bin/sh\n/bin/cat > /dev/null\nexit 1\n",
+    );
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        (
+            4,
+            String::new(),
+            "board: note: rev failed to continue its review session: exit 1\n\
+             board: note: rev failed: exit 1\n\
+             board: review 1: no agent answered (rev (continuing): failed; rev: failed)\n"
+                .to_owned()
+        )
+    );
+    // Once too when another entry is passed over between its two places:
+    // `first` is of a lower tier, so it comes before `rev` in the order.
+    a.write(
+        "agents.md",
+        "first agy m low fast s review\nrev codex m low deep r review,agent\n\
+         builder claude m - fast b work\n",
+    );
+    fs::remove_file(bin.join("codex")).unwrap();
+    fs::remove_file(bin.join("agy")).unwrap();
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        (
+            4,
+            String::new(),
+            "board: note: rev passed over: codex is not installed\n\
+             board: note: first passed over: agy is not installed\n\
+             board: review 1: no agent answered (rev: codex is not installed; \
+             first: agy is not installed)\n"
+                .to_owned()
+        )
+    );
+}

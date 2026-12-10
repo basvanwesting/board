@@ -54,6 +54,12 @@ pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String
 
 /// The launch prompt is the source of the protocol so queued briefs pick
 /// up review changes without edits to their stored text (talk t37).
+///
+/// Its review bullet says outright that it replaces the global
+/// instructions' review rules (owner, 2026-12-10, talks t47 and t48):
+/// those describe one session with its own subagent and one reviewer,
+/// and a worker reading both would otherwise follow the stricter one,
+/// as the mixed `Reviewed-by:` trailers of earlier builds showed.
 pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harness) -> String {
     let claim = if restart {
         format!(
@@ -129,10 +135,17 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          never its value; do not repeat or copy the value elsewhere. A key can be rotated; an \
          unreported leak is the real damage. Reporting it is the right resolution: do not hide \
          it, silently clean it up or omit it from the report or block.\n\
-         - Run `board review {id}` here, even for trivial edits. It tries other suppliers at \
-         your tier or above first. For round two or a commit message claim check, run \
-         `board review {id} --note` with findings and resolutions or the draft commit message \
-         on stdin. Name the reviewer in commit and report. If your supplier answered, include \
+         - Review: on a board brief this bullet replaces the review rules of your global \
+         instructions, which are written for a standalone session (its own subagent, one \
+         reviewer for diff and message). Run `board review {id}` here, even for trivial edits. \
+         It tries other suppliers at your tier or above first. For round two or a commit \
+         message claim check, run `board review {id} --note` with findings and resolutions or \
+         the draft commit message on stdin. Within this run a follow-up continues the \
+         reviewer's session when it can, for its warm context, and selects afresh when it \
+         cannot. Whenever you want another reviewer, for any reason, ask for one with \
+         `board review {id} --fresh` or `board review {id} --fresh --note`. Each commit carries \
+         one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, its message \
+         check included, and no other review trailer. If your supplier answered, include \
          stderr for agents skipped or failed. If none answered or started, give a fresh harness \
          subagent the output of `board review {id} --prompt` or \
          `board review {id} --prompt --note` and report why.\n\
@@ -146,7 +159,8 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          - Out-of-scope findings: don't fix (except pre-existing failure above); list in the \
          report.\n\
          - Done: `board report {id} --reviewer <name>` (stdin: commands/results, not doable, \
-         {report_details}, fixes outside Design, out-of-scope findings). Take names after \
+         {report_details}, fixes outside Design, out-of-scope findings). Name every reviewer \
+         of the build, across its commits, once each in review order. Take names after \
          stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for \
          harness fallback. Comma-separate names. Omit the flag for unreviewed not-built \
          reports. Stop.\n\

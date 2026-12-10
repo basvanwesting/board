@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use board::board::{ReviewStage, Reviewing};
 use board::roster::{OneOff, Pick, Roster, Tier};
 use board::run::{Asked, Setting, state_dir};
 use board::talk::TalkStatus;
@@ -250,7 +251,10 @@ enum Command {
         not_supplier: Option<String>,
     },
     /// Ask for a brief's review of this checkout's pending diff, at the
-    /// builder's tier or above, with other suppliers first
+    /// builder's tier or above, with other suppliers first; with --brief,
+    /// for the fresh read of its draft. A follow-up in the same stage (and,
+    /// for a build, the same worker run) continues the reviewer's session
+    /// when it can, and selects afresh when it cannot
     Review {
         /// The brief's number, like 128
         id: BriefId,
@@ -260,6 +264,17 @@ enum Command {
         /// Print the review prompt with the diff inline, without starting a reviewer
         #[arg(long)]
         prompt: bool,
+        /// Ask another reviewer: the stage's session is not continued, and
+        /// the reviewer that answered before comes after the others
+        #[arg(long, conflicts_with = "prompt")]
+        fresh: bool,
+        /// The fresh read of the brief's draft by a deep reader: stdin is
+        /// the prompt, stdout the answer alone
+        #[arg(long, conflicts_with_all = ["note", "prompt"])]
+        brief: bool,
+        /// With --brief: readers of this supplier last, after every other
+        #[arg(long, requires = "brief", value_name = "SUPPLIER")]
+        not_supplier: Option<String>,
     },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
@@ -559,11 +574,27 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             };
             Run::Agent(pick, stdin_prompt("agent")?)
         }
-        Some(Command::Review { id, note, prompt }) => Run::Review(
+        Some(Command::Review {
             id,
-            note.then(|| stdin_prompt("review --note")).transpose()?,
+            note,
             prompt,
-        ),
+            fresh,
+            brief,
+            not_supplier,
+        }) => {
+            let stage = if brief {
+                Reviewed::Brief {
+                    prompt: stdin_prompt("review --brief")?,
+                    not_supplier,
+                }
+            } else {
+                Reviewed::Build {
+                    note: note.then(|| stdin_prompt("review --note")).transpose()?,
+                    preview: prompt,
+                }
+            };
+            Run::Review(id, stage, fresh)
+        }
     };
     // A note is written as it comes, before the command goes on: `waiting
     // for lock` has to show while the command waits.
@@ -616,10 +647,36 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
-        Run::Review(id, note, preview) => {
-            let result = board.review(id, note.as_deref(), preview, path.as_deref(), &|note| {
-                complain(&note)
-            })?;
+        Run::Review(id, stage, fresh) => {
+            let (stage, preview) = match &stage {
+                Reviewed::Build { note, preview } => (
+                    ReviewStage::Build {
+                        note: note.as_deref(),
+                        preview: *preview,
+                    },
+                    *preview,
+                ),
+                Reviewed::Brief {
+                    prompt,
+                    not_supplier,
+                } => (
+                    ReviewStage::Brief {
+                        prompt,
+                        not_supplier: not_supplier.as_deref(),
+                    },
+                    false,
+                ),
+            };
+            let result = board.review(
+                id,
+                &Reviewing {
+                    stage,
+                    fresh,
+                    state: &state,
+                    path: path.as_deref(),
+                    notes: &|note| complain(&note),
+                },
+            )?;
             if preview {
                 Ok((result.into_bytes(), Exit::Ok))
             } else {
@@ -805,6 +862,18 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
 }
 
 /// A command line that says what to do.
+/// The stage `board review` was asked for, with what stdin gave it.
+enum Reviewed {
+    Build {
+        note: Option<String>,
+        preview: bool,
+    },
+    Brief {
+        prompt: String,
+        not_supplier: Option<String>,
+    },
+}
+
 enum Run {
     Tui,
     Ls(Selection),
@@ -837,7 +906,7 @@ enum Run {
     Migrate,
     Agents,
     Agent(Pick, String),
-    Review(BriefId, Option<String>, bool),
+    Review(BriefId, Reviewed, bool),
 }
 
 /// `retitle`: what the command line alone rules out is a usage error, before
@@ -1525,7 +1594,11 @@ mod docs {
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
-    const FRESH_READ: &str = "board agent --tier deep --not-supplier <supplier>";
+    const FRESH_READ: &str = "board review <id> --brief --not-supplier <supplier>";
+    const ANOTHER_READER: &str = "board review <id> --brief --fresh --not-supplier <supplier>";
+    /// The fresh read before a follow-up could continue it: a one-off,
+    /// which keeps no session.
+    const ONE_OFF_READ: &str = "board agent --tier deep --not-supplier <supplier>";
     /// A codex run ends its subagents at its exit (brief 63).
     const WAIT: &str = "Wait for your own subagents before you report";
     /// How `my-run` starts a run.
@@ -1540,8 +1613,21 @@ mod docs {
     /// command to be named.
     fn missing_parts(plan: &str, run: &str) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if !names(section(plan, "Fresh read"), FRESH_READ) {
+        let fresh_read = section(plan, "Fresh read");
+        if !names(fresh_read, FRESH_READ) || names(fresh_read, ONE_OFF_READ) {
             missing.push("Fresh read");
+        }
+        if !names(fresh_read, ANOTHER_READER) {
+            missing.push("Fresh read: another reader");
+        }
+        // Board's process governs the review of board work (talk t47).
+        for part in [
+            "overrides the review rules of your global instructions",
+            "continues that reader's session when it can",
+        ] {
+            if !fresh_read.contains(part) {
+                missing.push(part);
+            }
         }
         // In `my-run`'s Loop, where a run is started and continued: the
         // start, said as such (step 1 names `board run` in passing too), and
@@ -1620,10 +1706,24 @@ mod docs {
                         prompt.contains("do not repeat or copy the value elsewhere"),
                         "{prompt}"
                     );
+                    assert!(names(&prompt, "board review 128 --fresh"), "{prompt}");
                     assert!(
-                        prompt.contains("Name the reviewer in commit and report."),
+                        names(&prompt, "board review 128 --fresh --note"),
                         "{prompt}"
                     );
+                    // Board's review governs a board brief (talks t47, t48):
+                    // its precedence, the preferred session and attribution.
+                    for part in [
+                        "this bullet replaces the review rules of your global instructions",
+                        "a follow-up continues the reviewer's session when it can",
+                        "Whenever you want another reviewer, for any reason,",
+                        "one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, \
+                         its message check included",
+                        "Name every reviewer of the build, across its commits, once each in \
+                         review order.",
+                    ] {
+                        assert!(prompt.contains(part), "no {part:?} in {prompt}");
+                    }
                     assert!(
                         prompt.contains("Take names after stderr's `answered by`"),
                         "{prompt}"

@@ -262,6 +262,12 @@ fn run_board(command: &mut std::process::Command, input: &str) -> Ran {
     }
 }
 
+/// What a build review says of a brief without `run:`, as these fixtures
+/// are: it keeps no reviewer session, so each call is the plain one-off
+/// (`a_build_review_without_a_run_id_keeps_no_session` in `tests/review.rs`).
+const NO_RUN: &str =
+    "board: note: review 1: its header has no `run:`, so no review session is kept\n";
+
 fn review_fixture(a: &Machine, builder: &str) {
     a.write(
         "proj/briefs/1-build.md",
@@ -535,7 +541,7 @@ codex-fast codex gpt-mini - fast openai work,review,agent
         (
             0,
             ANSWER.stdout.as_bytes(),
-            "board: answered by claude-std\n"
+            format!("{NO_RUN}board: answered by claude-std\n").as_str()
         )
     );
     assert_eq!(args(&bin, "agy"), None);
@@ -561,7 +567,11 @@ codex-fast codex gpt-mini - fast openai work,review,agent
         (
             0,
             ANSWER.stdout.as_bytes(),
-            "board: answered by codex-fast\n"
+            format!(
+                "{}board: answered by codex-fast\n",
+                NO_RUN.replace("review 1", "review 2")
+            )
+            .as_str()
         )
     );
     assert_eq!(args(&bin, "agy"), None);
@@ -878,7 +888,10 @@ printf 'Looks right.\n'
 "##,
     );
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
-    assert_eq!(ran.stderr, "board: answered by claude-fast\n");
+    assert_eq!(
+        ran.stderr,
+        format!("{NO_RUN}board: answered by claude-fast\n")
+    );
     assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
 }
 
@@ -906,7 +919,7 @@ fn agy_review_is_credited_when_no_command_ran_and_it_answered() {
         },
     );
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
-    assert_eq!(ran.stderr, "board: answered by agy-fast\n");
+    assert_eq!(ran.stderr, format!("{NO_RUN}board: answered by agy-fast\n"));
     assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
 }
 
@@ -937,17 +950,22 @@ fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
         (
             0,
             ANSWER.stdout.as_bytes(),
-            "board: note: claude-fast failed: exit 1: banner and transcript\n\
-          board: answered by codex-fast, of openai: review by the builder's own supplier, \
-          a fallback to report as no other answered\n"
+            format!(
+                "{NO_RUN}board: note: claude-fast failed: exit 1: banner and transcript\n\
+                 board: answered by codex-fast, of openai: review by the builder's own supplier, \
+                 a fallback to report as no other answered\n"
+            )
+            .as_str()
         )
     );
     fake(&bin, "codex", &failure);
     assert_eq!(
         review().failed(4),
-        "board: note: claude-fast failed: exit 1: banner and transcript\n\
-         board: note: codex-fast failed: exit 1: banner and transcript\n\
-         board: review 1: no agent answered (claude-fast: failed; codex-fast: failed)\n"
+        format!(
+            "{NO_RUN}board: note: claude-fast failed: exit 1: banner and transcript\n\
+             board: note: codex-fast failed: exit 1: banner and transcript\n\
+             board: review 1: no agent answered (claude-fast: failed; codex-fast: failed)\n"
+        )
     );
 }
 

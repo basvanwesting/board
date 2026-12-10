@@ -139,6 +139,8 @@ The tool is the only thing that runs git in the board-data clone, and it pushes:
 
 A full brief has two stages. A planner writes the brief and a fresh reader checks it, then a worker builds it and a reviewer checks the build. A light brief starts at the work stage. Each check tries other suppliers first, then the writer's supplier if nobody else answers. If the roster yields no answer, the caller uses a fresh subagent in its own harness. The planner and worker record who answered in the brief's header.
 
+Board's review replaces the review rules of the user's global instructions for board work: those describe a single session with its own subagent. Each brief's fresh read and each worker run's build review starts with a fresh selection. A follow-up in that stage, such as round two or a commit message check, continues the session of the reviewer that answered before, for its warm context. That is a preference: the caller can ask for another reviewer at any time, and a session that cannot be continued gives way to a fresh selection. A commit carries one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, and the report names every reviewer of the build in review order.
+
 Board coordinates the claim, agent selection, review prompt and diff. The harness supplies the judgment and enforces its own permissions. The owner sets which roles each roster entry may take, and Board checks whether the harness can start in the calling shell.
 
 ### Roles
@@ -181,8 +183,10 @@ Use the roster to admit backends with the permissions each role needs. Install t
 
 When choosing by tier, Board starts at the requested tier and works upward. At each tier it shuffles suppliers, then shuffles the entries within each supplier and tries them together. When a supplier goes last, Board tries other suppliers at every fitting tier before considering that supplier.
 
-- `board agent <name>` asks that entry regardless of its roles. `board agent --tier <tier>` tries entries with the reader role. Use `board agent --tier <tier> --not-supplier <supplier>` to put one supplier last. For a full brief's fresh read, the planner asks for `deep` and puts the planner's supplier last. These commands read the prompt on stdin, run in the calling directory and need no project.
+- `board agent <name>` asks that entry regardless of its roles. `board agent --tier <tier>` tries entries with the reader role. Use `board agent --tier <tier> --not-supplier <supplier>` to put one supplier last. These commands read the prompt on stdin, run in the calling directory, keep no session and need no project.
 - `board review <id>` tries entries with the reviewer role at the builder's current roster tier or above, with the builder's supplier last. It uses the builder named in the brief's `agent:` header. If the brief has no `agent:`, choose a reviewer with `board agent <name>`.
+- `board review <id> --brief --not-supplier <supplier>` is a full brief's fresh read. It reads the planner's prompt on stdin and tries `deep` entries with the reader role in the calling directory, with the planner's supplier last.
+- A second `board review <id>` in the same worker run, or a second `board review <id> --brief` for the same brief, first asks the reviewer that answered before, in its session, and says so on stderr (`note: <name> continued its review session`). Board sends the whole current input again. If that session fails, or the reviewer is no longer eligible, Board notes it and selects as on a first call. `board review <id> --fresh` and `board review <id> --brief --fresh` ask for another reviewer: Board does not continue the session and tries the reviewer that answered before after the other eligible ones, with the writer's supplier still last. It answers again when no other supplier's reviewer does. A session belongs to one project, brief, stage, directory and, for a build, the run in the brief's `run:`; a build review of a brief without `run:` keeps none. The record is a file under `$XDG_STATE_HOME/board/reviews/` (default `~/.local/state`).
 - `board run` tries entries with the worker role from the brief's requested tier upward and starts the first that passes the launch check. All suppliers are eligible, including the planner's. `board run --restart <id>` prefers another supplier, then another worker from the previous supplier, then the previous worker if still eligible. Each preference uses the same tier and shuffle rules.
 
 ```sh
@@ -225,7 +229,7 @@ The planner's instructions that go with the tool are two skills, for any of the 
 
 ### Global instructions
 
-The authorizations stay in the user's global instructions; this README records what the tool needs from them. They must authorize the tool's push of its own board-data repository and let a worker carrying out an approved brief commit when green without asking. They also need a commit loop with fresh-eyes review for the Worker protocol to use.
+The authorizations stay in the user's global instructions; this README records what the tool needs from them. They must authorize the tool's push of its own board-data repository and let a worker carrying out an approved brief commit when green without asking. They also need a commit loop for the Worker protocol to use. On a board brief the protocol's review step, `board review <id>`, replaces that loop's own.
 
 ## Development
 
