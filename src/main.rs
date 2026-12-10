@@ -1728,6 +1728,16 @@ mod docs {
                         prompt.contains("Take names after stderr's `answered by`"),
                         "{prompt}"
                     );
+                    // A deep review outlasts a harness's 10-minute command cap
+                    // (brief 115), which kills it with no output.
+                    assert!(
+                        prompt.contains("A deep review can run past 10 minutes"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("wait on a background review, or on short waits"),
+                        "{prompt}"
+                    );
                     assert!(
                         names(&prompt, "board report 128 --reviewer <name>"),
                         "{prompt}"

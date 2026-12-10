@@ -148,7 +148,10 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          check included, and no other review trailer. If your supplier answered, include \
          stderr for agents skipped or failed. If none answered or started, give a fresh harness \
          subagent the output of `board review {id} --prompt` or \
-         `board review {id} --prompt --note` and report why.\n\
+         `board review {id} --prompt --note` and report why. A deep review can run past 10 \
+         minutes, and a harness that caps a command there kills the review with stderr still \
+         empty. Keep every command under the cap: wait on a background review, or on short \
+         waits that return a live handle, until it ends. A killed review is no answer.\n\
          - Wait for your own subagents before you report (some harnesses kill them on exit).\n\
          - Commit when green without asking; every commit carries trailer `Brief: {id}`. Never \
          commit red. If a test also fails at `base:`, you found its cause and the fix is small \
