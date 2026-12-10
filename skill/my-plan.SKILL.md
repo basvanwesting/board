@@ -30,6 +30,8 @@ Planners and runners must run board writes sequentially; concurrent writes conte
 
 Use normal execution when the active harness permits the access a command needs. If it is known to exclude access to `~/Work/board-data`, request harness approval before the first attempt, including for reads such as `board ls`, `board show <id>` or `board agents`; if a normal read reveals that exclusion, retry through approval. Before the first write or sync attempt (for example `board run`, `board file <id>` or `board sync`), request approval when required. Ask the user if the harness cannot request it.
 
+An approval covers the `board` call it was requested for and the board-data access that call makes. It does not widen the sandbox for other commands. A board write or sync pushes board-data and can take about 5 s: if the harness backgrounds a command after a shorter foreground wait, raise that wait for board calls (10 s was enough for short ones). That wait only bounds the foreground; it is no limit on a run.
+
 ### Briefs and parked briefs
 
 The planner owns Design. The worker reports through `board`. Park finished briefs for unattended builds on the user's release. Edit them like drafts. `board run` skips them. List them with `board ls briefs --status parked`.

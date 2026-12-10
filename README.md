@@ -152,7 +152,7 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 |---|---|---|---|---|
 | Claude Code | Yes, interactive | Yes, Auto mode | Yes, file reads and four Git reads only | Yes, same read tools |
 | Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with approval review for refused commands | Yes, unproven in build review, read-only sandbox | Yes, read-only sandbox |
-| Antigravity | Yes, bypass the terminal sandbox for each board call | Yes, headless Auto with the board clone added. Three consecutive workers reported on 1.5.27. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
+| Antigravity | Yes, bypass the terminal sandbox for each board call, with `WaitMsBeforeAsync` at 10 s so the ~5 s board push stays foreground | Yes, headless Auto with the board clone added. Three consecutive workers reported on 1.5.27. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
 
 This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker). The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
