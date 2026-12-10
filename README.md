@@ -153,10 +153,10 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 | Backend | Planner | Worker | Reviewer | Reader |
 |---|---|---|---|---|
 | Claude Code | Yes, interactive | Yes, Auto mode | Yes, file reads and four Git reads only | Yes, same read tools |
-| Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with approval review for refused commands | Yes, unproven in build review, read-only sandbox | Yes, read-only sandbox |
+| Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with approval review for refused commands | Yes, read-only sandbox | Yes, read-only sandbox |
 | Antigravity | Yes, bypass the terminal sandbox for each board call, with `WaitMsBeforeAsync` at 10 s so the ~5 s board push stays foreground | Yes, headless Auto with the board clone added. Three consecutive workers reported on 1.5.27. | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
 
-This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker). The table describes the example below. Board uses the roles in your roster to decide eligibility.
+This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker), with 2026-12-10 updates for Codex build review and Antigravity planner waits. The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
 For one-offs, Claude disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity selects its own headless mode, gets a read-only instruction and receives a session rule for reading `.git/HEAD` and, when needed, the supplied patch. For unattended workers, Claude uses Auto and Codex uses workspace write access, network access and automatic approval review. Antigravity selects Auto after login. On start and continue, Board adds its board-data clone to the workspace and allows `command(board)`.
 
