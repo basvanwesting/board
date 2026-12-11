@@ -492,8 +492,8 @@ claude-fast claude haiku - fast anthropic work,review,agent
             &b"Looks right.\n"[..],
             "board: note: codex-std failed: exit 1: banner and transcript\n\
              board: note: agy-std failed: denied actions: [{\"action\":\"write_file\",\"display_name\":\"Edit\"}]; agy result status: \"SUCCESS\"; process exited with exit status: 0; agy stderr: \"banner and transcript\\n\", so no answer\n\
-             board: answered by claude-std, of anthropic: the supplier --not-supplier names, \
-             as no other answered\n"
+             board: answered by claude-std\n\
+             board: note: anthropic is the supplier named by --not-supplier. No other supplier answered.\n"
         )
     );
     assert_eq!(args(&bin, "claude").unwrap()[2], "sonnet");
@@ -805,7 +805,15 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
     );
     fs::copy(clone.join("pending"), linked.join("pending")).unwrap();
     let reviews = reviews(&a);
-    let empty = || fs::read_dir(&reviews).unwrap().next().is_none();
+    let spills_gone = || {
+        fs::read_dir(&reviews).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("patch-")
+        })
+    };
     for cwd in [&clone, &linked] {
         let stale = reviews.join("patch-9-18930db5-9d74-4fa2-a7f0-81d14591ab32");
         let run = |args| {
@@ -820,7 +828,6 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
         assert_eq!(preview.code, 0, "{}", preview.stderr);
         assert!(String::from_utf8_lossy(&preview.stdout).contains("+patch content"));
         assert!(stale.exists());
-        assert_eq!(fs::read_dir(&reviews).unwrap().count(), 1);
         assert_eq!(args(&bin, "codex"), None);
 
         // The clone's reviewer runs a second review before reading its own
@@ -854,7 +861,7 @@ printf 'Looks right.\n'
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
         assert!(ran.stderr.contains("answered by claude-fast"));
-        assert!(empty());
+        assert!(spills_gone());
 
         fake(&bin, "claude", &ANSWER);
         fake(&bin, "codex", &ANSWER);
@@ -863,7 +870,7 @@ printf 'Looks right.\n'
                 .failed(4)
                 .contains("codex-fast failed: did not read the diff file")
         );
-        assert!(empty());
+        assert!(spills_gone());
 
         a.write(
             "agents.md",
@@ -883,7 +890,7 @@ printf 'Looks right.\n'
         let stderr = run(&["review", "1"]).failed(4);
         assert!(stderr.contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]"));
         assert!(stderr.contains("agy-fast failed: did not read the diff file"));
-        assert!(empty());
+        assert!(spills_gone());
         assert_eq!(
             args(&bin, "agy"),
             Some(vec![
@@ -906,7 +913,7 @@ printf 'Looks right.\n'
         fs::write(stale.join("patch.diff"), "stale diff").unwrap();
         fs::remove_file(cwd.join("pending")).unwrap();
         assert!(run(&["review", "1"]).failed(1).contains("no pending diff"));
-        assert!(empty());
+        assert!(spills_gone());
         for name in ["claude", "codex"] {
             let _ = fs::remove_file(bin.join(format!("{name}.args")));
         }
@@ -1034,8 +1041,8 @@ fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
             ANSWER.stdout.as_bytes(),
             format!(
                 "{NO_RUN}board: note: claude-fast failed: exit 1: banner and transcript\n\
-                 board: answered by codex-fast, of openai: review by the builder's own supplier, \
-                 a fallback to report as no other answered\n"
+                 board: answered by codex-fast\n\
+                 board: note: openai is the builder's own supplier. No other supplier answered.\n"
             )
             .as_str()
         )

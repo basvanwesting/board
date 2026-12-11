@@ -192,6 +192,9 @@ fn queued(machine: &Machine, number: u32, new: &[&str], flags: &[&str]) {
     let number = number.to_string();
     let mut args = vec!["queue", number.as_str()];
     args.extend_from_slice(flags);
+    if !new.contains(&"--light") && !flags.contains(&"--plan-reviewer") {
+        args.extend(["--plan-reviewer", "reader"]);
+    }
     machine.board(&args).ok();
 }
 
@@ -1670,10 +1673,19 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
         );
         let id = number.to_string();
         if parked {
-            a.board(&["park", &id, "--worker", "fast"]).ok();
+            a.board(&["park", &id, "--worker", "fast", "--plan-reviewer", "reader"])
+                .ok();
             a.board(&["queue", &id]).ok();
         } else {
-            a.board(&["queue", &id, "--worker", "fast"]).ok();
+            a.board(&[
+                "queue",
+                &id,
+                "--worker",
+                "fast",
+                "--plan-reviewer",
+                "reader",
+            ])
+            .ok();
         }
 
         act(&bin, "claude", number, None);
@@ -1710,11 +1722,9 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
                 kind != BriefKind::Full,
                 "{prompt}"
             );
-            assert_eq!(
-                prompt.contains(&format!(
-                    "`board report {id} --not-built --reviewer <name>`"
-                )),
-                kind != BriefKind::Full,
+            assert!(!prompt.contains("--reviewer <name>"), "{prompt}");
+            assert!(
+                prompt.contains(&format!("`board report {id} --reviewer subagent`")),
                 "{prompt}"
             );
             assert_eq!(
@@ -1893,7 +1903,8 @@ fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     bytes.extend_from_slice(SECTIONS.as_bytes());
     a.write(file, bytes);
     assert_eq!(
-        a.board(&["park", "2", "--worker", "fast"]).ok(),
+        a.board(&["park", "2", "--worker", "fast", "--plan-reviewer", "reader"])
+            .ok(),
         "parked 2\n"
     );
     let parked =

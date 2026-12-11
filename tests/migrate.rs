@@ -239,6 +239,7 @@ fn a_project_with_a_list_file_takes_only_migrate() {
             home: a.home(),
             root: a.data(),
             cwd: a.proj(),
+            state: a.home().join(".local/state"),
             board: None,
         },
         Box::new(|_| {}),

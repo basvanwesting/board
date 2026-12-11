@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use board::board::{BuildReview, ReviewStage, Reviewing};
 use board::roster::{OneOff, Pick, Roster, Tier};
-use board::run::{Asked, Setting, state_dir};
+use board::run::{Asked, Setting};
 use board::talk::TalkStatus;
 use board::{
     BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
@@ -147,7 +147,7 @@ enum Command {
     Report {
         /// Like 128
         id: BriefId,
-        /// Agents who reviewed the work, comma-separated in review order
+        /// Extra build reviewers, appended to recorded names in comma-separated order
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
         reviewer: Option<Vec<Line>>,
         /// Refuse if a draft, queued or parked brief waits on this brief
@@ -285,7 +285,7 @@ enum Command {
         /// Review a draft report read from stdin, with any pending diff
         #[arg(long, conflicts_with_all = ["brief", "note"])]
         report: bool,
-        /// With --brief: readers of this supplier last, after every other
+        /// With --brief: place this supplier last, overriding the planner's supplier
         #[arg(long, requires = "brief", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
     },
@@ -298,7 +298,7 @@ struct PlanningArgs {
     /// Roster name of the planner (defaults to BOARD_AGENT for a missing planner)
     #[arg(long, value_name = "NAME")]
     planner: Option<Line>,
-    /// Agents who reviewed the draft, comma-separated in review order
+    /// Extra draft reviewers, appended to recorded names in comma-separated order
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     plan_reviewer: Option<Vec<Line>>,
 }
@@ -639,7 +639,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
     // nothing they read.
     let root = env.cwd.join(&env.root);
     let path = std::env::var_os("PATH");
-    let state = state_dir(&env.home);
+    let state = env.state.clone();
+    let default_planner = std::env::var_os("BOARD_AGENT");
     match command {
         Run::Agents => {
             let roster = Roster::load(&root)?;
@@ -697,6 +698,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
                     sources,
                     note: note.as_deref(),
                     not_supplier: not_supplier.as_deref(),
+                    default_planner: default_planner.as_deref(),
                 },
             };
             let result = board.review(
@@ -705,7 +707,6 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
                     stage,
                     fresh,
                     preview,
-                    state: &state,
                     path: path.as_deref(),
                     notes: &|note| complain(&note),
                 },
@@ -723,7 +724,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
                 after,
                 first,
                 worker,
-                planning: planning.with_default(Env::default_planner()?.as_ref()),
+                planning:
+                    planning.with_default(Env::planner_name(default_planner.as_deref())?.as_ref()),
             },
         )?),
         Run::QueueParked => line(board.queue_parked()?),
@@ -731,7 +733,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             id,
             after,
             worker,
-            planning.with_default(Env::default_planner()?.as_ref()),
+            planning.with_default(Env::planner_name(default_planner.as_deref())?.as_ref()),
         )?),
         Run::Worker(asked) => {
             let setting = Setting {
@@ -1623,9 +1625,8 @@ mod docs {
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
-    const FRESH_READ: &str = "board review <id> --brief --source <id> --not-supplier <supplier>";
-    const ANOTHER_READER: &str =
-        "board review <id> --brief --source <id> --fresh --not-supplier <supplier>";
+    const FRESH_READ: &str = "board review <id> --brief --source <id>";
+    const ANOTHER_READER: &str = "board review <id> --brief --source <id> --fresh";
     /// The fresh read before a follow-up could continue it: a one-off,
     /// which keeps no session.
     const ONE_OFF_READ: &str = "board agent --tier deep --not-supplier <supplier>";
@@ -1760,13 +1761,13 @@ mod docs {
                         "Whenever you want another reviewer, for any reason,",
                         "one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, \
                          its message check included",
-                        "Name every reviewer of the build, across its commits, once each in \
-                         review order.",
+                        "For the trailer use the name following `answered by`",
+                        "Board includes recorded reviewers.",
                     ] {
                         assert!(prompt.contains(part), "no {part:?} in {prompt}");
                     }
                     assert!(
-                        prompt.contains("Take names after stderr's `answered by`"),
+                        !prompt.contains("Take names after stderr's `answered by`"),
                         "{prompt}"
                     );
                     // A deep review outlasts a harness's 10-minute command cap
@@ -1779,8 +1780,9 @@ mod docs {
                         prompt.contains("wait on a background review, or on short waits"),
                         "{prompt}"
                     );
+                    assert!(names(&prompt, "board report 128"), "{prompt}");
                     assert!(
-                        names(&prompt, "board report 128 --reviewer <name>"),
+                        names(&prompt, "board report 128 --reviewer subagent"),
                         "{prompt}"
                     );
                     assert_eq!(
@@ -1788,11 +1790,7 @@ mod docs {
                         kind != BriefKind::Full,
                         "{prompt}"
                     );
-                    assert_eq!(
-                        names(&prompt, "board report 128 --not-built --reviewer <name>"),
-                        kind != BriefKind::Full,
-                        "{prompt}"
-                    );
+                    assert!(!prompt.contains("--reviewer <name>"), "{prompt}");
                     assert!(!prompt.contains("board ls briefs"), "{prompt}");
                     for command in HARNESS_COMMANDS {
                         assert!(!prompt.contains(command), "{prompt}");

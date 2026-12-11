@@ -549,7 +549,9 @@ fn queued(machine: &Machine, number: u32, args: &[&str]) {
     bytes.extend_from_slice(SECTIONS.as_bytes());
     machine.write(&file, bytes);
     let id = number.to_string();
-    machine.board(&[&["queue", &id][..], args].concat()).ok();
+    machine
+        .board(&[&["queue", &id, "--plan-reviewer", "reader"][..], args].concat())
+        .ok();
 }
 
 #[track_caller]

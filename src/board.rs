@@ -22,8 +22,8 @@ use crate::ops::{
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
-use crate::review;
-use crate::roster::{self, Input, OneOff, Pick, Roster, Sessions, Tier};
+use crate::review::{self, Attribution, Reviewers};
+use crate::roster::{self, Asked, Input, OneOff, Pick, Roster, Sessions, Tier};
 use crate::run::AssignWorker;
 use crate::session::{Kept, Scope, Stage};
 use crate::sync::{self, Fetched, Note};
@@ -37,9 +37,6 @@ pub struct Reviewing<'a> {
     /// The caller wants another reviewer: the stage's session is not
     /// continued, and the reviewer that kept it is asked after the others.
     pub fresh: bool,
-    /// `$XDG_STATE_HOME`, else `~/.local/state`: where a stage's reviewer
-    /// session is recorded.
-    pub state: &'a Path,
     pub path: Option<&'a OsStr>,
     pub notes: &'a dyn Fn(String),
 }
@@ -53,6 +50,7 @@ pub enum ReviewStage<'a> {
         sources: &'a [ItemId],
         note: Option<&'a str>,
         not_supplier: Option<&'a str>,
+        default_planner: Option<&'a OsStr>,
     },
 }
 
@@ -86,6 +84,8 @@ pub struct Board {
     /// brief is based on, also when `--board` names the project.
     cwd: PathBuf,
     project: ProjectName,
+    /// `$XDG_STATE_HOME`, else `~/.local/state`: reviews live here.
+    state: PathBuf,
     /// Whether the repository the command runs in is the project's own:
     /// only there do its commits say which filed briefs are unpushed.
     in_project: bool,
@@ -126,6 +126,7 @@ impl Board {
             root: env.cwd.join(env.root),
             cwd: env.cwd,
             project,
+            state: env.state,
             in_project,
             notes,
             local: false,
@@ -273,7 +274,32 @@ impl Board {
                 sources,
                 note,
                 not_supplier,
-            } => self.review_brief(id, sources, note, not_supplier, asked),
+                default_planner,
+            } => self.review_brief(id, sources, note, not_supplier, default_planner, asked),
+        }
+    }
+
+    fn reviewers(&self, id: BriefId, stage: Attribution) -> Reviewers {
+        Reviewers::new(
+            &crate::session::review_dir(&self.state, &self.project),
+            id,
+            stage,
+        )
+    }
+
+    fn record_review(
+        &self,
+        id: BriefId,
+        stage: Attribution,
+        answer: &Asked,
+        command: OneOff,
+        notes: &dyn Fn(String),
+    ) {
+        if let Err(error) = self.reviewers(id, stage).record(&answer.name) {
+            notes(format!(
+                "note: {command}: could not record reviewer {}: {error}",
+                answer.name
+            ));
         }
     }
 
@@ -285,7 +311,7 @@ impl Board {
     ) -> Result<String, Error> {
         let command = OneOff::Review(id);
         let refused = |why: String| Error::Refused(format!("{command}: {why}"));
-        let reviews = crate::session::review_dir(asked.state, &self.project);
+        let reviews = crate::session::review_dir(&self.state, &self.project);
         let checkout = review::Checkout::open(&self.cwd, id, reviews)?;
         let brief = self.brief(id, &command.to_string());
         if asked.preview {
@@ -314,7 +340,7 @@ impl Board {
             // an earlier run's, so none is kept or continued.
             let scope = brief.brief.run().map(|run| {
                 Scope::new(
-                    asked.state,
+                    &self.state,
                     &self.project,
                     id,
                     Stage::Build { run: &run },
@@ -347,7 +373,7 @@ impl Board {
             Input::Review {
                 prompt: &mut prompt,
                 board_root: &self.root,
-                state: asked.state,
+                state: &self.state,
             },
             &checkout.root,
             asked.path,
@@ -360,6 +386,9 @@ impl Board {
                 None => Sessions::None,
             },
         );
+        if let Ok(answer) = &answer {
+            self.record_review(id, Attribution::Build, answer, command, asked.notes);
+        }
         if !matches!(answer, Err(Error::HarnessState(_))) {
             let cleanup = prompt.clean_up();
             if answer.is_ok() {
@@ -385,6 +414,7 @@ impl Board {
         sources: &[ItemId],
         note: Option<&str>,
         not_supplier: Option<&str>,
+        default_planner: Option<&OsStr>,
         asked: &Reviewing<'_>,
     ) -> Result<String, Error> {
         let command = OneOff::BriefReview(id);
@@ -400,11 +430,39 @@ impl Board {
             return Ok(prompt);
         }
         let roster = self.roster()?;
+        let not_supplier = if let Some(supplier) = not_supplier {
+            if !roster.has_supplier(supplier) {
+                return Err(refused(format!(
+                    "supplier `{supplier}` is unknown; use a supplier from `board agents`"
+                )));
+            }
+            Some(supplier.to_owned())
+        } else {
+            let planner = match draft.brief.planner() {
+                Some(planner) => Some(planner),
+                None => Env::planner_name(default_planner)?.map(|name| name.to_string()),
+            };
+            planner
+                .map(|name| {
+                    roster
+                        .named(&name)
+                        .map(|agent| agent.supplier.clone())
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "planner `{name}` is unknown; use a roster name from `board agents`"
+                            ))
+                        })
+                })
+                .transpose()?
+        };
+        if not_supplier.is_none() {
+            (asked.notes)(format!("note: {command}: no supplier is placed last"));
+        }
         let pick = Pick::Tier {
             tier: Tier::Deep,
-            not_supplier: not_supplier.map(str::to_owned),
+            not_supplier,
         };
-        let scope = Scope::new(asked.state, &self.project, id, Stage::Brief, &self.cwd);
+        let scope = Scope::new(&self.state, &self.project, id, Stage::Brief, &self.cwd);
         let kept = scope.kept();
         let answer = roster.ask_with(
             command,
@@ -418,6 +476,7 @@ impl Board {
                 another: asked.fresh,
             },
         )?;
+        self.record_review(id, Attribution::Draft, &answer, command, asked.notes);
         remember(&scope, answer.kept.as_ref(), command, asked.notes);
         Ok(answer.text)
     }
@@ -596,7 +655,15 @@ impl Board {
                 tx.require_given(&format!("queue {id}"), target)?;
             }
             let load_roster = tx.roster_loader(&self.root);
-            let queued = ops::queue(&mut tx.project, id, asked, now, &load_roster)?;
+            let load_reviewers = || self.reviewers(id, Attribution::Draft).names();
+            let queued = ops::queue(
+                &mut tx.project,
+                id,
+                asked,
+                now,
+                &load_roster,
+                &load_reviewers,
+            )?;
             Ok((queued.clone(), queued))
         })
     }
@@ -623,6 +690,7 @@ impl Board {
                 planning,
                 now,
                 &load_roster,
+                &|| self.reviewers(id, Attribution::Draft).names(),
             )?;
             Ok((parked.clone(), parked))
         })
@@ -780,8 +848,10 @@ impl Board {
         not_built: bool,
     ) -> Result<(), Error> {
         let now = now()?;
+        let mut names = self.reviewers(id, Attribution::Build).names()?;
+        names.extend_from_slice(reviewer.unwrap_or_default());
         self.local_first("report", &|tx| {
-            let reported = ops::report(&mut tx.project, id, text, reviewer, not_built, now)?;
+            let reported = ops::report(&mut tx.project, id, text, &names, not_built, now)?;
             Ok(((), reported))
         })
     }

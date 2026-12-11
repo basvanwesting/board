@@ -33,6 +33,7 @@ fn board_of(machine: &Machine) -> Board {
             home: machine.home(),
             root: machine.data(),
             cwd: machine.proj(),
+            state: machine.home().join(".local/state"),
             board: None,
         },
         Box::new(|_| {}),
@@ -392,6 +393,8 @@ fn queued(machine: &Machine, slug: &str) -> u32 {
           ## Not doable by the worker\nn\n",
     );
     machine.write(&file, bytes);
-    machine.board(&["queue", &number.to_string()]).ok();
+    machine
+        .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
+        .ok();
     number
 }

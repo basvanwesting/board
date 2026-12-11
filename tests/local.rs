@@ -23,7 +23,9 @@ fn queued(machine: &Machine, number: u32, slug: &str) {
     let mut bytes = machine.file(&file).expect("the brief is there");
     bytes.extend_from_slice(SECTIONS.as_bytes());
     machine.write(&file, bytes);
-    machine.board(&["queue", &number.to_string()]).ok();
+    machine
+        .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
+        .ok();
 }
 
 /// A chore `c1` and a started brief `1` on `a`, and a commit on the

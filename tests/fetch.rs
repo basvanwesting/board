@@ -55,6 +55,7 @@ fn fetcher(home: &Path) -> Fetcher {
             home: home.to_owned(),
             root: data,
             cwd: home.join("Work").join("proj"),
+            state: home.join(".local/state"),
             board: None,
         },
         Box::new(|_| {}),

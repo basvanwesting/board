@@ -2076,7 +2076,7 @@ impl<'w> Oracle<'w> {
                 } else {
                     *draft.get(&drafts)
                 };
-                let mut args = owned(&["queue", &number.to_string()]);
+                let mut args = owned(&["queue", &number.to_string(), "--plan-reviewer", "reader"]);
                 if let Some(target) = after {
                     args.extend(["--after".to_owned(), self.target(who, *target)]);
                 }
@@ -2092,7 +2092,10 @@ impl<'w> Oracle<'w> {
                 } else {
                     *draft.get(&drafts)
                 };
-                (owned(&["park", &number.to_string()]), Subject::Park(number))
+                (
+                    owned(&["park", &number.to_string(), "--plan-reviewer", "reader"]),
+                    Subject::Park(number),
+                )
             }
             Op::Release(index) => {
                 let numbers = self.open_with(who, &["parked"]);

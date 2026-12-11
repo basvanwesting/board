@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -11,10 +11,73 @@ use crate::brief::WORKER;
 use crate::error::Error;
 use crate::git::Git;
 use crate::id::BriefId;
+use crate::list::Line;
 use crate::project::{BriefFile, ProjectName};
 use crate::raw;
 use crate::roster::Tier;
 use crate::run::run_id;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Attribution {
+    Draft,
+    Build,
+}
+
+pub(crate) struct Reviewers(PathBuf);
+
+impl Reviewers {
+    pub(crate) fn new(dir: &Path, id: BriefId, stage: Attribution) -> Self {
+        let stage = match stage {
+            Attribution::Draft => "brief",
+            Attribution::Build => "build",
+        };
+        // Attribution survives a restart and counts answers without a
+        // resumable session. Keep it alongside the session, with its own lifetime.
+        Self(dir.join(format!("{id}-{stage}.reviewers")))
+    }
+
+    pub(crate) fn record(&self, name: &str) -> Result<(), Error> {
+        let dir = self.0.parent().expect("review directory");
+        fs::create_dir_all(dir).map_err(|why| Error::io("create", dir, why))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&self.0)
+            .map_err(|why| Error::io("open", &self.0, why))?;
+        // Serialize the read and append so overlapping reviews keep one
+        // entry per reviewer. Readers take the same lock in shared mode.
+        file.lock().map_err(|why| Error::io("lock", &self.0, why))?;
+        if !self.read(&mut file)?.lines().any(|line| line == name) {
+            file.write_all(format!("{name}\n").as_bytes())
+                .map_err(|why| Error::io("append", &self.0, why))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn names(&self) -> Result<Vec<Line>, Error> {
+        let mut file = match File::open(&self.0) {
+            Ok(file) => file,
+            Err(why) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(why) => return Err(Error::io("open", &self.0, why)),
+        };
+        file.lock_shared()
+            .map_err(|why| Error::io("lock", &self.0, why))?;
+        Ok(self
+            .read(&mut file)?
+            .lines()
+            .filter_map(|line| Line::new(line).ok())
+            .collect())
+    }
+
+    fn read(&self, file: &mut File) -> Result<String, Error> {
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|why| Error::io("read", &self.0, why))?;
+        Ok(text)
+    }
+}
 
 const BUILD_INSTRUCTIONS: &str = concat!(
     "Change no tracked file and commit nothing. Run the project's checks (tests, lint or build) ",

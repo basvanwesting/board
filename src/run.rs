@@ -322,8 +322,7 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
         BriefKind::ParkedFull => format!(
             "- Start: `git status` is clean, otherwise block (Blocked line below). If a premise \
              fails at HEAD or during the build, undo your uncommitted changes and `board report \
-             {id} --not-built` (or `board report {id} --not-built --reviewer <name>` if a commit \
-             was already made and reviewed) saying not built, which premise failed and any commit \
+             {id} --not-built` saying not built, which premise failed and any commit \
              already made, then stop. If `board` refuses because another brief waits on {id}, \
              block instead (Blocked line below)."
         ),
@@ -335,8 +334,7 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
              - Do not hold the queue: if analysis or build reveals a user decision (outcomes \
              differ), a change too large for focused tests to bound, stale Task premise, or \
              anything else that would normally block, undo uncommitted changes and `board report \
-             {id} --not-built` (or `board report {id} --not-built --reviewer <name>` if a commit \
-             was already made and reviewed) saying not built, which reason applied, what you \
+             {id} --not-built` saying not built, which reason applied, what you \
              found, and any commit already made, then stop. If `board` refuses because another \
              brief waits on {id}, block instead (Blocked line below)."
         ),
@@ -381,7 +379,8 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          `board review {id} --fresh`, `board review {id} --fresh --note` or \
          `board review {id} --report --fresh` as applicable. Each commit carries \
          one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, its message \
-         check included, and no other review trailer. If your supplier answered, include \
+         check included, and no other review trailer. For the trailer use the name following \
+         `answered by`, or `subagent` for harness fallback. If your supplier answered, include \
          stderr for agents skipped or failed. If none answered or started, give a fresh harness \
          subagent the output of `board review {id} --prompt` or \
          `board review {id} --prompt --note` or `board review {id} --report --prompt` \
@@ -398,12 +397,10 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          check port first, else start `bin/dev` in background and stop it before exiting.\n\
          - Out-of-scope findings: don't fix (except pre-existing failure above); list in the \
          report.\n\
-         - Done: `board report {id} --reviewer <name>` (stdin: commands/results, not doable, \
-         {report_details}, fixes outside Design, out-of-scope findings). Name every reviewer \
-         of the build, across its commits, once each in review order. Take names after \
-         stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for \
-         harness fallback. Comma-separate names. Omit the reviewer flag for unreviewed not-built \
-         reports. Stop.\n\
+         - Done: `board report {id}` (stdin: commands/results, not doable, \
+         {report_details}, fixes outside Design, out-of-scope findings). Board includes recorded \
+         reviewers. Use `board report {id} --reviewer subagent` if you used a harness fallback, \
+         keeping the not-built flag when applicable. Stop.\n\
          - Blocked: {block_reason}`board block {id} \"<question>\"` (no `## ` outside code \
          fences, use `###`), then stop."
     )
@@ -722,14 +719,6 @@ pub(crate) fn run_id() -> Result<String, Error> {
         &hex[16..20],
         &hex[20..]
     ))
-}
-
-/// Where run output goes: `$XDG_STATE_HOME`, else `home/.local/state`.
-pub fn state_dir(home: &Path) -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| home.join(".local").join("state"))
 }
 
 #[cfg(test)]

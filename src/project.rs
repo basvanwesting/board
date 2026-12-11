@@ -29,26 +29,26 @@ pub struct Env {
     /// The board-data clone: `$BOARD_ROOT`, else `home/Work/board-data`.
     pub root: PathBuf,
     pub cwd: PathBuf,
+    /// State home: an absolute `$XDG_STATE_HOME`, else `home/.local/state`.
+    pub state: PathBuf,
     /// `--board`, else `$BOARD`: the project's name, in place of the one the
     /// current directory gives. Not checked yet: [`resolve`] does.
     pub board: Option<String>,
 }
 
 impl Env {
-    /// Read the optional planner default only for queue-by-ID and park.
-    /// Keeping it out of clap's flags lets a release or reprioritization
-    /// distinguish an explicit flag from an inherited default.
-    pub fn default_planner() -> Result<Option<Line>, Error> {
-        let Some(value) = variable("BOARD_AGENT") else {
+    /// Interpret BOARD_AGENT where the draft needs a default planner.
+    pub fn planner_name(value: Option<&OsStr>) -> Result<Option<Line>, Error> {
+        let Some(value) = value else {
             return Ok(None);
         };
         let value = value
-            .into_string()
-            .map_err(|_| Error::Usage("BOARD_AGENT must be UTF-8".to_owned()))?;
+            .to_str()
+            .ok_or_else(|| Error::Usage("BOARD_AGENT must be UTF-8".to_owned()))?;
         if value.trim().is_empty() {
             return Ok(None);
         }
-        Line::new(&value)
+        Line::new(value)
             .map(Some)
             .map_err(|why| Error::Usage(format!("BOARD_AGENT: {why}")))
     }
@@ -61,6 +61,10 @@ impl Env {
         let root = variable("BOARD_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Work").join("board-data"));
+        let state = variable("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".local").join("state"));
         let cwd = env::current_dir().map_err(|source| {
             Error::Setup(format!("cannot tell the current directory: {source}"))
         })?;
@@ -78,6 +82,7 @@ impl Env {
             home,
             root,
             cwd,
+            state,
             board,
         })
     }

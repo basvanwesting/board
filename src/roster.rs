@@ -375,6 +375,10 @@ impl Roster {
         self.agents.iter().find(|agent| agent.name == name)
     }
 
+    pub(crate) fn has_supplier(&self, supplier: &str) -> bool {
+        self.agents.iter().any(|agent| agent.supplier == supplier)
+    }
+
     /// Asks `prompt` of the first entry of [`Roster::order`] that answers,
     /// in `cwd`. Each entry passed over or failed is a note, and so
     /// is the one that answered.
@@ -532,24 +536,27 @@ impl Roster {
                     Ok((text, answer.session))
                 }) {
                 Ok((text, session)) => {
-                    if continued.is_some() {
+                    if continued.is_some() && !fallback {
                         notes(format!("note: {} continued its review session", agent.name));
                     }
-                    notes(match (fallback, command) {
-                        (true, OneOff::Agent | OneOff::BriefReview(_)) => format!(
-                            "answered by {}, of {}: the supplier --not-supplier names, \
-                             as no other answered",
-                            agent.name, agent.supplier
-                        ),
-                        (true, OneOff::Review(_)) => format!(
-                            "answered by {}, of {}: review by the builder's own supplier, \
-                             a fallback to report as no other answered",
-                            agent.name, agent.supplier
-                        ),
-                        (false, _) => format!("answered by {}", agent.name),
-                    });
+                    notes(format!("answered by {}", agent.name));
+                    if fallback {
+                        let supplier = &agent.supplier;
+                        let reason = match command {
+                            OneOff::Agent => "the supplier named by --not-supplier",
+                            OneOff::BriefReview(_) => "the draft read's last-placed supplier",
+                            OneOff::Review(_) => "the builder's own supplier",
+                        };
+                        let outcome = if continued.is_some() {
+                            "Continued this reviewer's session"
+                        } else {
+                            "No other supplier answered"
+                        };
+                        notes(format!("note: {supplier} is {reason}. {outcome}."));
+                    }
                     return Ok(Asked {
                         text,
+                        name: agent.name.clone(),
                         kept: session.map(|session| Kept {
                             agent: agent.name.clone(),
                             session,
@@ -602,6 +609,7 @@ pub(crate) enum Sessions<'a> {
 /// An answer, and the session its reviewer kept for a follow-up.
 pub(crate) struct Asked {
     pub(crate) text: String,
+    pub(crate) name: String,
     pub(crate) kept: Option<Kept>,
 }
 
