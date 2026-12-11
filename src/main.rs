@@ -1805,10 +1805,13 @@ mod docs {
                         names(&prompt, "board review 128 --fresh --note"),
                         "{prompt}"
                     );
-                    // Board's review governs a board brief (talks t47, t48):
-                    // its precedence, the preferred session and attribution.
+                    // The protocol stands alone and wins a conflict (talk
+                    // t53); board's review governs a board brief (talks
+                    // t47, t48): the preferred session and attribution.
+                    assert!(!prompt.contains("commit loop"), "{prompt}");
                     for part in [
-                        "this bullet replaces the review rules of your global instructions",
+                        "Where this prompt and your global instructions disagree, \
+                         this prompt wins.",
                         "a follow-up continues the reviewer's session when it can",
                         "Whenever you want another reviewer, for any reason,",
                         "one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, \

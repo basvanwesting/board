@@ -250,7 +250,7 @@ The planner's instructions that go with the tool are two skills, for any of the 
 
 ### Global instructions
 
-The authorizations stay in the user's global instructions; this README records what the tool needs from them. They must authorize the tool's push of its own board-data repository and let a worker carrying out an approved brief commit when green without asking. They also need a commit loop for the Worker protocol to use. On a board brief the protocol's review step, `board review <id>`, replaces that loop's own.
+The authorizations stay in the user's global instructions; this README records what the tool needs from them. They must authorize the tool's push of its own board-data repository and let a worker carrying out an approved brief commit when green without asking. The Worker protocol needs nothing else from them: it stands alone, and the worker prompt says that it wins where they disagree.
 
 ## Development
 

@@ -279,11 +279,16 @@ fn shown(out: Option<&Path>) -> String {
 /// The launch prompt is the source of the protocol so queued briefs pick
 /// up review changes without edits to their stored text (talk t37).
 ///
-/// Its review bullet says outright that it replaces the global
-/// instructions' review rules (owner, 2026-12-10, talks t47 and t48):
-/// those describe one session with its own subagent and one reviewer,
-/// and a worker reading both would otherwise follow the stricter one,
-/// as the mixed `Reviewed-by:` trailers of earlier builds showed.
+/// It stands alone, naming none of the owner's instructions as part of
+/// itself, and its first line says the prompt wins where the worker's
+/// global instructions disagree (owner, 2026-12-11, talk t53: "the
+/// implicit global rules"): the prompt, not the protocol alone, so the
+/// restart line's exception to the clean tree of Start still holds; global
+/// only, so neither a project's own rules nor a later line sent with
+/// `--continue` is overruled. A worker reading both would otherwise follow
+/// the stricter one, as the mixed `Reviewed-by:` trailers of earlier
+/// builds showed (talks t47 and t48), so the review bullet keeps its own
+/// trailer rule.
 pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harness) -> String {
     let claim = if restart {
         format!(
@@ -380,17 +385,15 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
     };
     format!(
         "{opening}\n\n## Worker protocol\n\
+         Where this prompt and your global instructions disagree, this prompt wins.\n\
          {start}\n\
-         - Implement under the commit loop of your global instructions. Non-trivial \
-         {decisions} get a decision comment in the code.\n\
+         - Non-trivial {decisions} get a decision comment in the code.\n\
          - If a secret value reaches your output (tool output, log, file or commit), stop any \
          action that would expose it further. Report the secret by name and where it appeared, \
          never its value; do not repeat or copy the value elsewhere. A key can be rotated; an \
          unreported leak is the real damage. Reporting it is the right resolution: do not hide \
          it, silently clean it up or omit it from the report or block.\n\
-         - Review: on a board brief this bullet replaces the review rules of your global \
-         instructions, which are written for a standalone session (its own subagent, one \
-         reviewer for diff and message). Run `board review {id}` here, even for trivial edits. \
+         - Review: run `board review {id}` here, even for trivial edits. \
          For a build that leaves no change to commit, run `board review {id} --report` with \
          the draft report on stdin. For a follow-up, send the revised report with findings and \
          resolutions below it, using `board review {id} --report` again. \
