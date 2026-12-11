@@ -215,44 +215,29 @@ fn roster(a: &Machine, harness: &str) {
     );
 }
 
-const CLAUDE_RESTRICTIONS: [&str; 18] = [
-    "--restricted",
-    "--tools",
-    "Read,Grep,Glob,Bash",
-    "--strict-mcp-config",
-    "--permission-mode",
-    "dontAsk",
-    "--allowedTools",
-    "Bash(git diff:*)",
-    "Bash(git log:*)",
-    "Bash(git show:*)",
-    "Bash(git status:*)",
-    "--disallowedTools",
-    "Bash(*--output*)",
-    "--add-dir",
-    "/",
-    "<session flag>",
-    "<session id>",
-    "--output-format",
-];
-
-/// The call that starts a session and the one that continues `session`:
-/// what makes the one-off read-only is in both, whole.
-fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
+/// Build-review calls on start and resume.
+fn expected(harness: &str, session: &str, board_root: &Path) -> (Vec<String>, Vec<String>) {
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     match harness {
         "claude" => {
             let call = |flag: &str| {
-                let mut call = vec!["-p", "--model", "m", "--effort", "low"];
-                call.extend(CLAUDE_RESTRICTIONS);
-                call.push("text");
-                call.iter()
-                    .map(|word| match *word {
-                        "<session flag>" => flag.to_owned(),
-                        "<session id>" => session.to_owned(),
-                        word => word.to_owned(),
-                    })
-                    .collect()
+                words(&[
+                    "-p",
+                    "--model",
+                    "m",
+                    "--effort",
+                    "low",
+                    "--permission-mode",
+                    "auto",
+                    "--tools",
+                    "Read,Grep,Glob,Bash",
+                    "--add-dir",
+                    "/",
+                    flag,
+                    session,
+                    "--output-format",
+                    "text",
+                ])
             };
             (call("--session-id"), call("--resume"))
         }
@@ -264,7 +249,7 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
                 "-c",
                 "model_reasoning_effort=low",
                 "-s",
-                "read-only",
+                "danger-full-access",
                 "--skip-git-repo-check",
                 "--json",
                 "-",
@@ -272,7 +257,7 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
             words(&[
                 "exec",
                 "-s",
-                "read-only",
+                "danger-full-access",
                 "--skip-git-repo-check",
                 "resume",
                 "-m",
@@ -285,7 +270,12 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
             ]),
         ),
         "agy" => {
-            let settings = r#"{"permissions":{"allow":["read_file(/)"]}}"#;
+            let settings = [
+                "--add-dir",
+                board_root.to_str().unwrap(),
+                "--settings",
+                r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#,
+            ];
             let start = [
                 "--input-format",
                 "stream-json",
@@ -297,14 +287,8 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
                 "low",
             ];
             (
-                words(&[&start[..], &["--settings", settings]].concat()),
-                words(
-                    &[
-                        &start[..],
-                        &["--conversation", session, "--settings", settings],
-                    ]
-                    .concat(),
-                ),
+                words(&[&start[..], &settings].concat()),
+                words(&[&start[..], &["--conversation", session], &settings].concat()),
             )
         }
         other => panic!("no harness {other}"),
@@ -325,11 +309,11 @@ fn session_of(bin: &Path, harness: &str, call: usize) -> String {
 }
 
 /// Per harness, the build review of one worker run: the first call starts
-/// a session, a follow-up continues it with the same read-only call and
+/// a session, a follow-up continues it with the same build permissions and
 /// the current note and diff, `--fresh` selects afresh, and a session the
 /// harness lost costs a note, not the review.
 #[test]
-fn each_harness_continues_its_review_session_read_only_with_the_current_input() {
+fn each_harness_continues_its_build_review_with_the_current_input() {
     for harness in ["claude", "codex", "agy"] {
         let world = World::new();
         let a = world.a();
@@ -345,7 +329,8 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             "{harness}"
         );
         let session = session_of(&bin, harness, 1);
-        let (start, resume) = expected(harness, &session);
+        let expected = |session: &str| expected(harness, session, &a.data());
+        let (start, resume) = expected(&session);
         assert_eq!(args(&bin, harness, 1), start, "{harness}");
         let first = prompt(&bin, harness, 1);
         assert!(first.contains("+first"), "{first}");
@@ -362,7 +347,7 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
         let second = prompt(&bin, harness, 2);
         for part in [
             "This continues your earlier review in this session.",
-            "Edit nothing and run nothing that writes.",
+            "Change no tracked file and commit nothing.",
             "## Task\nBuild it.",
             "Fixed finding 1.",
             "+second",
@@ -370,12 +355,7 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             assert!(second.contains(part), "{harness}: no {part} in {second}");
         }
         assert!(!second.contains("+first"), "{harness}: {second}");
-        if harness == "agy" {
-            assert!(
-                second.starts_with("This is a read-only one-off: change no files"),
-                "{second}"
-            );
-        }
+        assert!(!second.contains("This is a read-only one-off"), "{second}");
         assert_eq!(
             fs::read_to_string(bin.join(format!("{harness}.cwd.2"))).unwrap(),
             format!("{}\n", a.proj().display())
@@ -389,7 +369,7 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             "{harness}"
         );
         let renewed = session_of(&bin, harness, 3);
-        assert_eq!(args(&bin, harness, 3), expected(harness, &renewed).0);
+        assert_eq!(args(&bin, harness, 3), expected(&renewed).0);
         if harness != "agy" {
             assert_ne!(renewed, session, "{harness}");
         }
@@ -398,7 +378,7 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 4), expected(harness, &renewed).1);
+        assert_eq!(args(&bin, harness, 4), expected(&renewed).1);
 
         // The harness no longer has the session: the continue fails, the
         // selection starts over and its answer is the review.
@@ -422,9 +402,9 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
         );
         assert_eq!(answered_by, "board: answered by rev\n");
         assert_eq!(calls(&bin, harness), 6, "{harness}");
-        assert_eq!(args(&bin, harness, 5), expected(harness, &renewed).1);
+        assert_eq!(args(&bin, harness, 5), expected(&renewed).1);
         let last = session_of(&bin, harness, 6);
-        assert_eq!(args(&bin, harness, 6), expected(harness, &last).0);
+        assert_eq!(args(&bin, harness, 6), expected(&last).0);
         let fresh = prompt(&bin, harness, 6);
         assert!(!fresh.contains("continues your earlier review"), "{fresh}");
 
@@ -435,11 +415,48 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
         let (code, _, stderr) = review(&a, &bin, &["1"], "");
         assert_eq!(code, 4, "{stderr}");
         assert!(stderr.contains("did not read the diff file"), "{stderr}");
-        assert_eq!(args(&bin, harness, 7), expected(harness, &last).1);
+        assert_eq!(args(&bin, harness, 7), expected(&last).1);
         let retried = session_of(&bin, harness, 8);
-        assert_eq!(args(&bin, harness, 8), expected(harness, &retried).0);
+        assert_eq!(args(&bin, harness, 8), expected(&retried).0);
         for call in [7, 8] {
             assert!(prompt(&bin, harness, call).contains("Read the entire diff file at "));
+        }
+    }
+}
+
+#[test]
+fn each_draft_read_keeps_reader_permissions_on_follow_up() {
+    for harness in ["claude", "codex", "agy"] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        fakes(&bin);
+        roster(&a, harness);
+        brief(&a, 1, "agent: builder\nrun: r1\n");
+        for (call, how, notes) in [(1, "fresh", ""), (2, "continued", CONTINUED)] {
+            assert_eq!(
+                review(
+                    &a,
+                    &bin,
+                    &["1", "--brief", "--not-supplier", "p"],
+                    "Read this."
+                ),
+                answered(harness, how, notes)
+            );
+            let args = args(&bin, harness, call);
+            let permission = match harness {
+                "claude" => ["--permission-mode", "dontAsk"],
+                "codex" => ["-s", "read-only"],
+                _ => [
+                    "--settings",
+                    r#"{"permissions":{"allow":["read_file(/)"]}}"#,
+                ],
+            };
+            assert!(args.windows(2).any(|p| p == permission), "{args:?}");
+            assert_eq!(
+                prompt(&bin, harness, call).starts_with("This is a read-only one-off"),
+                harness == "agy"
+            );
         }
     }
 }
@@ -530,7 +547,7 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
         "-c",
         "model_reasoning_effort=low",
         "-s",
-        "read-only",
+        "danger-full-access",
         "--ephemeral",
         "--skip-git-repo-check",
         "-",

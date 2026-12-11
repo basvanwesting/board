@@ -615,9 +615,12 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let prompt = stdin(&bin, "codex");
     assert_eq!(preview.stdout, prompt.as_bytes());
+    assert!(!prompt.contains("Edit nothing and run nothing that writes."));
     let ordered = [
         "Judge the diff against the Task and any Amendments.",
-        "Edit nothing and run nothing that writes.",
+        "Change no tracked file and commit nothing.",
+        "Run the project's checks (tests, lint or build) when needed to resolve a doubt about the change.",
+        "Avoid repeating the builder's checks routinely. Stop what you start.",
         "Read what helps you judge this change",
         "Report concrete failures or costs, no taste.",
         "check each claim against the diff.",
@@ -863,8 +866,11 @@ printf 'Looks right.\n'
                 "stream-json".to_owned(),
                 "--model".to_owned(),
                 "m".to_owned(),
+                "--add-dir".to_owned(),
+                a.data().to_str().unwrap().to_owned(),
                 "--settings".to_owned(),
-                r#"{"permissions":{"allow":["read_file(/)"]}}"#.to_owned(),
+                r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#
+                    .to_owned(),
             ])
         );
         a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");

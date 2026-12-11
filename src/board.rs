@@ -355,7 +355,10 @@ impl Board {
         let answer = roster.ask_with(
             command,
             &pick,
-            Input::Review(&mut prompt),
+            Input::Review {
+                prompt: &mut prompt,
+                board_root: &self.root,
+            },
             &checkout.root,
             asked.path,
             asked.notes,

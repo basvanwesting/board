@@ -152,15 +152,15 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 
 | Backend | Planner | Worker | Reviewer | Reader |
 |---|---|---|---|---|
-| Claude Code | Yes, interactive | Yes, Auto mode | Yes, file reads and four Git reads only | Yes, same read tools |
-| Codex | Yes, start with automatic approval review for board access | Yes, full filesystem and network access as the launching user | Yes, read-only sandbox | Yes, read-only sandbox |
-| Antigravity | Yes, bypass the terminal sandbox for each board call, with `WaitMsBeforeAsync` at 10 s so the ~5 s board push stays foreground | Yes, headless Auto with filesystem-wide file rules and command review | Yes, read-only by instruction. A denied read can end the turn. | Yes, same read instruction and denial behavior |
+| Claude Code | Yes, interactive | Yes, Auto mode | Yes, Auto mode with worker settings, Bash and file reads | Yes, restricted file and shell reads |
+| Codex | Yes, start with automatic approval review for board access | Yes, full filesystem and network access as the launching user | Yes, full access as the launching user | Yes, read-only sandbox |
+| Antigravity | Yes, bypass the terminal sandbox for each board call, with `WaitMsBeforeAsync` at 10 s so the ~5 s board push stays foreground | Yes, headless Auto with filesystem-wide file rules and command review | Yes, worker file and command permissions | Yes, read-only by instruction. A denied read can end the turn. |
 
-This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker), with 2026-12-10 updates for Codex build review and Antigravity planner waits, and 2026-12-11 worker trials on Codex 0.175.0 and Antigravity 1.5.27. The table describes the example below. Board uses the roles in your roster to decide eligibility.
+This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker), with 2026-12-10 updates for Codex build review and Antigravity planner waits, and 2026-12-11 worker trials on Codex 0.175.0 and Antigravity 1.5.27. Brief 127 tested build reviewers on Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27. The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
 One-offs can read files wherever the launching user can read them. The owner’s reason is to “trust inside and review afterwards (by another agent)”. Brief 123 verified reads in a clone, a linked worktree and directories outside both with Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27.
 
-Claude adds `/` for file reads and disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity receives a recursive `read_file(/)` session rule and a read-only instruction. Its headless Auto mode can still approve workspace edits.
+For `board agent <name>` and draft reads, Claude adds `/` for file reads and disables editing tools, user and project settings, and MCP servers. Board explicitly allows `git diff`, `git log`, `git show` and `git status` and denies Git’s output-file option. Claude also recognizes ordinary read commands. Codex launches read-only. Antigravity receives a recursive `read_file(/)` session rule and prepends a read-only instruction to the prompt. Its headless Auto mode can still approve workspace edits.
 
 For unattended workers, Claude uses Auto and Codex runs with `-s danger-full-access` on start and resume. Antigravity selects Auto after login. Board adds its board-data clone to the workspace and grants `command(board)`, `read_file(/)` and `write_file(/)` on each turn. The prompt directs Antigravity to request terminal sandbox bypass on the first attempt for each command that writes Git metadata, runs board or invokes the project toolchain. Auto command review stays enabled.
 
@@ -183,7 +183,7 @@ When upgrading from a six-word roster, pause roster-dependent commands during th
 
 ### Selection
 
-Use the roster to admit backends with the permissions each role needs. Install the Board binary with the Auto worker flags on every runner before adding `work` to an Antigravity entry in a shared roster. Older binaries still launch it with permission prompts skipped. For a one-off that needs particular tools, name an entry whose harness provides them. Automatic selection uses role, tier, supplier and launchability. The worker runs the tests as part of the build, so the supplied diff can be reviewed by a harness with only read tools.
+Use the roster to admit backends with the permissions each role needs. Install the Board binary with the Auto worker flags on every runner before adding `work` to an Antigravity entry in a shared roster. Older binaries still launch it with permission prompts skipped. For a one-off that needs particular tools, name an entry whose harness provides them. Automatic selection uses role, tier, supplier and launchability. The worker waits during build review. The reviewer may run tests, lint or a build to resolve a doubt. It leaves tracked files alone, commits nothing and stops any process it starts.
 
 When choosing by tier, Board starts at the requested tier and works upward. At each tier it shuffles suppliers, then shuffles the entries within each supplier and tries them together. When a supplier goes last, Board tries other suppliers at every fitting tier before considering that supplier.
 
@@ -204,7 +204,7 @@ Before launching a candidate for a one-off read, review or worker run, Board che
 
 ### What a reviewer is given
 
-Run `board review <id>` from the project's checkout. Board supplies read-only instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
+Run `board review <id>` from the project's checkout. Board supplies the build-review instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
 
 Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
 

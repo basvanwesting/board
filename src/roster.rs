@@ -23,7 +23,7 @@ use std::str::FromStr;
 
 use crate::error::Error;
 use crate::git::{Git, Oid};
-use crate::harness::{Ask, Failed, Harness, Session, Unavailable, find};
+use crate::harness::{Access, Ask, Failed, Harness, Session, Unavailable, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
@@ -476,7 +476,7 @@ impl Roster {
                     continue;
                 }
             };
-            if !attempted && let Input::Review(prompt) = &mut input {
+            if !attempted && let Input::Review { prompt, .. } = &mut input {
                 prompt.prepare()?;
             }
             attempted = true;
@@ -508,6 +508,10 @@ impl Roster {
                         effort: agent.effort.as_deref(),
                         prompt: &text,
                         session,
+                        access: match &input {
+                            Input::Plain(_) => Access::ReadOnly,
+                            Input::Review { board_root, .. } => Access::BuildReview(board_root),
+                        },
                     },
                 )
                 .and_then(|answer| {
@@ -596,21 +600,24 @@ pub(crate) struct Asked {
 
 pub(crate) enum Input<'a, 'checkout> {
     Plain(&'a str),
-    Review(&'a mut review::Prompt<'checkout>),
+    Review {
+        prompt: &'a mut review::Prompt<'checkout>,
+        board_root: &'a Path,
+    },
 }
 
 impl Input<'_, '_> {
     fn text(&self) -> &str {
         match self {
             Self::Plain(text) => text,
-            Self::Review(prompt) => &prompt.text,
+            Self::Review { prompt, .. } => &prompt.text,
         }
     }
 
     fn verify<'a>(&self, answer: &'a str) -> Option<&'a str> {
         match self {
             Self::Plain(_) => Some(answer.trim()),
-            Self::Review(prompt) => prompt.verify(answer),
+            Self::Review { prompt, .. } => prompt.verify(answer),
         }
     }
 }

@@ -78,29 +78,21 @@ impl Harness {
             .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(default))
     }
 
-    /// The one-off: `prompt` answered on `model`, at `effort`
-    /// (`None`: the harness's default, no flag), with its harness-specific
-    /// restrictions. Codex uses a read-only sandbox; agy gets a read-only
-    /// instruction in the prompt as a net against parallel writes.
-    ///
-    /// A kept or continued session takes the same restrictions as a
-    /// one-off without one: every harness reads them from the call, not
-    /// from the session, so a follow-up is as read-only as the first turn.
-    /// Trials of brief 115 (Claude Code 2.1.340, Codex 0.175.0, Agy
-    /// 1.5.27): each recalled the first turn in the second; claude denied
-    /// a shell write in the resumed turn and codex's failed on its
-    /// read-only mount; an unknown id failed all three (exit 1).
+    /// Reapply the role's permissions on every turn, including a review
+    /// without a session. Only the build reviewer has an idle checkout in
+    /// which to run checks. Whether it keeps a session is independent.
     fn one_off(
         self,
         model: &str,
         effort: Option<&str>,
         prompt: &str,
         session: Session<'_>,
+        access: Access<'_>,
     ) -> Call {
-        let mut args: Vec<String> = Vec::new();
-        let mut arg = |word: &str| args.push(word.to_owned());
+        let mut args = Vec::new();
+        let mut arg = |word: &str| args.push(OsString::from(word));
         match self {
-            // Shown by brief 65's trial: an edit tool and a shell write
+            // For a reader, brief 65's trial showed an edit tool and a shell write
             // both refused, the file unchanged.
             // - `--tools`: the edit tools are not there at all, so no
             //   permission rule can let one through.
@@ -123,22 +115,33 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                for word in [
-                    "--restricted",
-                    "--tools",
-                    "Read,Grep,Glob,Bash",
-                    "--strict-mcp-config",
-                    "--permission-mode",
-                    "dontAsk",
-                    "--allowedTools",
-                ] {
-                    arg(word);
-                }
-                for command in GIT_READS {
-                    arg(&format!("Bash({command}:*)"));
-                }
-                for word in ["--disallowedTools", "Bash(*--output*)"] {
-                    arg(word);
+                if access == Access::ReadOnly {
+                    for word in [
+                        "--restricted",
+                        "--tools",
+                        "Read,Grep,Glob,Bash",
+                        "--strict-mcp-config",
+                        "--permission-mode",
+                        "dontAsk",
+                        "--allowedTools",
+                    ] {
+                        arg(word);
+                    }
+                    for command in GIT_READS {
+                        arg(&format!("Bash({command}:*)"));
+                    }
+                    for word in ["--disallowedTools", "Bash(*--output*)"] {
+                        arg(word);
+                    }
+                } else {
+                    for word in [
+                        "--permission-mode",
+                        CLAUDE_WORK_MODE,
+                        "--tools",
+                        "Read,Grep,Glob,Bash",
+                    ] {
+                        arg(word);
+                    }
                 }
                 // Reviewers can consult run logs and linked Git directories.
                 // Give Read, Glob and Grep the same reach on every turn.
@@ -159,7 +162,7 @@ impl Harness {
                     arg(word);
                 }
             }
-            // Brief 63, item 5: the sandbox refuses a write; `--ephemeral`
+            // Brief 63, item 5: the reader sandbox refuses a write; `--ephemeral`
             // keeps no session file; `-` reads the prompt from stdin; the
             // last message alone on stdout.
             //
@@ -170,6 +173,10 @@ impl Harness {
             // the resumed turn of brief 115's trial.
             Harness::Codex => {
                 arg("exec");
+                let sandbox = match access {
+                    Access::ReadOnly => "read-only",
+                    Access::BuildReview(_) => CODEX_WORK_SANDBOX,
+                };
                 let model_and_effort = |arg: &mut dyn FnMut(&str)| {
                     arg("-m");
                     arg(model);
@@ -181,18 +188,18 @@ impl Harness {
                 match session {
                     Session::None => {
                         model_and_effort(&mut arg);
-                        for word in ["-s", "read-only", "--ephemeral", "--skip-git-repo-check"] {
+                        for word in ["-s", sandbox, "--ephemeral", "--skip-git-repo-check"] {
                             arg(word);
                         }
                     }
                     Session::Start { .. } => {
                         model_and_effort(&mut arg);
-                        for word in ["-s", "read-only", "--skip-git-repo-check", "--json"] {
+                        for word in ["-s", sandbox, "--skip-git-repo-check", "--json"] {
                             arg(word);
                         }
                     }
                     Session::Continue(id) => {
-                        for word in ["-s", "read-only", "--skip-git-repo-check", "resume"] {
+                        for word in ["-s", sandbox, "--skip-git-repo-check", "resume"] {
                             arg(word);
                         }
                         model_and_effort(&mut arg);
@@ -207,8 +214,8 @@ impl Harness {
             // read-only prompt reduces unintended parallel writes.
             // A directory read_file rule is recursive in 1.5.27. Adding
             // a workspace root would also extend workspace edit permissions.
-            // Keep the caller's prompt intact. The stream-json input
-            // line needs stream-json output.
+            // Only a reader gets the line before the caller's prompt.
+            // The stream-json input line needs stream-json output.
             Harness::Agy => {
                 for word in [
                     "--input-format",
@@ -229,16 +236,29 @@ impl Harness {
                     arg("--conversation");
                     arg(id);
                 }
-                arg("--settings");
-                arg(r#"{"permissions":{"allow":["read_file(/)"]}}"#);
+                match access {
+                    Access::ReadOnly => {
+                        arg("--settings");
+                        arg(r#"{"permissions":{"allow":["read_file(/)"]}}"#);
+                    }
+                    Access::BuildReview(board_root) => {
+                        arg("--add-dir");
+                        args.push(board_root.into());
+                        args.extend(["--settings", AGY_WORK_SETTINGS].map(OsString::from));
+                    }
+                }
             }
         }
         let stdin = match self {
             Harness::Claude | Harness::Codex => prompt.as_bytes().to_vec(),
             Harness::Agy => {
+                let content = match access {
+                    Access::ReadOnly => format!("{AGY_READ_ONLY_LINE}\n\n{prompt}"),
+                    Access::BuildReview(_) => prompt.to_owned(),
+                };
                 let line = json!({
                     "event": "user",
-                    "message": {"role": "user", "content": format!("{AGY_READ_ONLY_LINE}\n\n{prompt}")},
+                    "message": {"role": "user", "content": content},
                 });
                 format!("{line}\n").into_bytes()
             }
@@ -281,7 +301,7 @@ impl Harness {
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
         let session = ask.session;
-        let call = self.one_off(ask.model, ask.effort, ask.prompt, session);
+        let call = self.one_off(ask.model, ask.effort, ask.prompt, session, ask.access);
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -321,6 +341,15 @@ pub(crate) struct Ask<'a> {
     pub(crate) effort: Option<&'a str>,
     pub(crate) prompt: &'a str,
     pub(crate) session: Session<'a>,
+    pub(crate) access: Access<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access<'a> {
+    ReadOnly,
+    /// The builder waits for the review. Checks may write artifacts, so
+    /// use worker permissions and put the tracked-file limit in the prompt.
+    BuildReview(&'a Path),
 }
 
 /// Whether a one-off keeps a harness session for a follow-up turn.
@@ -450,7 +479,12 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                for word in ["--permission-mode", "auto", "--output-format", "json"] {
+                for word in [
+                    "--permission-mode",
+                    CLAUDE_WORK_MODE,
+                    "--output-format",
+                    "json",
+                ] {
                     arg(word);
                 }
                 match work {
@@ -469,7 +503,7 @@ impl Harness {
             // Workers need the launching user’s access for commits, board writes and
             // toolchains. The sandbox is an exec option, including on resume.
             Harness::Codex => {
-                for word in ["exec", "-s", "danger-full-access"] {
+                for word in ["exec", "-s", CODEX_WORK_SANDBOX] {
                     arg(word);
                 }
                 if let Work::Continue { .. } = work {
@@ -520,7 +554,7 @@ impl Harness {
                 args.extend(
                     [
                         "--settings",
-                        r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#,
+                        AGY_WORK_SETTINGS,
                         "--output-format",
                         "stream-json",
                     ]
@@ -684,10 +718,15 @@ exit "$status"
 /// a change reads.
 const GIT_READS: [&str; 4] = ["git diff", "git log", "git show", "git status"];
 
+const CLAUDE_WORK_MODE: &str = "auto";
+const CODEX_WORK_SANDBOX: &str = "danger-full-access";
+const AGY_WORK_SETTINGS: &str =
+    r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
+
 /// A call of a harness: its arguments, after the command, and its stdin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
-    pub(crate) args: Vec<String>,
+    pub(crate) args: Vec<OsString>,
     pub(crate) stdin: Vec<u8>,
 }
 
@@ -1046,7 +1085,12 @@ mod tests {
     use super::*;
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
-        harness.one_off("m1", effort, "p", Session::None).args
+        harness
+            .one_off("m1", effort, "p", Session::None, Access::ReadOnly)
+            .args
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
     }
 
     #[test]
@@ -1088,6 +1132,70 @@ mod tests {
                 serde_json::from_str::<Value>(settings[1].to_str().unwrap()).unwrap(),
                 json!({"permissions":{"allow":["command(board)", "read_file(/)", "write_file(/)"]}})
             );
+        }
+    }
+
+    #[test]
+    fn one_off_permissions_are_independent_of_session_lifetime() {
+        let board = Path::new("fixture board");
+        for session in [
+            Session::None,
+            Session::Start { picked: "id" },
+            Session::Continue("id"),
+        ] {
+            for access in [Access::ReadOnly, Access::BuildReview(board)] {
+                let reader = access == Access::ReadOnly;
+                let call = |harness: Harness| harness.one_off("m", None, "task", session, access);
+                let claude = call(Harness::Claude).args;
+                assert!(
+                    claude.windows(2).any(
+                        |p| p == ["--permission-mode", if reader { "dontAsk" } else { "auto" }]
+                    )
+                );
+                assert!(
+                    claude
+                        .windows(2)
+                        .any(|p| p == ["--tools", "Read,Grep,Glob,Bash"])
+                );
+                for flag in ["--restricted", "--strict-mcp-config", "--allowedTools"] {
+                    assert_eq!(claude.contains(&OsString::from(flag)), reader);
+                }
+                assert!(call(Harness::Codex).args.windows(2).any(|p| p
+                    == [
+                        "-s",
+                        if reader {
+                            "read-only"
+                        } else {
+                            "danger-full-access"
+                        }
+                    ]));
+                let agy = call(Harness::Agy);
+                assert_eq!(
+                    agy.args
+                        .windows(2)
+                        .any(|p| p == ["--add-dir", "fixture board"]),
+                    !reader
+                );
+                let settings = agy.args.windows(2).find(|p| p[0] == "--settings").unwrap();
+                let expected = if reader {
+                    json!(["read_file(/)"])
+                } else {
+                    json!(["command(board)", "read_file(/)", "write_file(/)"])
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(settings[1].to_str().unwrap()).unwrap()["permissions"]
+                        ["allow"],
+                    expected
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&agy.stdin).unwrap()["message"]["content"],
+                    if reader {
+                        format!("{AGY_READ_ONLY_LINE}\n\ntask")
+                    } else {
+                        "task".to_owned()
+                    }
+                );
+            }
         }
     }
 
@@ -1226,7 +1334,9 @@ mod tests {
     #[test]
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
         let prompt = "two\nlines with \"quotes\" and 'these'";
-        let stdin = Harness::Agy.one_off("m", None, prompt, Session::None).stdin;
+        let stdin = Harness::Agy
+            .one_off("m", None, prompt, Session::None, Access::ReadOnly)
+            .stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);
         let line: Value = serde_json::from_str(&text).unwrap();

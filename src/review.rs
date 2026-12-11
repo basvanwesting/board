@@ -14,7 +14,9 @@ use crate::run::run_id;
 
 const INSTRUCTIONS: &str = concat!(
     "Judge the diff against the Task and any Amendments. ",
-    "Edit nothing and run nothing that writes. ",
+    "Change no tracked file and commit nothing. Run the project's checks (tests, lint or build) ",
+    "when needed to resolve a doubt about the change. Avoid repeating the builder's checks routinely. ",
+    "Stop what you start. ",
     "Read what helps you judge this change. Run logs are under $XDG_STATE_HOME/board/runs/ ",
     "(default ~/.local/state/board/runs/) and board files under $BOARD_ROOT (default ~/Work/board-data). ",
     "Report concrete failures or costs, no taste. ",
