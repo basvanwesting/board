@@ -751,11 +751,18 @@ impl Board {
         })
     }
 
-    /// Makes the text the started brief's `## Report` and reports it.
-    pub fn report(&self, id: BriefId, text: &Text, reviewer: Option<&[Line]>) -> Result<(), Error> {
+    /// Makes the text the started brief's `## Report` and reports it. With
+    /// `not_built`, refused while a draft, queued or parked brief waits on it.
+    pub fn report(
+        &self,
+        id: BriefId,
+        text: &Text,
+        reviewer: Option<&[Line]>,
+        not_built: bool,
+    ) -> Result<(), Error> {
         let now = now()?;
         self.local_first("report", &|tx| {
-            let reported = ops::report(&mut tx.project, id, text, reviewer, now)?;
+            let reported = ops::report(&mut tx.project, id, text, reviewer, not_built, now)?;
             Ok(((), reported))
         })
     }

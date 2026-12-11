@@ -1210,13 +1210,26 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
             assert!(prompt.contains(&format!("`board review {id}`")));
             assert!(prompt.contains(&format!("`board block {id} \"<question>\"`")));
             assert!(prompt.contains(policy), "{prompt}");
+            assert!(!prompt.contains(&format!("`  after {id}`")), "{prompt}");
+            assert!(!prompt.contains("board ls briefs"), "{prompt}");
             assert_eq!(
-                prompt.contains(&format!("`  after {id}`")),
-                kind == BriefKind::Light
+                prompt.contains(&format!("`board report {id} --not-built`")),
+                kind != BriefKind::Full,
+                "{prompt}"
             );
             assert_eq!(
-                prompt.contains(&format!("`board report {id}` saying not built")),
-                kind != BriefKind::Full
+                prompt.contains(&format!(
+                    "`board report {id} --not-built --reviewer <name>`"
+                )),
+                kind != BriefKind::Full,
+                "{prompt}"
+            );
+            assert_eq!(
+                prompt.contains(&format!(
+                    "If `board` refuses because another brief waits on {id}, block instead"
+                )),
+                kind != BriefKind::Full,
+                "{prompt}"
             );
         }
     }

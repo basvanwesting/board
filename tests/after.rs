@@ -93,7 +93,8 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
     a.board(&["done", "c1"]).ok();
     assert_eq!(next(&a), "1-b.md");
 
-    // A backlog item releases the wait when dropped.
+    // A backlog item cannot be dropped while a brief waits on it; deleting its
+    // file by hand still satisfies the wait (`after::satisfied`).
     a.board(&["add", "backlog", "Search"]).ok();
     queued(&a, 2, &[]);
     queued(&a, 3, &["--after", "b1"]);
@@ -102,7 +103,10 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
     assert_eq!(next(&a), "2-b.md");
     report(&a, 2);
     assert_eq!(next(&a), "queue empty, 1 waiting on b1");
-    a.board(&["drop", "b1"]).ok();
+    let refused = a.board(&["drop", "b1"]).failed(1);
+    assert!(refused.contains("brief 3 waits on it"), "{refused}");
+    std::fs::remove_file(a.data().join("proj/backlog/b1.md")).unwrap();
+    a.board(&["sync"]).ok();
     assert_eq!(world.remote_files("proj/backlog"), Vec::<String>::new());
     assert_eq!(next(&a), "3-b.md");
 }
@@ -515,4 +519,157 @@ fn first_on_the_first_brief_changes_nothing() {
         a.board(&["queue", "2", "--first"]).failed(1),
         "board: queue 2: it is started; --first is for a draft, a parked or a queued brief\n"
     );
+}
+
+#[test]
+fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
+    let world = World::with_planner();
+    let a = world.a();
+    a.board(&["add", "chore", "Deploy"]).ok();
+    queued(&a, 1, &[]);
+    assert_eq!(next(&a), "1-b.md");
+
+    // Draft 2, queued 3, and parked 4 all wait on brief 1.
+    draft(&a, 2);
+    a.board(&["after", "2", "1"]).ok();
+    queued(&a, 3, &["--after", "1"]);
+    draft(&a, 4);
+    a.board(&["park", "4", "--after", "1"]).ok();
+
+    let before = world.remote_blobs("proj");
+    let said = a
+        .board_with_input(
+            &["report", "1", "--not-built", "--reviewer", "claude-std"],
+            b"Not built.\n",
+        )
+        .failed(1);
+    assert_eq!(
+        said,
+        "board: report 1: briefs 2, 3, 4 wait on it; block instead (`board block 1 \"<question>\"`)\n"
+    );
+    assert_eq!(world.remote_blobs("proj"), before);
+
+    // Clear 2 and 3: parked 4 alone still holds it up.
+    a.board(&["after", "2", "--none"]).ok();
+    a.board(&["after", "3", "--none"]).ok();
+    let said = a
+        .board_with_input(&["report", "1", "--not-built"], b"Not built.\n")
+        .failed(1);
+    assert_eq!(
+        said,
+        "board: report 1: brief 4 waits on it; block instead (`board block 1 \"<question>\"`)\n"
+    );
+
+    // Retarget 4 to another target (`c1`); a chore and backlog item waiting on 1
+    // do not hold it up.
+    a.board(&["after", "4", "c1"]).ok();
+    a.board(&["add", "chore", "Follow up", "--after", "1"]).ok();
+    a.board(&["add", "backlog", "Later", "--after", "1"]).ok();
+    assert_eq!(
+        a.board_with_input(
+            &["report", "1", "--not-built"],
+            b"Not built: premise failed.\n"
+        )
+        .ok(),
+        "reported 1\n"
+    );
+    let reported = brief_file(&world, 1);
+    assert!(reported.contains("\nstatus: reported\n"), "{reported}");
+    assert!(!reported.contains("not-built"), "{reported}");
+    assert!(
+        reported.ends_with("## Report\nNot built: premise failed.\n"),
+        "{reported}"
+    );
+
+    // `--not-built` with `--reviewer` records the reviewer when no brief waits.
+    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(
+        a.board_with_input(
+            &["report", "3", "--not-built", "--reviewer", "claude-std"],
+            b"Not built after one commit.\n",
+        )
+        .ok(),
+        "reported 3\n"
+    );
+    let three = brief_file(&world, 3);
+    assert!(three.contains("\nreviewer: claude-std\n"), "{three}");
+    assert!(three.contains("\nstatus: reported\n"), "{three}");
+    assert!(!three.contains("not-built"), "{three}");
+    assert_eq!(a.board(&["lint"]).ok(), "ok\n");
+}
+
+#[test]
+fn drop_refuses_while_draft_queued_or_parked_brief_waits_and_allows_others() {
+    let world = World::with_planner();
+    let a = world.a();
+    a.board(&["add", "backlog", "First"]).ok();
+    a.board(&["add", "backlog", "Second"]).ok();
+
+    // Draft 1, queued 2, parked 3 wait on b1.
+    draft(&a, 1);
+    a.board(&["after", "1", "b1"]).ok();
+    queued(&a, 2, &["--after", "b1"]);
+    draft(&a, 3);
+    a.board(&["park", "3", "--after", "b1"]).ok();
+
+    let before = world.remote_blobs("proj");
+    assert_eq!(
+        a.board(&["drop", "b1"]).failed(1),
+        "board: drop b1: briefs 1, 2, 3 wait on it; `board after <brief> <id>` or \
+         `board after <brief> --none` comes first\n"
+    );
+    // All or none: `drop b2 b1` drops neither when a brief waits on b1.
+    assert_eq!(
+        a.board(&["drop", "b2", "b1"]).failed(1),
+        "board: drop b1: briefs 1, 2, 3 wait on it; `board after <brief> <id>` or \
+         `board after <brief> --none` comes first\n"
+    );
+    assert_eq!(world.remote_blobs("proj"), before);
+
+    // Clear 1 and 2, leaving only parked 3 waiting on b1, and add draft 4 on b2.
+    a.board(&["after", "1", "--none"]).ok();
+    a.board(&["after", "2", "--none"]).ok();
+    assert_eq!(
+        a.board(&["drop", "b1"]).failed(1),
+        "board: drop b1: brief 3 waits on it; `board after 3 <id>` or \
+         `board after 3 --none` comes first\n"
+    );
+    draft(&a, 4);
+    a.board(&["after", "4", "b2"]).ok();
+    assert_eq!(
+        a.board(&["drop", "b1", "b2"]).failed(1),
+        "board: drop b1 b2: b1 (brief 3), b2 (brief 4) have waiting briefs; \
+         `board after <brief> <id>` or `board after <brief> --none` comes first\n"
+    );
+    assert!(world.remote_file("proj/backlog/b1.md").is_some());
+    assert!(world.remote_file("proj/backlog/b2.md").is_some());
+
+    // Clear 3's wait, and add non-blocking waits on b1: a chore, a backlog item,
+    // a reported brief and a filed brief with `after: b1`.
+    a.board(&["after", "3", "--none"]).ok();
+    a.board(&["add", "chore", "Display chore", "--after", "b1"])
+        .ok();
+    a.board(&["add", "backlog", "Display backlog", "--after", "b1"])
+        .ok();
+    a.write(
+        "proj/briefs/5-reported.md",
+        format!("id: 5\nstatus: reported\nafter: b1\n\n{SECTIONS}"),
+    );
+    a.write(
+        "proj/briefs/done/6-filed.md",
+        format!("id: 6\nstatus: filed\nafter: b1\n\n{SECTIONS}"),
+    );
+    a.board(&["sync"]).ok();
+
+    assert_eq!(a.board(&["drop", "b1"]).ok(), "dropped b1\n");
+    assert_eq!(world.remote_file("proj/backlog/b1.md"), None);
+    // b2 still waits on draft 4 until cleared.
+    assert!(
+        a.board(&["drop", "b2"])
+            .failed(1)
+            .contains("brief 4 waits on it")
+    );
+    a.board(&["after", "4", "--none"]).ok();
+    assert_eq!(a.board(&["drop", "b2"]).ok(), "dropped b2\n");
+    assert_eq!(world.remote_file("proj/backlog/b2.md"), None);
 }

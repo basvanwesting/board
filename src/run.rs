@@ -92,9 +92,12 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
                 .to_owned()
         }
         BriefKind::ParkedFull => format!(
-            "- Start: `git status` is clean, otherwise block. If a premise fails at HEAD or during \
-             the build, undo your uncommitted changes and `board report {id}` saying not built, \
-             which premise failed and any commit already made. Then stop."
+            "- Start: `git status` is clean, otherwise block (Blocked line below). If a premise \
+             fails at HEAD or during the build, undo your uncommitted changes and `board report \
+             {id} --not-built` (or `board report {id} --not-built --reviewer <name>` if a commit \
+             was already made and reviewed) saying not built, which premise failed and any commit \
+             already made, then stop. If `board` refuses because another brief waits on {id}, \
+             block instead (Blocked line below)."
         ),
         BriefKind::Light => format!(
             "- Start: `git status` is clean, otherwise block (Blocked line below).\n\
@@ -104,9 +107,10 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
              - Do not hold the queue: if analysis or build reveals a user decision (outcomes \
              differ), a change too large for focused tests to bound, stale Task premise, or \
              anything else that would normally block, undo uncommitted changes and `board report \
-             {id}` saying not built, which reason applied, what you found, and any commit already \
-             made, then stop. Exception: if `board ls briefs` shows another brief ending with \
-             `  after {id}`, block instead so it isn't released onto missing changes."
+             {id} --not-built` (or `board report {id} --not-built --reviewer <name>` if a commit \
+             was already made and reviewed) saying not built, which reason applied, what you \
+             found, and any commit already made, then stop. If `board` refuses because another \
+             brief waits on {id}, block instead (Blocked line below)."
         ),
     };
     let (decisions, when_to_block, report_details, block_reason) = if kind == BriefKind::Light {
@@ -165,7 +169,7 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          {report_details}, fixes outside Design, out-of-scope findings). Name every reviewer \
          of the build, across its commits, once each in review order. Take names after \
          stderr's `answered by` before any `, of <supplier>: ...` suffix, or `subagent` for \
-         harness fallback. Comma-separate names. Omit the flag for unreviewed not-built \
+         harness fallback. Comma-separate names. Omit the reviewer flag for unreviewed not-built \
          reports. Stop.\n\
          - Blocked: {block_reason}`board block {id} \"<question>\"` (no `## ` outside code \
          fences, use `###`), then stop."

@@ -146,6 +146,9 @@ enum Command {
         /// Agents who reviewed the work, comma-separated in review order
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
         reviewer: Option<Vec<Line>>,
+        /// Refuse if a draft, queued or parked brief waits on this brief
+        #[arg(long)]
+        not_built: bool,
     },
     /// Check a reported brief's commits and move it to briefs/done/.
     /// Or file a talk with its outcome and move it to talks/done/
@@ -506,9 +509,16 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
-        Some(Command::Report { id, reviewer }) => {
-            Run::Report(id, stdin_text(&format!("report {id}"))?, reviewer)
-        }
+        Some(Command::Report {
+            id,
+            reviewer,
+            not_built,
+        }) => Run::Report(
+            id,
+            stdin_text(&format!("report {id}"))?,
+            reviewer,
+            not_built,
+        ),
         Some(Command::File {
             id,
             outcome,
@@ -719,8 +729,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Amend(id, text) => line(board.amend(id, &text)?),
         Run::AmendItem(id, body, replace) => line(board.amend_item(id, &body, replace)?),
-        Run::Report(id, text, reviewer) => {
-            board.report(id, &text, reviewer.as_deref())?;
+        Run::Report(id, text, reviewer, not_built) => {
+            board.report(id, &text, reviewer.as_deref(), not_built)?;
             line(format!("reported {id}"))
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
@@ -890,7 +900,7 @@ enum Run {
     AmendItem(ListId, Body, bool),
     AmendTalk(TalkId, Text),
     Ask(TalkId, Text),
-    Report(BriefId, Text, Option<Vec<Line>>),
+    Report(BriefId, Text, Option<Vec<Line>>, bool),
     File(BriefId, CommitCheck),
     FileTalk(TalkId, Text),
     AddChore(NewChore),
@@ -1145,6 +1155,7 @@ mod local {
             ("park 128 --local", "park"),
             ("block 128 Which? --local", "block"),
             ("report 128 --local", "report"),
+            ("report 128 --not-built --local", "report"),
             ("file 128 --local", "file"),
             ("file 128 --no-commits --local", "file"),
             ("amend 128 --local", "amend"),
@@ -1538,7 +1549,7 @@ mod docs {
     const ONLY_RUN: [&str; 8] = [
         "--status reported",
         "--no-commits",
-        "--not-built",
+        "board file <id> --not-built",
         "board run --continue",
         "board run --restart",
         "under Amendments: continue it by its Worker protocol.",
@@ -1742,6 +1753,17 @@ mod docs {
                         names(&prompt, "board report 128 --reviewer <name>"),
                         "{prompt}"
                     );
+                    assert_eq!(
+                        names(&prompt, "board report 128 --not-built"),
+                        kind != BriefKind::Full,
+                        "{prompt}"
+                    );
+                    assert_eq!(
+                        names(&prompt, "board report 128 --not-built --reviewer <name>"),
+                        kind != BriefKind::Full,
+                        "{prompt}"
+                    );
+                    assert!(!prompt.contains("board ls briefs"), "{prompt}");
                     for command in HARNESS_COMMANDS {
                         assert!(!prompt.contains(command), "{prompt}");
                     }

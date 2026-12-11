@@ -22,7 +22,7 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
 
 1. **Start a run** when `board ls briefs` shows no `started` or `blocked` brief, at least one queued brief not ending with `  after <id>`, and no `board run` of this session is still running.
    - Start it: `board run` from the project directory. It selects the brief and records `agent:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB. A second call would only produce a refusal for step 4.
-   - Re-check after queueing, `board done <id>`, `board drop <id>`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session. Read the current line suffix each time, including after the user acts with `d`/`x`/`Q` in the TUI.
+   - Re-check after queueing, `board done <id>`, `board after <id> <target>`, `board after <id> --none`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session. Read the current line suffix each time, including after the user acts with `d`/`Q` in the TUI.
    - If a new session starts with a brief already `started`, start nothing and tell the user (you cannot tell if another process still owns it).
 
 2. **File reported briefs.** Check `board ls briefs --status reported` together with `board ls talks --status asked` (record user answers via `board amend <id>` before replying) on run end (step 4), at the start of every turn, before replying or writing the next brief, and whenever the user asks for the board. This catches reports left by another session too. For each reported brief, read `board show <id>`:

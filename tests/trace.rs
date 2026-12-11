@@ -1416,6 +1416,8 @@ struct Depth {
     all_released: u32,
     /// `after` runs that set or removed a wait.
     waits_set: u32,
+    /// `drop` runs refused because a brief waited on the backlog item.
+    drops_refused_for_wait: u32,
     queue_empty: u32,
     briefs_blocked: u32,
     briefs_resumed: u32,
@@ -3311,7 +3313,7 @@ impl<'w> Oracle<'w> {
         let met = !window && matches!(fault, Some(Fault::WindowOp(_) | Fault::WindowEdit(_)));
         if !met {
             let deleted = match subject {
-                Subject::Close(id) => Some(*id),
+                Subject::Close(id) if run.code != Some(1) => Some(*id),
                 _ => None,
             };
             self.conflicts_stay(who, &conflicts, deleted)?;
@@ -3405,13 +3407,23 @@ impl<'w> Oracle<'w> {
                         self.closed_in_step[slot].extend(token);
                     }
                     Some(1) => {
-                        prop_assert!(
-                            run.stderr.ends_with("no such chore\n")
-                                || run.stderr.ends_with("no such backlog item\n"),
-                            "{:?}",
-                            run
-                        );
-                        prop_assert!(!here, "{id:?} is in {who:?} after {run:?}");
+                        let last = run.stderr.lines().last().unwrap_or_default();
+                        let missing = (id.0 == 'c' && last.ends_with("no such chore"))
+                            || (id.0 == 'b' && last.ends_with("no such backlog item"));
+                        let waited = id.0 == 'b'
+                            && last.starts_with(&format!("board: drop {}: ", show(*id)))
+                            && last.contains("board after ");
+                        prop_assert!(missing || waited, "{:?}", run);
+                        if missing {
+                            prop_assert!(!here, "{id:?} is in {who:?} after {run:?}");
+                        } else {
+                            let on_remote = self.ids_in(2, id.0).contains(&id.1);
+                            prop_assert!(
+                                here || on_remote,
+                                "{id:?} is nowhere after waited refusal {run:?}"
+                            );
+                            self.depth.drops_refused_for_wait += 1;
+                        }
                     }
                     Some(_) | None => self.maybe_closed.extend(token),
                 }
@@ -5362,4 +5374,34 @@ fn a_delete_wins_over_an_edit_either_way_round() {
     ]);
     assert!(depth.delete_won >= 2, "{depth:?}");
     assert_eq!(depth.local_copies, 0, "{depth:?}");
+}
+
+/// `drop` of a backlog item a brief waits on is refused and leaves the item
+/// on the board; clearing the wait lets the next `drop` delete it.
+#[test]
+fn a_drop_refused_for_a_waiting_brief_leaves_the_item_until_cleared() {
+    let (depth, world) = run_example_in(&[
+        cmd(Who::A, Op::AddBacklog),
+        cmd(Who::A, Op::NewBrief),
+        cmd(
+            Who::A,
+            Op::Queue {
+                pick: first(),
+                write: true,
+                after: Some((2, first())),
+                first: false,
+            },
+        ),
+        cmd(Who::B, Op::Drop(first())),
+        cmd(
+            Who::A,
+            Op::After {
+                item: (0, first()),
+                target: None,
+            },
+        ),
+        cmd(Who::B, Op::Drop(first())),
+    ]);
+    assert_eq!(depth.drops_refused_for_wait, 1, "{depth:?}");
+    assert_eq!(world.remote_file("proj/backlog/b1.md"), None);
 }

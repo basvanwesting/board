@@ -3,17 +3,20 @@
 //! another item (brief/chore/backlog) more as a linked list").
 //!
 //! One predecessor, as a chain says a sequence and a row can show one ID;
-//! a brief that needs two goes after the later one. Enforced only by
-//! `next`, which skips a brief whose target is unsatisfied; on chores and
-//! backlog items it is shown, never enforced. So no order of the queue can
-//! break a dependency, and `queue --first` needs no check of its own.
+//! a brief that needs two goes after the later one. Enforced on briefs by
+//! `next` (skips a brief whose target is unsatisfied), `report --not-built`
+//! (refuses while a draft, queued or parked brief waits on the brief) and
+//! `drop` (refuses while a draft, queued or parked brief waits on the backlog
+//! item); on chores and backlog items it is shown, never enforced. So no order
+//! of the queue can break a dependency, and `queue --first` needs no check of
+//! its own.
 //!
 //! A talk can be waited on (a brief that needs a decision still being
 //! talked over) and waits on nothing itself: a talk is the owner's and the
 //! planner's to keep going, and nothing claims it.
 
 use crate::brief::Status;
-use crate::id::{ItemId, ListId};
+use crate::id::{BriefId, ItemId, ListId};
 use crate::project::Project;
 use crate::talk::TalkStatus;
 
@@ -52,9 +55,10 @@ pub(crate) fn target_of(project: &Project, id: ItemId) -> Option<ItemId> {
 
 /// Whether a wait on `target` is over: a brief that is reported or filed, a
 /// talk that is filed, or no file with that id on the board (a chore done,
-/// a backlog item dropped, a brief or talk deleted by hand, or an
-/// id never given: a hand-written `after:` the write-time check never saw,
-/// which so holds nothing up). One rule for every kind of target.
+/// a backlog item, brief or talk deleted by hand, or an id never given: a
+/// hand-written `after:` the write-time check never saw, which so holds
+/// nothing up). `drop` refuses while a brief waits on a backlog item, while
+/// this rule stays for hand-deleted files. One rule for every kind of target.
 pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
     match target {
         ItemId::Brief(number) => project
@@ -81,6 +85,30 @@ pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
 /// and what holds a brief back from `next`.
 pub(crate) fn waits_on(project: &Project, id: ItemId) -> Option<ItemId> {
     target_of(project, id).filter(|target| !satisfied(project, *target))
+}
+
+/// The draft, queued or parked briefs of `project` whose `after:` names
+/// `target`, in ascending number order.
+///
+/// Only briefs in these statuses still wait on `target`: a started or blocked
+/// brief is already in flight, and a reported or filed brief is done. Chores
+/// and backlog items are left out: their `after:` is display only.
+pub(crate) fn waiting_briefs(project: &Project, target: ItemId) -> Vec<BriefId> {
+    let mut briefs: Vec<BriefId> = project
+        .briefs()
+        .iter()
+        .filter(|file| {
+            matches!(
+                file.status(),
+                Ok(Status::Draft | Status::Queued | Status::Parked)
+            )
+        })
+        .filter(|file| file.brief.get(KEY).and_then(parse) == Some(target))
+        .map(|file| file.name.number())
+        .collect();
+    briefs.sort_unstable();
+    briefs.dedup();
+    briefs
 }
 
 /// Why `id` may not wait on `target`, the file aside: itself, or a target

@@ -337,6 +337,29 @@ fn main() {
     assert_eq!(a.main(), main);
     assert_eq!(a.status(), "");
     a.set_online(true);
+
+    // Work::Drop on a backlog item waited on by a brief is refused with the
+    // waiting brief and `board after`, leaving the item on the board.
+    let held = self::added(&a, &["add", "backlog", "Held by brief"]);
+    let waiting = queued(&a, "waits-on-backlog");
+    a.board(&["after", &waiting.to_string(), &held]).ok();
+    let [answer] =
+        &board::tui::work_headless(board_of(&a), vec![Work::Drop(backlog_id(&held))])[..]
+    else {
+        panic!("one answer");
+    };
+    let error = answer.as_ref().expect_err("refused while a brief waits");
+    assert!(
+        error.contains(&format!("drop {held}:"))
+            && error.contains(&format!("brief {waiting} waits on it"))
+            && error.contains(&format!("board after {waiting} <id>")),
+        "{error}"
+    );
+    assert!(
+        world
+            .remote_file(&format!("proj/backlog/{held}.md"))
+            .is_some()
+    );
 }
 
 /// The id a write that adds prints.
