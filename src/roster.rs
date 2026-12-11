@@ -515,7 +515,9 @@ impl Roster {
                         session,
                         access: match &input {
                             Input::Plain(_) => Access::ReadOnly,
-                            Input::Review { board_root, .. } => Access::BuildReview(board_root),
+                            Input::Review {
+                                board_root, state, ..
+                            } => Access::BuildReview { board_root, state },
                         },
                     },
                 )
@@ -608,6 +610,7 @@ pub(crate) enum Input<'a, 'checkout> {
     Review {
         prompt: &'a mut review::Prompt<'checkout>,
         board_root: &'a Path,
+        state: &'a Path,
     },
 }
 

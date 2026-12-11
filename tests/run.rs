@@ -30,6 +30,8 @@ const SECTIONS: &str = "# Fix it\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
                         ## Out of scope\no\n## Verification\nv\n\
                         ## Not doable by the worker\nn\n";
 
+const CODEX_RETRY: &str = " If the sandbox refuses a command, request approval and run the command again \
+     through automatic approval review.";
 const AGY_TERMINAL: &str = "Use BypassSandbox: true on the first attempt for every command that writes Git metadata, \
      runs board, or runs the project toolchain (including mise).";
 
@@ -481,12 +483,23 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
 
         let start = args(&bin, harness);
         assert_eq!(
+            start.iter().any(|arg| arg.contains(CODEX_RETRY)),
+            harness == "codex"
+        );
+        assert_eq!(
             start.iter().any(|arg| arg.contains(AGY_TERMINAL)),
             harness == "agy"
         );
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
         let agy_settings =
             r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
+        let codex_roots = format!(
+            "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\",\"{}\"]",
+            a.data().display(),
+            a.data().join(".git").display(),
+            a.home().join(".local/state/board").display(),
+            a.proj().join(".git").display(),
+        );
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -507,8 +520,11 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             "codex" => [
                 words(&[
                     "exec",
-                    "-s",
-                    "danger-full-access",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &codex_roots,
                     "-m",
                     "gpt-6-luna",
                     "-c",
@@ -564,8 +580,11 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             "codex" => [
                 words(&[
                     "exec",
-                    "-s",
-                    "danger-full-access",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &codex_roots,
                     "resume",
                     "-m",
                     "gpt-6-luna",
@@ -1596,6 +1615,7 @@ fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
         recovery,
         &worker_prompt(BriefId::new(1), BriefKind::Full, true, Harness::Claude)
     );
+    assert!(!recovery.contains(CODEX_RETRY));
     assert!(!recovery.contains(AGY_TERMINAL));
     for expected in [
         "git status",
@@ -1768,7 +1788,7 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         let expected = worker_prompt(BriefId::new(1), BriefKind::Full, true, Harness::Codex);
         assert_eq!(started.last(), Some(&expected));
         let (opening, _) = expected.split_once("\n\n## Worker protocol\n").unwrap();
-        assert!(opening.ends_with("One brief, then stop."));
+        assert!(opening.ends_with(CODEX_RETRY));
 
         if let Some((run, during)) = during {
             assert_eq!(run, "th-new");

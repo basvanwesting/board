@@ -279,6 +279,23 @@ impl Git {
         self.path(&["rev-parse", "--absolute-git-dir"])
     }
 
+    /// The Git directories a checkout at `self.dir` writes to: its own Git
+    /// directory (`HEAD`, index) and, for a linked worktree, its common Git
+    /// directory (`config`, `info/exclude`, refs, objects) when distinct.
+    ///
+    /// Both are returned for a linked worktree even though `own` sits under
+    /// `shared`, because Codex's `workspace-write` sandbox keeps `.git`
+    /// read-only unless named directly in `writable_roots`.
+    pub(crate) fn git_dirs(&self) -> Result<Vec<PathBuf>, Failure> {
+        let own = self.git_dir()?;
+        let shared = self.path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if own == shared {
+            Ok(vec![own])
+        } else {
+            Ok(vec![own, shared])
+        }
+    }
+
     /// Run at the checkout root. Diff untracked files individually so even
     /// a prompt preview can include them without creating a temporary index.
     pub(crate) fn pending_diff(&self) -> Result<Vec<u8>, Failure> {
@@ -870,6 +887,28 @@ impl Git {
     fn local_env_vars(&self) -> Result<Vec<u8>, Failure> {
         self.run(&["rev-parse", "--local-env-vars"])
     }
+
+    #[cfg(test)]
+    pub(crate) fn init_clone_and_worktree(clone: &Path, worktree: &Path) {
+        std::fs::create_dir_all(clone).unwrap();
+        let git = Git::at(clone);
+        git.run(&["init", "-q", "-b", "main"]).unwrap();
+        git.run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .unwrap();
+        let wt = worktree.to_str().expect("utf-8 test path");
+        git.run(&["worktree", "add", "-q", "-b", "linked", wt])
+            .unwrap();
+    }
 }
 
 /// Starts the command in a session of its own, so that it and what it
@@ -995,5 +1034,18 @@ mod tests {
                 "git clears {variable} for a new repository and LOCAL_ENV_VARS lacks it"
             );
         }
+    }
+
+    #[test]
+    fn git_dirs_returns_own_in_a_clone_and_both_in_a_linked_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let clone = root.join("clone");
+        let worktree = root.join("worktree");
+        Git::init_clone_and_worktree(&clone, &worktree);
+        let shared = clone.join(".git");
+        let own = shared.join("worktrees").join("worktree");
+        assert_eq!(Git::at(&clone).git_dirs().unwrap(), vec![shared.clone()]);
+        assert_eq!(Git::at(&worktree).git_dirs().unwrap(), vec![own, shared]);
     }
 }

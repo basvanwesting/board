@@ -11,6 +11,7 @@
 //! Every call is an argument vector, never a shell line: a prompt or a
 //! model name is one argument whatever it holds.
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -62,20 +63,45 @@ impl Harness {
     }
 
     fn state_dir(self) -> PathBuf {
+        self.state_dir_with(|name| env::var_os(name), env::home_dir().as_deref())
+    }
+
+    fn state_dir_with(
+        self,
+        var: impl Fn(&str) -> Option<OsString>,
+        home: Option<&Path>,
+    ) -> PathBuf {
+        self.state_dir_opt(var, home)
+            .unwrap_or_else(|| PathBuf::from(self.default_state_rel()))
+    }
+
+    fn default_state_rel(self) -> &'static str {
         // Codex 0.174.0 documents CODEX_HOME, Claude Code 2.1.337
         // documents CLAUDE_CONFIG_DIR. Agy 1.5.25 uses HOME for its
         // documented app-data directory, including the agentapi helper
         // (brief 102); there is no documented directory override.
-        let (override_var, default) = match self {
-            Self::Codex => (Some("CODEX_HOME"), ".codex"),
-            Self::Claude => (Some("CLAUDE_CONFIG_DIR"), ".claude"),
-            Self::Agy => (None, ".gemini/antigravity-cli"),
+        match self {
+            Self::Codex => ".codex",
+            Self::Claude => ".claude",
+            Self::Agy => ".gemini/antigravity-cli",
+        }
+    }
+
+    fn state_dir_opt(
+        self,
+        var: impl Fn(&str) -> Option<OsString>,
+        home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let override_var = match self {
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Agy => None,
         };
         override_var
-            .and_then(env::var_os)
+            .and_then(var)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(default))
+            .or_else(|| home.map(|home| home.join(self.default_state_rel())))
     }
 
     /// Reapply the role's permissions on every turn, including a review
@@ -88,6 +114,25 @@ impl Harness {
         prompt: &str,
         session: Session<'_>,
         access: Access<'_>,
+        cwd: &Path,
+    ) -> Call {
+        let home = env::home_dir();
+        let host = HostEnv {
+            cwd,
+            home: home.as_deref(),
+            var: &|name| env::var_os(name),
+        };
+        self.one_off_with(model, effort, prompt, session, access, &host)
+    }
+
+    fn one_off_with(
+        self,
+        model: &str,
+        effort: Option<&str>,
+        prompt: &str,
+        session: Session<'_>,
+        access: Access<'_>,
+        host: &HostEnv<'_>,
     ) -> Call {
         let mut args = Vec::new();
         let mut arg = |word: &str| args.push(OsString::from(word));
@@ -169,45 +214,76 @@ impl Harness {
             // A kept session leaves `--ephemeral` out and asks for
             // `--json`: only the events name the thread to resume, so the
             // answer is read from them (`codex_answer`). `resume` takes no
-            // `-s`: the sandbox is an exec option, before it, and held in
-            // the resumed turn of brief 115's trial.
+            // `-s` or `--approve-for-me`: sandbox and approval flags are exec
+            // options, before `resume`, and held in resumed turns (briefs 115, 119).
             Harness::Codex => {
-                arg("exec");
-                let sandbox = match access {
-                    Access::ReadOnly => "read-only",
-                    Access::BuildReview(_) => CODEX_WORK_SANDBOX,
-                };
-                let model_and_effort = |arg: &mut dyn FnMut(&str)| {
-                    arg("-m");
-                    arg(model);
+                args.push(OsString::from("exec"));
+                let model_and_effort = |args: &mut Vec<OsString>| {
+                    args.push(OsString::from("-m"));
+                    args.push(OsString::from(model));
                     if let Some(effort) = effort {
-                        arg("-c");
-                        arg(&format!("model_reasoning_effort={effort}"));
+                        args.push(OsString::from("-c"));
+                        args.push(OsString::from(format!("model_reasoning_effort={effort}")));
                     }
                 };
-                match session {
-                    Session::None => {
-                        model_and_effort(&mut arg);
-                        for word in ["-s", sandbox, "--ephemeral", "--skip-git-repo-check"] {
-                            arg(word);
+                match access {
+                    Access::ReadOnly => match session {
+                        Session::None => {
+                            model_and_effort(&mut args);
+                            for word in ["-s", "read-only", "--ephemeral", "--skip-git-repo-check"]
+                            {
+                                args.push(OsString::from(word));
+                            }
                         }
-                    }
-                    Session::Start { .. } => {
-                        model_and_effort(&mut arg);
-                        for word in ["-s", sandbox, "--skip-git-repo-check", "--json"] {
-                            arg(word);
+                        Session::Start { .. } => {
+                            model_and_effort(&mut args);
+                            for word in ["-s", "read-only", "--skip-git-repo-check", "--json"] {
+                                args.push(OsString::from(word));
+                            }
                         }
-                    }
-                    Session::Continue(id) => {
-                        for word in ["-s", sandbox, "--skip-git-repo-check", "resume"] {
-                            arg(word);
+                        Session::Continue(id) => {
+                            for word in ["-s", "read-only", "--skip-git-repo-check", "resume"] {
+                                args.push(OsString::from(word));
+                            }
+                            model_and_effort(&mut args);
+                            args.push(OsString::from("--json"));
+                            args.push(OsString::from(id));
                         }
-                        model_and_effort(&mut arg);
-                        arg("--json");
-                        arg(id);
+                    },
+                    Access::BuildReview { board_root, state } => {
+                        let work_env = WorkEnv {
+                            board_root,
+                            state,
+                            cwd: host.cwd,
+                            home: host.home,
+                            var: host.var,
+                        };
+                        push_codex_work_flags(&mut args, &work_env);
+                        match session {
+                            Session::None => {
+                                model_and_effort(&mut args);
+                                for word in ["--ephemeral", "--skip-git-repo-check"] {
+                                    args.push(OsString::from(word));
+                                }
+                            }
+                            Session::Start { .. } => {
+                                model_and_effort(&mut args);
+                                for word in ["--skip-git-repo-check", "--json"] {
+                                    args.push(OsString::from(word));
+                                }
+                            }
+                            Session::Continue(id) => {
+                                for word in ["--skip-git-repo-check", "resume"] {
+                                    args.push(OsString::from(word));
+                                }
+                                model_and_effort(&mut args);
+                                args.push(OsString::from("--json"));
+                                args.push(OsString::from(id));
+                            }
+                        }
                     }
                 }
-                arg("-");
+                args.push(OsString::from("-"));
             }
             // Let agy select the headless mode after login. In 1.5.25,
             // explicit --mode auto checks eligibility too early. The
@@ -241,7 +317,7 @@ impl Harness {
                         arg("--settings");
                         arg(r#"{"permissions":{"allow":["read_file(/)"]}}"#);
                     }
-                    Access::BuildReview(board_root) => {
+                    Access::BuildReview { board_root, .. } => {
                         arg("--add-dir");
                         args.push(board_root.into());
                         args.extend(["--settings", AGY_WORK_SETTINGS].map(OsString::from));
@@ -254,7 +330,7 @@ impl Harness {
             Harness::Agy => {
                 let content = match access {
                     Access::ReadOnly => format!("{AGY_READ_ONLY_LINE}\n\n{prompt}"),
-                    Access::BuildReview(_) => prompt.to_owned(),
+                    Access::BuildReview { .. } => prompt.to_owned(),
                 };
                 let line = json!({
                     "event": "user",
@@ -301,7 +377,7 @@ impl Harness {
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
         let session = ask.session;
-        let call = self.one_off(ask.model, ask.effort, ask.prompt, session, ask.access);
+        let call = self.one_off(ask.model, ask.effort, ask.prompt, session, ask.access, cwd);
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -349,7 +425,10 @@ pub(crate) enum Access<'a> {
     ReadOnly,
     /// The builder waits for the review. Checks may write artifacts, so
     /// use worker permissions and put the tracked-file limit in the prompt.
-    BuildReview(&'a Path),
+    BuildReview {
+        board_root: &'a Path,
+        state: &'a Path,
+    },
 }
 
 /// Whether a one-off keeps a harness session for a follow-up turn.
@@ -428,6 +507,685 @@ pub enum Work<'a> {
     },
 }
 
+/// Host inputs [`Harness::one_off_with`] reads to resolve Codex build-review roots.
+struct HostEnv<'a> {
+    cwd: &'a Path,
+    home: Option<&'a Path>,
+    var: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+/// Inputs [`Harness::work_with`] reads to build harness worker arguments.
+struct WorkEnv<'a> {
+    board_root: &'a Path,
+    state: &'a Path,
+    cwd: &'a Path,
+    home: Option<&'a Path>,
+    var: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+/// Appends the Codex worker/build-review exec options (`--approve-for-me`,
+/// network access and completed writable roots) before `resume` or `-m`.
+///
+/// Owner, 2026-12-11 (talk t51, brief 136): "any danger/dangerous flag is a
+/// smell". Codex runs under automatic approval review (`--approve-for-me`,
+/// workspace-write sandbox) instead of `danger-full-access`, with writable
+/// roots for board, Git metadata, harness state, caches, toolchain state and
+/// the owner's own `writable_roots` merged from `config.toml`.
+fn push_codex_work_flags(args: &mut Vec<OsString>, env: &WorkEnv<'_>) {
+    let roots = codex_writable_roots(env);
+    for word in [
+        "--approve-for-me",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "-c",
+        &roots,
+    ] {
+        args.push(OsString::from(word));
+    }
+}
+
+fn resolve_path(cwd: &Path, path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        cwd.join(path)
+    } else {
+        path
+    }
+}
+
+fn xdg_dir(env: &WorkEnv<'_>, var: &str, default_rel: &str) -> Option<PathBuf> {
+    (env.var)(var)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| env.home.map(|home| home.join(default_rel)))
+}
+
+fn cargo_registry_index_dir(env: &WorkEnv<'_>) -> Option<PathBuf> {
+    (env.var)("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env.home.map(|home| home.join(".cargo")))
+        .map(|cargo_home| cargo_home.join("registry").join("index"))
+}
+
+/// The `-c` override for Codex's `sandbox_workspace_write.writable_roots`:
+/// 1. the board-data clone, its `.git`, every harness's state directory (in
+///    [`Harness::ALL`] order), and `<state>/board` for review session records;
+/// 2. the checkout's Git directories (its own and, for a linked worktree, the
+///    common one), named directly because Codex keeps `.git` read-only inside
+///    a writable root unless named;
+/// 3. the cache directory (`$XDG_CACHE_HOME`, else `~/.cache`);
+/// 4. narrow tool state and cache directories observed in run logs:
+///    `$XDG_STATE_HOME/mise/tracked-configs` (else
+///    `~/.local/state/mise/tracked-configs`, keeping mise's `trusted-configs`
+///    read-only) and `$CARGO_HOME/registry/index` (else
+///    `~/.cargo/registry/index`, keeping `~/.cargo/bin` and `registry/src`
+///    read-only);
+/// 5. the owner's own `sandbox_workspace_write.writable_roots` from
+///    `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`), merged because
+///    `-c sandbox_workspace_write.writable_roots=[…]` replaces that key,
+///    refusing `/` and any ancestor of (or equal to) `$HOME` so a tampered
+///    config inside writable `$CODEX_HOME` cannot widen the sandbox to `/`
+///    or `$HOME`.
+///
+/// Each root is canonicalized, checked to be an existing UTF-8 directory
+/// (TOML strings are UTF-8, so non-UTF-8 paths are omitted), and included
+/// once. On Codex 0.175.0 (brief 119), bubblewrap fails on an absent root
+/// under a writable parent such as `/tmp` (`No such file or directory`),
+/// panics on a non-directory, and aborts if a writable root crosses a symlink
+/// inside a writable parent, while an absent root under a read-only parent
+/// still refuses `mkdir`. Omitting absent or non-UTF-8 roots leaves them to
+/// automatic approval rather than widening to a parent such as `$HOME`.
+fn codex_writable_roots(env: &WorkEnv<'_>) -> String {
+    let mut candidates = Vec::new();
+    candidates.push(env.board_root.to_path_buf());
+    candidates.push(env.board_root.join(".git"));
+    for harness in Harness::ALL {
+        if let Some(dir) = harness.state_dir_opt(env.var, env.home) {
+            candidates.push(dir);
+        }
+    }
+    candidates.push(env.state.join("board"));
+    if let Ok(dirs) = crate::git::Git::at(env.cwd).git_dirs() {
+        candidates.extend(dirs);
+    }
+    if let Some(cache) = xdg_dir(env, "XDG_CACHE_HOME", ".cache") {
+        candidates.push(cache);
+    }
+    if let Some(state) = xdg_dir(env, "XDG_STATE_HOME", ".local/state") {
+        candidates.push(state.join("mise").join("tracked-configs"));
+    }
+    if let Some(cargo_index) = cargo_registry_index_dir(env) {
+        candidates.push(cargo_index);
+    }
+
+    let mut seen = HashSet::new();
+    let mut formatted = String::from("sandbox_workspace_write.writable_roots=[");
+    let mut first = true;
+    let mut push_root = |canonical: PathBuf| {
+        if !canonical.is_dir() {
+            return;
+        }
+        let Some(text) = canonical.to_str() else {
+            return;
+        };
+        if !seen.insert(canonical.clone()) {
+            return;
+        }
+        if !first {
+            formatted.push(',');
+        }
+        first = false;
+        formatted.push_str(&toml_string(text));
+    };
+
+    for candidate in candidates {
+        let path = resolve_path(env.cwd, candidate);
+        if let Ok(canonical) = fs::canonicalize(&path) {
+            push_root(canonical);
+        }
+    }
+
+    // `$CODEX_HOME` is writable for nested Codex runs, so refuse any merged
+    // config root equal to `/` or containing/equal to `$HOME`.
+    let canonical_home = env.home.and_then(|home| fs::canonicalize(home).ok());
+    for candidate in codex_config_writable_roots(env) {
+        let path = resolve_path(env.cwd, candidate);
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canonical == Path::new("/")
+            || canonical_home
+                .as_ref()
+                .is_some_and(|home| home.starts_with(&canonical))
+        {
+            continue;
+        }
+        push_root(canonical);
+    }
+    formatted.push(']');
+    formatted
+}
+
+/// Reads `sandbox_workspace_write.writable_roots` from `$CODEX_HOME/config.toml`
+/// (else `~/.codex/config.toml`), expanding a leading `~` against `env.home`
+/// (matching Codex 0.175.0). Missing or unreadable configs yield an empty list.
+fn codex_config_writable_roots(env: &WorkEnv<'_>) -> Vec<PathBuf> {
+    let Some(codex_home) = Harness::Codex.state_dir_opt(env.var, env.home) else {
+        return Vec::new();
+    };
+    let config = resolve_path(env.cwd, codex_home).join("config.toml");
+    let Ok(text) = fs::read_to_string(&config) else {
+        return Vec::new();
+    };
+    parse_codex_writable_roots(&text)
+        .into_iter()
+        .filter_map(|entry| {
+            if entry == "~" {
+                env.home.map(Path::to_path_buf)
+            } else if let Some(rest) = entry.strip_prefix("~/") {
+                env.home.map(|home| home.join(rest))
+            } else {
+                Some(PathBuf::from(entry))
+            }
+        })
+        .collect()
+}
+
+/// Minimal dependency-free TOML reader for `sandbox_workspace_write.writable_roots`
+/// (single-line or multi-line array under `[sandbox_workspace_write]`, dotted
+/// top-level `sandbox_workspace_write.writable_roots`, or top-level inline
+/// table `sandbox_workspace_write = { writable_roots = […] }`). Skips strings
+/// and nested values properly so table-like text inside multi-line strings or
+/// comments is ignored.
+fn parse_codex_writable_roots(toml: &str) -> Vec<String> {
+    let mut reader = TomlReader::new(toml.strip_prefix('\u{feff}').unwrap_or(toml));
+    reader.read_writable_roots()
+}
+
+struct TomlReader<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlReader<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.rest().starts_with(prefix)
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        self.pos = (self.pos + bytes).min(self.src.len());
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_to_eol(&mut self) {
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            if byte == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.pos += 1,
+                Some(b'#') => self.skip_to_eol(),
+                _ => break,
+            }
+        }
+    }
+
+    fn read_writable_roots(&mut self) -> Vec<String> {
+        let mut table: Option<Vec<String>> = Some(Vec::new());
+        let mut found = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            let Some(byte) = self.peek() else {
+                break;
+            };
+            let start = self.pos;
+            if byte == b'[' {
+                // `[[...]]` is an array of tables, never `[sandbox_workspace_write]`.
+                let array_table = self.starts_with("[[");
+                self.advance(if array_table { 2 } else { 1 });
+                self.skip_inline_ws();
+                let header = self.parse_key_path();
+                self.skip_inline_ws();
+                let closed = if array_table {
+                    self.starts_with("]]")
+                } else {
+                    self.peek() == Some(b']')
+                };
+                if closed {
+                    self.advance(if array_table { 2 } else { 1 });
+                }
+                table = if !array_table && closed { header } else { None };
+                self.skip_to_eol();
+            } else if let Some(key) = self.parse_key_path() {
+                self.skip_inline_ws();
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    self.skip_inline_ws();
+                    let full_key: Option<Vec<String>> = table.as_ref().map(|prefix| {
+                        let mut full = prefix.clone();
+                        full.extend(key.iter().cloned());
+                        full
+                    });
+                    if full_key.as_deref()
+                        == Some(&[
+                            "sandbox_workspace_write".to_owned(),
+                            "writable_roots".to_owned(),
+                        ])
+                    {
+                        if let Some(roots) = self.parse_string_array() {
+                            found = roots;
+                        } else {
+                            self.skip_value();
+                        }
+                    } else if full_key.as_deref() == Some(&["sandbox_workspace_write".to_owned()])
+                        && self.peek() == Some(b'{')
+                    {
+                        if let Some(roots) = self.parse_inline_table_for_writable_roots() {
+                            found = roots;
+                        }
+                    } else {
+                        self.skip_value();
+                    }
+                } else {
+                    self.skip_to_eol();
+                }
+            } else {
+                self.skip_to_eol();
+            }
+            if self.pos == start {
+                self.skip_to_eol();
+            }
+        }
+        found
+    }
+
+    fn parse_key_path(&mut self) -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_inline_ws();
+            let part = match self.peek()? {
+                b'"' => self.parse_basic_string()?,
+                b'\'' => self.parse_literal_string()?,
+                _ => self.parse_bare_key()?,
+            };
+            parts.push(part);
+            self.skip_inline_ws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(parts)
+    }
+
+    fn parse_bare_key(&mut self) -> Option<String> {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        (self.pos > start).then(|| self.src[start..self.pos].to_owned())
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.starts_with("\"\"\"") {
+            self.parse_multiline_basic_string()
+        } else if self.starts_with("'''") {
+            self.parse_multiline_literal_string()
+        } else if self.peek() == Some(b'"') {
+            self.parse_basic_string()
+        } else if self.peek() == Some(b'\'') {
+            self.parse_literal_string()
+        } else {
+            None
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(ch) = self.rest().chars().next() {
+            self.pos += ch.len_utf8();
+            match ch {
+                '"' => return Some(out),
+                '\\' => out.push(self.parse_escape()?),
+                '\n' | '\r' => return None,
+                _ => out.push(ch),
+            }
+        }
+        None
+    }
+
+    fn parse_multiline_basic_string(&mut self) -> Option<String> {
+        if !self.starts_with("\"\"\"") {
+            return None;
+        }
+        self.advance(3);
+        // TOML trims an immediate newline after opening `"""`.
+        if self.starts_with("\r\n") {
+            self.advance(2);
+        } else if self.peek() == Some(b'\n') {
+            self.advance(1);
+        }
+        let mut out = String::new();
+        while !self.rest().is_empty() {
+            if self.starts_with("\"\"\"") {
+                // Up to two extra quotes may precede the closing delimiter.
+                let quotes = self.rest().bytes().take_while(|&b| b == b'"').count();
+                if quotes <= 5 {
+                    for _ in 0..(quotes - 3) {
+                        out.push('"');
+                    }
+                    self.advance(quotes);
+                    return Some(out);
+                }
+                return None;
+            }
+            let ch = self.rest().chars().next()?;
+            self.pos += ch.len_utf8();
+            if ch == '\\' {
+                // Line-ending backslash trims trailing horizontal ws + newlines.
+                let saved = self.pos;
+                self.skip_inline_ws();
+                if self.starts_with("\r\n") || self.peek() == Some(b'\n') {
+                    while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos = saved;
+                    out.push(self.parse_escape()?);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+
+    fn parse_escape(&mut self) -> Option<char> {
+        let ch = self.rest().chars().next()?;
+        self.pos += ch.len_utf8();
+        match ch {
+            'b' => Some('\u{08}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{0c}'),
+            'r' => Some('\r'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            'u' => self.parse_unicode_escape(4),
+            'U' => self.parse_unicode_escape(8),
+            _ => None,
+        }
+    }
+
+    fn parse_unicode_escape(&mut self, digits: usize) -> Option<char> {
+        let hex = self.rest().get(..digits)?;
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        self.advance(digits);
+        char::from_u32(code)
+    }
+
+    fn parse_literal_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'\'') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte == b'\'' {
+                let value = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Some(value);
+            }
+            if byte == b'\n' || byte == b'\r' {
+                return None;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> Option<String> {
+        if !self.starts_with("'''") {
+            return None;
+        }
+        self.advance(3);
+        if self.starts_with("\r\n") {
+            self.advance(2);
+        } else if self.peek() == Some(b'\n') {
+            self.advance(1);
+        }
+        let mut out = String::new();
+        while !self.rest().is_empty() {
+            if self.starts_with("'''") {
+                let quotes = self.rest().bytes().take_while(|&b| b == b'\'').count();
+                if quotes <= 5 {
+                    for _ in 0..(quotes - 3) {
+                        out.push('\'');
+                    }
+                    self.advance(quotes);
+                    return Some(out);
+                }
+                return None;
+            }
+            let ch = self.rest().chars().next()?;
+            self.pos += ch.len_utf8();
+            out.push(ch);
+        }
+        None
+    }
+
+    fn parse_string_array(&mut self) -> Option<Vec<String>> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Some(items);
+            }
+            let value = self.parse_string()?;
+            items.push(value);
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some(items);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_inline_table_for_writable_roots(&mut self) -> Option<Vec<String>> {
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut found = None;
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return found;
+            }
+            let start = self.pos;
+            let Some(key) = self.parse_key_path() else {
+                self.skip_to_eol();
+                return found;
+            };
+            self.skip_inline_ws();
+            if self.peek() != Some(b'=') {
+                self.skip_to_eol();
+                return found;
+            }
+            self.pos += 1;
+            self.skip_inline_ws();
+            if key == ["writable_roots"] {
+                if let Some(roots) = self.parse_string_array() {
+                    found = Some(roots);
+                } else {
+                    self.skip_value();
+                }
+            } else {
+                self.skip_value();
+            }
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return found;
+                }
+                _ => {
+                    if self.pos == start {
+                        self.skip_to_eol();
+                    }
+                    return found;
+                }
+            }
+        }
+    }
+
+    fn skip_value(&mut self) {
+        self.skip_inline_ws();
+        match self.peek() {
+            None => {}
+            Some(b'"' | b'\'') => {
+                if self.parse_string().is_none() {
+                    self.skip_to_eol();
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        None => break,
+                        Some(b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => {
+                            let start = self.pos;
+                            self.skip_value();
+                            self.skip_ws_and_comments();
+                            if self.peek() == Some(b',') {
+                                self.pos += 1;
+                            } else if self.pos == start {
+                                self.skip_to_eol();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        None => break,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => {
+                            let start = self.pos;
+                            if self.parse_key_path().is_none() {
+                                self.skip_to_eol();
+                                break;
+                            }
+                            self.skip_inline_ws();
+                            if self.peek() != Some(b'=') {
+                                self.skip_to_eol();
+                                break;
+                            }
+                            self.pos += 1;
+                            self.skip_value();
+                            self.skip_ws_and_comments();
+                            if self.peek() == Some(b',') {
+                                self.pos += 1;
+                            } else if self.pos == start {
+                                self.skip_to_eol();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                while let Some(byte) = self.peek() {
+                    if matches!(byte, b'#' | b',' | b']' | b'}' | b'\n' | b'\r') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Formats `value` as a TOML basic string (`"…"`).
+fn toml_string(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x00'..='\x1f' | '\x7f' => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// A leading hyphen is content, but harness CLIs can parse it as an option.
 /// A newline makes it positional without changing ordinary continuation text.
 fn continue_line(line: &str) -> String {
@@ -460,7 +1218,27 @@ impl Harness {
         model: &str,
         effort: Option<&str>,
         work: Work<'_>,
+        cwd: &Path,
         board_root: &Path,
+        state: &Path,
+    ) -> Vec<OsString> {
+        let home = env::home_dir();
+        let env = WorkEnv {
+            board_root,
+            state,
+            cwd,
+            home: home.as_deref(),
+            var: &|name| env::var_os(name),
+        };
+        self.work_with(model, effort, work, &env)
+    }
+
+    fn work_with(
+        self,
+        model: &str,
+        effort: Option<&str>,
+        work: Work<'_>,
+        env: &WorkEnv<'_>,
     ) -> Vec<OsString> {
         let mut args = Vec::new();
         let mut arg = |word: &str| args.push(OsString::from(word));
@@ -500,27 +1278,29 @@ impl Harness {
                     }
                 }
             }
-            // Workers need the launching user’s access for commits, board writes and
-            // toolchains. The sandbox is an exec option, including on resume.
+            // Brief 78 & 136: `--approve-for-me` selects workspace-write with
+            // automatic approval review; network access and completed writable
+            // roots handle commits, board writes, nested reviewers, caches,
+            // tool state and owner-configured roots. All are exec options,
+            // before `resume`.
             Harness::Codex => {
-                for word in ["exec", "-s", CODEX_WORK_SANDBOX] {
-                    arg(word);
-                }
+                args.push(OsString::from("exec"));
+                push_codex_work_flags(&mut args, env);
                 if let Work::Continue { .. } = work {
-                    arg("resume");
+                    args.push(OsString::from("resume"));
                 }
-                arg("-m");
-                arg(model);
+                args.push(OsString::from("-m"));
+                args.push(OsString::from(model));
                 if let Some(effort) = effort {
-                    arg("-c");
-                    arg(&format!("model_reasoning_effort={effort}"));
+                    args.push(OsString::from("-c"));
+                    args.push(OsString::from(format!("model_reasoning_effort={effort}")));
                 }
-                arg("--json");
+                args.push(OsString::from("--json"));
                 match work {
-                    Work::Start { prompt, .. } => arg(prompt),
+                    Work::Start { prompt, .. } => args.push(OsString::from(prompt)),
                     Work::Continue { run, line } => {
-                        arg(run);
-                        arg(&continue_line(line));
+                        args.push(OsString::from(run));
+                        args.push(OsString::from(continue_line(line)));
                     }
                 }
             }
@@ -548,7 +1328,7 @@ impl Harness {
                     arg(effort);
                 }
                 arg("--add-dir");
-                args.push(board_root.into());
+                args.push(env.board_root.into());
                 // Workers may edit wherever the launching user can. Grant recursive
                 // file access independently of Auto's terminal command review.
                 args.extend(
@@ -719,7 +1499,6 @@ exit "$status"
 const GIT_READS: [&str; 4] = ["git diff", "git log", "git show", "git status"];
 
 const CLAUDE_WORK_MODE: &str = "auto";
-const CODEX_WORK_SANDBOX: &str = "danger-full-access";
 const AGY_WORK_SETTINGS: &str =
     r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
 
@@ -1086,7 +1865,14 @@ mod tests {
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
         harness
-            .one_off("m1", effort, "p", Session::None, Access::ReadOnly)
+            .one_off(
+                "m1",
+                effort,
+                "p",
+                Session::None,
+                Access::ReadOnly,
+                Path::new("."),
+            )
             .args
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
@@ -1108,6 +1894,68 @@ mod tests {
 
     #[test]
     fn worker_permissions_apply_on_start_and_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_data = root.join("board-data");
+        let board_git = board_data.join(".git");
+        let home = root.join("home");
+        let claude = home.join(".claude");
+        let codex_home = root.join("rel-codex");
+        let agy = home.join(".gemini/antigravity-cli");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        let cache = home.join(".cache");
+        let mise = home.join(".local/state/mise/tracked-configs");
+        let cargo_index = home.join(".cargo/registry/index");
+        for path in [
+            &board_git,
+            &claude,
+            &codex_home,
+            &agy,
+            &board_state,
+            &cache,
+            &mise,
+            &cargo_index,
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let var = |name: &str| match name {
+            "CODEX_HOME" => Some(OsString::from("rel-codex")),
+            _ => None,
+        };
+        let env = WorkEnv {
+            board_root: Path::new("board-data"),
+            state: &state,
+            cwd: &root,
+            home: Some(&home),
+            var: &var,
+        };
+        let expected_roots = format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            [
+                &board_data,
+                &board_git,
+                &claude,
+                &codex_home,
+                &agy,
+                &board_state,
+                &cache,
+                &mise,
+                &cargo_index,
+            ]
+            .into_iter()
+            .map(|path| toml_string(path.to_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(",")
+        );
+        let prefix = [
+            "exec",
+            "--approve-for-me",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            &expected_roots,
+        ];
         let start = Work::Start {
             prompt: "build",
             run: None,
@@ -1116,18 +1964,27 @@ mod tests {
             run: "id",
             line: "continue",
         };
+        assert_eq!(
+            Harness::Codex.work_with("m", None, start, &env),
+            [&prefix[..], &["-m", "m", "--json", "build"]].concat(),
+        );
+        assert_eq!(
+            Harness::Codex.work_with("m", None, resume, &env),
+            [
+                &prefix[..],
+                &["resume", "-m", "m", "--json", "id", "continue"]
+            ]
+            .concat(),
+        );
         for turn in [start, resume] {
-            let args = |harness: Harness| harness.work("m", None, turn, Path::new("board-data"));
-            let codex = args(Harness::Codex);
-            assert_eq!(codex[..3], ["exec", "-s", "danger-full-access"]);
-            assert_eq!(codex[3], if turn == resume { "resume" } else { "-m" });
             assert!(
-                args(Harness::Claude)
+                Harness::Claude
+                    .work_with("m", None, turn, &env)
                     .windows(2)
                     .any(|p| p == ["--permission-mode", "auto"])
             );
-            let agy = args(Harness::Agy);
-            let settings = agy.windows(2).find(|p| p[0] == "--settings").unwrap();
+            let agy_args = Harness::Agy.work_with("m", None, turn, &env);
+            let settings = agy_args.windows(2).find(|p| p[0] == "--settings").unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(settings[1].to_str().unwrap()).unwrap(),
                 json!({"permissions":{"allow":["command(board)", "read_file(/)", "write_file(/)"]}})
@@ -1136,16 +1993,402 @@ mod tests {
     }
 
     #[test]
+    fn codex_writable_roots_names_git_dirs_in_clone_and_linked_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let clone = root.join("clone");
+        let worktree = root.join("worktree");
+        crate::git::Git::init_clone_and_worktree(&clone, &worktree);
+        let board_data = root.join("board-data");
+        let board_git = board_data.join(".git");
+        let home = root.join("home");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        for path in [&board_git, &home, &board_state] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let no_vars = |_: &str| None;
+        let clone_env = WorkEnv {
+            board_root: &board_data,
+            state: &state,
+            cwd: &clone,
+            home: Some(&home),
+            var: &no_vars,
+        };
+        let wt_env = WorkEnv {
+            cwd: &worktree,
+            ..clone_env
+        };
+        let shared = clone.join(".git");
+        let own = shared.join("worktrees").join("worktree");
+        let format_expected = |paths: &[&PathBuf]| {
+            format!(
+                "sandbox_workspace_write.writable_roots=[{}]",
+                paths
+                    .iter()
+                    .map(|path| toml_string(path.to_str().unwrap()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        assert_eq!(
+            codex_writable_roots(&clone_env),
+            format_expected(&[&board_data, &board_git, &board_state, &shared]),
+        );
+        assert_eq!(
+            codex_writable_roots(&wt_env),
+            format_expected(&[&board_data, &board_git, &board_state, &own, &shared]),
+        );
+    }
+
+    #[test]
+    fn codex_writable_roots_honors_cache_state_and_cargo_variables_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_data = root.join(r#"board "q" \b"#);
+        let board_git = board_data.join(".git");
+        let home = root.join("home");
+        let default_cache = home.join(".cache");
+        let default_mise = home.join(".local/state/mise/tracked-configs");
+        let default_cargo = home.join(".cargo/registry/index");
+        let custom_cache = root.join("custom-cache");
+        let custom_state = root.join("custom-state");
+        let custom_mise = custom_state.join("mise/tracked-configs");
+        let custom_cargo = root.join("custom-cargo");
+        let custom_cargo_index = custom_cargo.join("registry/index");
+        let claude_real = root.join("custom-claude");
+        let claude_link = root.join("claude-link");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        for path in [
+            &board_git,
+            &default_cache,
+            &default_mise,
+            &default_cargo,
+            &custom_cache,
+            &custom_mise,
+            &custom_cargo_index,
+            &claude_real,
+            &board_state,
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        // `mise/trusted-configs` and `cargo/registry/src` exist beside the
+        // narrow directories and must not be added.
+        fs::create_dir_all(home.join(".local/state/mise/trusted-configs")).unwrap();
+        fs::create_dir_all(home.join(".cargo/registry/src")).unwrap();
+        fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::os::unix::fs::symlink(&claude_real, &claude_link).unwrap();
+        // Absent `.gemini/antigravity-cli` (must not fall back to `home`) and
+        // non-directory `CODEX_HOME` (bwrap panics on a file).
+        let codex_file = root.join("codex-file");
+        fs::write(&codex_file, "").unwrap();
+
+        // Unset cache/state/cargo vars use defaults under `home`.
+        let unset_var = |name: &str| match name {
+            "CLAUDE_CONFIG_DIR" => Some(claude_link.as_os_str().to_owned()),
+            "CODEX_HOME" => Some(codex_file.as_os_str().to_owned()),
+            _ => None,
+        };
+        let unset_env = WorkEnv {
+            board_root: &board_data,
+            state: &state,
+            cwd: &root,
+            home: Some(&home),
+            var: &unset_var,
+        };
+        let roots = codex_writable_roots(&unset_env);
+        let expected = format!(
+            "sandbox_workspace_write.writable_roots=[\"{0}/board \\\"q\\\" \\\\b\",\"{0}/board \\\"q\\\" \\\\b/.git\",{1},{2},{3},{4},{5}]",
+            root.display(),
+            toml_string(claude_real.to_str().unwrap()),
+            toml_string(board_state.to_str().unwrap()),
+            toml_string(default_cache.to_str().unwrap()),
+            toml_string(default_mise.to_str().unwrap()),
+            toml_string(default_cargo.to_str().unwrap()),
+        );
+        assert_eq!(roots, expected);
+        assert!(!roots.contains(&format!("\"{}\"", home.display())));
+        assert!(!roots.contains("codex-file"));
+
+        // Set cache/state/cargo vars override defaults; a symlinked duplicate
+        // (XDG_CACHE_HOME pointing at `claude_real`) appears only once.
+        let set_var = |name: &str| match name {
+            "CLAUDE_CONFIG_DIR" => Some(claude_link.as_os_str().to_owned()),
+            "XDG_CACHE_HOME" => Some(claude_real.as_os_str().to_owned()),
+            "XDG_STATE_HOME" => Some(custom_state.as_os_str().to_owned()),
+            "CARGO_HOME" => Some(custom_cargo.as_os_str().to_owned()),
+            _ => None,
+        };
+        let set_env = WorkEnv {
+            var: &set_var,
+            ..unset_env
+        };
+        let roots_set = codex_writable_roots(&set_env);
+        assert_eq!(
+            roots_set.matches(claude_real.to_str().unwrap()).count(),
+            1,
+            "{roots_set}"
+        );
+        assert!(
+            roots_set.contains(custom_mise.to_str().unwrap()),
+            "{roots_set}"
+        );
+        assert!(
+            roots_set.contains(custom_cargo_index.to_str().unwrap()),
+            "{roots_set}"
+        );
+        assert!(
+            !roots_set.contains(default_cache.to_str().unwrap()),
+            "{roots_set}"
+        );
+        assert!(
+            !roots_set.contains(default_mise.to_str().unwrap()),
+            "{roots_set}"
+        );
+        assert!(
+            !roots_set.contains(default_cargo.to_str().unwrap()),
+            "{roots_set}"
+        );
+
+        // Custom distinct cache directory is included when set.
+        let set_cache_var = |name: &str| match name {
+            "XDG_CACHE_HOME" => Some(custom_cache.as_os_str().to_owned()),
+            _ => None,
+        };
+        let set_cache_env = WorkEnv {
+            var: &set_cache_var,
+            ..unset_env
+        };
+        let roots_cache = codex_writable_roots(&set_cache_env);
+        assert!(
+            roots_cache.contains(custom_cache.to_str().unwrap()),
+            "{roots_cache}"
+        );
+        assert!(
+            !roots_cache.contains(default_cache.to_str().unwrap()),
+            "{roots_cache}"
+        );
+    }
+
+    #[test]
+    fn codex_writable_roots_merges_owner_config_roots_and_handles_absent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_data = root.join("board-data");
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        let state = root.join("state");
+        let extra_a = root.join("owner-a");
+        let extra_b = root.join("owner-b");
+        let home_extra = home.join("my-tools");
+        let ignored = root.join("other-table-root");
+        for path in [
+            &board_data,
+            &codex_home,
+            &state,
+            &extra_a,
+            &extra_b,
+            &home_extra,
+            &ignored,
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let no_vars = |_: &str| None;
+        let env = WorkEnv {
+            board_root: &board_data,
+            state: &state,
+            cwd: &root,
+            home: Some(&home),
+            var: &no_vars,
+        };
+        let config = codex_home.join("config.toml");
+
+        // 1. No config file -> only board/codex roots, no owner extras.
+        let without_config = codex_writable_roots(&env);
+        assert!(!without_config.contains("owner-a"), "{without_config}");
+
+        // 2. Config with no `writable_roots` key (and decoy under another table
+        //    and inside a multi-line string).
+        fs::write(
+            &config,
+            format!(
+                r#"
+model = "gpt-6"
+notes = """
+[sandbox_workspace_write]
+writable_roots = ["{}"]
+"""
+
+[other]
+writable_roots = ["{}"]
+
+[sandbox_workspace_write]
+network_access = true
+"#,
+                extra_a.display(),
+                ignored.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(codex_writable_roots(&env), without_config);
+
+        // 3. Single-line array, with a duplicate of an existing root (`board_data`)
+        //    and an absent path.
+        fs::write(
+            &config,
+            format!(
+                "[sandbox_workspace_write]\nwritable_roots = [\"{}\", '{}', \"{}\", \"/no/such/dir\"]\n",
+                extra_a.display(),
+                board_data.display(),
+                extra_a.display()
+            ),
+        )
+        .unwrap();
+        let single = codex_writable_roots(&env);
+        assert_eq!(
+            single.matches(extra_a.to_str().unwrap()).count(),
+            1,
+            "{single}"
+        );
+        assert_eq!(
+            single.matches(board_data.to_str().unwrap()).count(),
+            1,
+            "{single}"
+        );
+        assert!(!single.contains("/no/such/dir"), "{single}");
+
+        // 4. Multi-line array with comments, trailing comma, literal string and `~/...`.
+        fs::write(
+            &config,
+            format!(
+                r#"
+[sandbox_workspace_write] # comment on header
+network_access = true
+writable_roots = [
+    "{}", # first owner root
+    '{}',
+    "~/my-tools",
+]
+
+[after]
+writable_roots = ["{}"]
+"#,
+                extra_a.display(),
+                extra_b.display(),
+                ignored.display()
+            ),
+        )
+        .unwrap();
+        let multi = codex_writable_roots(&env);
+        for expected in [&extra_a, &extra_b, &home_extra] {
+            assert!(
+                multi.contains(expected.to_str().unwrap()),
+                "missing {} in {multi}",
+                expected.display()
+            );
+        }
+        assert!(!multi.contains(ignored.to_str().unwrap()), "{multi}");
+
+        // 5. Dotted top-level key and inline table forms.
+        fs::write(
+            &config,
+            format!(
+                "sandbox_workspace_write.writable_roots = [\"{}\"]\n",
+                extra_b.display()
+            ),
+        )
+        .unwrap();
+        assert!(codex_writable_roots(&env).contains(extra_b.to_str().unwrap()));
+
+        fs::write(
+            &config,
+            format!(
+                "sandbox_workspace_write = {{ network_access = true, writable_roots = [\"{}\"] }}\n",
+                extra_a.display()
+            ),
+        )
+        .unwrap();
+        assert!(codex_writable_roots(&env).contains(extra_a.to_str().unwrap()));
+
+        // 6. Owner config roots equal to `/` or containing/equal to `$HOME`
+        //    are refused so a tampered `$CODEX_HOME/config.toml` cannot widen
+        //    the sandbox to `/` or `$HOME`.
+        fs::write(
+            &config,
+            format!(
+                "[sandbox_workspace_write]\nwritable_roots = [\"/\", \"~\", \"{}\", \"{}\", \"{}\"]\n",
+                root.display(),
+                home.display(),
+                extra_a.display(),
+            ),
+        )
+        .unwrap();
+        let guarded = codex_writable_roots(&env);
+        assert!(!guarded.contains("\"/\""), "{guarded}");
+        assert!(
+            !guarded.contains(&format!("\"{}\"", root.display())),
+            "{guarded}"
+        );
+        assert!(
+            !guarded.contains(&format!("\"{}\"", home.display())),
+            "{guarded}"
+        );
+        assert!(guarded.contains(extra_a.to_str().unwrap()), "{guarded}");
+    }
+
+    #[test]
+    fn toml_string_escapes_quotes_backslashes_and_control_characters() {
+        assert_eq!(
+            toml_string("a\"b\\c\t\n\r\u{08}\u{0c}\x00\x7f"),
+            r#""a\"b\\c\t\n\r\b\f\u0000\u007f""#,
+        );
+    }
+
+    #[test]
     fn one_off_permissions_are_independent_of_session_lifetime() {
-        let board = Path::new("fixture board");
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board = root.join("fixture board");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        fs::create_dir_all(&board).unwrap();
+        fs::create_dir_all(&board_state).unwrap();
+        let no_vars = |_: &str| None;
+        let host = HostEnv {
+            cwd: &root,
+            home: Some(&root),
+            var: &no_vars,
+        };
+        let expected_roots = format!(
+            "sandbox_workspace_write.writable_roots=[{},{}]",
+            toml_string(board.to_str().unwrap()),
+            toml_string(board_state.to_str().unwrap()),
+        );
+        let codex_work = [
+            "exec",
+            "--approve-for-me",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            &expected_roots,
+        ];
         for session in [
             Session::None,
             Session::Start { picked: "id" },
             Session::Continue("id"),
         ] {
-            for access in [Access::ReadOnly, Access::BuildReview(board)] {
+            for access in [
+                Access::ReadOnly,
+                Access::BuildReview {
+                    board_root: &board,
+                    state: &state,
+                },
+            ] {
                 let reader = access == Access::ReadOnly;
-                let call = |harness: Harness| harness.one_off("m", None, "task", session, access);
+                let call = |harness: Harness| {
+                    harness.one_off_with("m", None, "task", session, access, &host)
+                };
                 let claude = call(Harness::Claude).args;
                 assert!(
                     claude.windows(2).any(
@@ -1160,20 +2403,25 @@ mod tests {
                 for flag in ["--restricted", "--strict-mcp-config", "--allowedTools"] {
                     assert_eq!(claude.contains(&OsString::from(flag)), reader);
                 }
-                assert!(call(Harness::Codex).args.windows(2).any(|p| p
-                    == [
-                        "-s",
-                        if reader {
-                            "read-only"
-                        } else {
-                            "danger-full-access"
-                        }
-                    ]));
+                let codex = call(Harness::Codex).args;
+                if reader {
+                    assert!(codex.windows(2).any(|p| p == ["-s", "read-only"]));
+                    assert!(!codex.contains(&OsString::from("--approve-for-me")));
+                } else {
+                    assert_eq!(codex[..codex_work.len()], codex_work);
+                    if let Session::Continue(_) = session {
+                        let resume_at = codex
+                            .iter()
+                            .position(|arg| arg == "resume")
+                            .expect("resume subcommand");
+                        assert!(resume_at >= codex_work.len(), "{codex:?}");
+                    }
+                }
                 let agy = call(Harness::Agy);
                 assert_eq!(
                     agy.args
                         .windows(2)
-                        .any(|p| p == ["--add-dir", "fixture board"]),
+                        .any(|p| p == [OsStr::new("--add-dir"), board.as_os_str()]),
                     !reader
                 );
                 let settings = agy.args.windows(2).find(|p| p[0] == "--settings").unwrap();
@@ -1195,6 +2443,125 @@ mod tests {
                         "task".to_owned()
                     }
                 );
+            }
+        }
+    }
+
+    /// Owner, 2026-12-11 (talk t51, brief 136): "any danger/dangerous flag is a
+    /// smell." Check every role, session mode and harness so no option or
+    /// option value board passes can reintroduce a `danger` flag or mode.
+    #[test]
+    fn no_argument_for_any_role_on_any_harness_contains_danger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_root = root.join("board-data");
+        let state = root.join("state");
+        fs::create_dir_all(board_root.join(".git")).unwrap();
+        fs::create_dir_all(state.join("board")).unwrap();
+        let no_vars = |_: &str| None;
+        let work_env = WorkEnv {
+            board_root: &board_root,
+            state: &state,
+            cwd: &root,
+            home: Some(&root),
+            var: &no_vars,
+        };
+        let host_env = HostEnv {
+            cwd: &root,
+            home: Some(&root),
+            var: &no_vars,
+        };
+        let assert_no_danger = |label: &str, args: &[OsString], data: Option<&str>| {
+            let mut stripped = false;
+            for arg in args {
+                if let Some(expected) = data
+                    && !stripped
+                    && arg == expected
+                {
+                    stripped = true;
+                    continue;
+                }
+                let text = arg.to_string_lossy();
+                assert!(
+                    !text.to_ascii_lowercase().contains("danger"),
+                    "{label}: argument {text:?} contains `danger` in {args:?}"
+                );
+            }
+            if let Some(expected) = data {
+                assert!(
+                    stripped,
+                    "{label}: expected data argument {expected:?} in {args:?}"
+                );
+            }
+        };
+
+        for harness in Harness::ALL {
+            for effort in [None, Some("low")] {
+                for (name, work, data) in [
+                    (
+                        "work-start-no-run",
+                        Work::Start {
+                            prompt: "danger-prompt-data",
+                            run: None,
+                        },
+                        "danger-prompt-data",
+                    ),
+                    (
+                        "work-start-with-run",
+                        Work::Start {
+                            prompt: "danger-prompt-data",
+                            run: Some("run-1"),
+                        },
+                        "danger-prompt-data",
+                    ),
+                    (
+                        "work-continue",
+                        Work::Continue {
+                            run: "run-1",
+                            line: "danger-continue-data",
+                        },
+                        "danger-continue-data",
+                    ),
+                    (
+                        "work-continue-hyphen",
+                        Work::Continue {
+                            run: "run-1",
+                            line: "-danger-flag-data",
+                        },
+                        "\n-danger-flag-data",
+                    ),
+                ] {
+                    let args = harness.work_with("m", effort, work, &work_env);
+                    assert_no_danger(&format!("{harness:?}/{name}/{effort:?}"), &args, Some(data));
+                }
+
+                for session in [
+                    Session::None,
+                    Session::Start { picked: "sess-1" },
+                    Session::Continue("sess-1"),
+                ] {
+                    for access in [
+                        Access::ReadOnly,
+                        Access::BuildReview {
+                            board_root: &board_root,
+                            state: &state,
+                        },
+                    ] {
+                        let call = harness.one_off_with(
+                            "m",
+                            effort,
+                            "danger-prompt-on-stdin",
+                            session,
+                            access,
+                            &host_env,
+                        );
+                        assert_no_danger(
+                            &format!("{harness:?}/{access:?}/{session:?}/{effort:?}"),
+                            &call.args,
+                            None,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1335,7 +2702,14 @@ mod tests {
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
         let prompt = "two\nlines with \"quotes\" and 'these'";
         let stdin = Harness::Agy
-            .one_off("m", None, prompt, Session::None, Access::ReadOnly)
+            .one_off(
+                "m",
+                None,
+                prompt,
+                Session::None,
+                Access::ReadOnly,
+                Path::new("."),
+            )
             .stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);

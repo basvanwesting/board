@@ -216,8 +216,14 @@ fn roster(a: &Machine, harness: &str) {
 }
 
 /// Build-review calls on start and resume.
-fn expected(harness: &str, session: &str, board_root: &Path) -> (Vec<String>, Vec<String>) {
+fn expected(
+    harness: &str,
+    session: &str,
+    a: &Machine<'_>,
+    has_state: bool,
+) -> (Vec<String>, Vec<String>) {
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+    let board_root = a.data();
     match harness {
         "claude" => {
             let call = |flag: &str| {
@@ -241,34 +247,55 @@ fn expected(harness: &str, session: &str, board_root: &Path) -> (Vec<String>, Ve
             };
             (call("--session-id"), call("--resume"))
         }
-        "codex" => (
-            words(&[
-                "exec",
-                "-m",
-                "m",
-                "-c",
-                "model_reasoning_effort=low",
-                "-s",
-                "danger-full-access",
-                "--skip-git-repo-check",
-                "--json",
-                "-",
-            ]),
-            words(&[
-                "exec",
-                "-s",
-                "danger-full-access",
-                "--skip-git-repo-check",
-                "resume",
-                "-m",
-                "m",
-                "-c",
-                "model_reasoning_effort=low",
-                "--json",
-                session,
-                "-",
-            ]),
-        ),
+        "codex" => {
+            let mut root_list = vec![board_root.clone(), board_root.join(".git")];
+            if has_state {
+                root_list.push(a.home().join(".local/state/board"));
+            }
+            root_list.push(a.proj().join(".git"));
+            let roots = format!(
+                "sandbox_workspace_write.writable_roots=[{}]",
+                root_list
+                    .iter()
+                    .map(|p| format!("\"{}\"", p.display()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            (
+                words(&[
+                    "exec",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &roots,
+                    "-m",
+                    "m",
+                    "-c",
+                    "model_reasoning_effort=low",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-",
+                ]),
+                words(&[
+                    "exec",
+                    "--approve-for-me",
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &roots,
+                    "--skip-git-repo-check",
+                    "resume",
+                    "-m",
+                    "m",
+                    "-c",
+                    "model_reasoning_effort=low",
+                    "--json",
+                    session,
+                    "-",
+                ]),
+            )
+        }
         "agy" => {
             let settings = [
                 "--add-dir",
@@ -329,9 +356,12 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             "{harness}"
         );
         let session = session_of(&bin, harness, 1);
-        let expected = |session: &str| expected(harness, session, &a.data());
-        let (start, resume) = expected(&session);
-        assert_eq!(args(&bin, harness, 1), start, "{harness}");
+        let expected = |session: &str, has_state: bool| expected(harness, session, &a, has_state);
+        assert_eq!(
+            args(&bin, harness, 1),
+            expected(&session, false).0,
+            "{harness}"
+        );
         let first = prompt(&bin, harness, 1);
         assert!(first.contains("+first"), "{first}");
         assert!(!first.contains("continues your earlier review"), "{first}");
@@ -343,7 +373,11 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 2), resume, "{harness}");
+        assert_eq!(
+            args(&bin, harness, 2),
+            expected(&session, true).1,
+            "{harness}"
+        );
         let second = prompt(&bin, harness, 2);
         for part in [
             "This continues your earlier review in this session.",
@@ -369,7 +403,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             "{harness}"
         );
         let renewed = session_of(&bin, harness, 3);
-        assert_eq!(args(&bin, harness, 3), expected(&renewed).0);
+        assert_eq!(args(&bin, harness, 3), expected(&renewed, true).0);
         if harness != "agy" {
             assert_ne!(renewed, session, "{harness}");
         }
@@ -378,7 +412,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 4), expected(&renewed).1);
+        assert_eq!(args(&bin, harness, 4), expected(&renewed, true).1);
 
         // The harness no longer has the session: the continue fails, the
         // selection starts over and its answer is the review.
@@ -402,9 +436,9 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
         );
         assert_eq!(answered_by, "board: answered by rev\n");
         assert_eq!(calls(&bin, harness), 6, "{harness}");
-        assert_eq!(args(&bin, harness, 5), expected(&renewed).1);
+        assert_eq!(args(&bin, harness, 5), expected(&renewed, true).1);
         let last = session_of(&bin, harness, 6);
-        assert_eq!(args(&bin, harness, 6), expected(&last).0);
+        assert_eq!(args(&bin, harness, 6), expected(&last, true).0);
         let fresh = prompt(&bin, harness, 6);
         assert!(!fresh.contains("continues your earlier review"), "{fresh}");
 
@@ -415,9 +449,9 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
         let (code, _, stderr) = review(&a, &bin, &["1"], "");
         assert_eq!(code, 4, "{stderr}");
         assert!(stderr.contains("did not read the diff file"), "{stderr}");
-        assert_eq!(args(&bin, harness, 7), expected(&last).1);
+        assert_eq!(args(&bin, harness, 7), expected(&last, true).1);
         let retried = session_of(&bin, harness, 8);
-        assert_eq!(args(&bin, harness, 8), expected(&retried).0);
+        assert_eq!(args(&bin, harness, 8), expected(&retried, true).0);
         for call in [7, 8] {
             assert!(prompt(&bin, harness, call).contains("Read the entire diff file at "));
         }
@@ -540,14 +574,24 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
 
     brief(&a, 1, "agent: builder\n");
+    let roots = format!(
+        "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\",\"{}\"]",
+        a.data().display(),
+        a.data().join(".git").display(),
+        a.home().join(".local/state/board").display(),
+        a.proj().join(".git").display(),
+    );
     let plain = [
         "exec",
+        "--approve-for-me",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "-c",
+        &roots,
         "-m",
         "m",
         "-c",
         "model_reasoning_effort=low",
-        "-s",
-        "danger-full-access",
         "--ephemeral",
         "--skip-git-repo-check",
         "-",
@@ -570,7 +614,8 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
         review(&a, &bin, &["1"], ""),
         answered("codex", "continued", CONTINUED)
     );
-    assert_eq!(args(&bin, "codex", 4)[10], "t-1");
+    let resumed = args(&bin, "codex", 4);
+    assert_eq!(resumed[resumed.len() - 2], "t-1");
 }
 
 /// The fresh read of a draft: a deep reader, the planner's supplier last,

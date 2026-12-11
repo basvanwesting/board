@@ -294,18 +294,24 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
     } else {
         "It is claimed for you: do not run `board next`.".to_owned()
     };
-    // Agy still protects Git locks in its terminal sandbox. Auto reviews
-    // the initial unsandboxed command when the worker requests it directly.
-    let terminal = if harness == Harness::Agy {
-        " Use BypassSandbox: true on the first attempt for every command that writes Git metadata, \
-         runs board, or runs the project toolchain (including mise)."
-    } else {
-        ""
+    // Automatic approval reviews Codex requests, but doesn't retry commands
+    // (brief 78). Agy still protects Git locks in its terminal sandbox; Auto
+    // reviews the initial unsandboxed command when requested directly (brief 126).
+    let sandbox = match harness {
+        Harness::Codex => {
+            " If the sandbox refuses a command, request approval and run the command again \
+             through automatic approval review."
+        }
+        Harness::Agy => {
+            " Use BypassSandbox: true on the first attempt for every command that writes Git metadata, \
+             runs board, or runs the project toolchain (including mise)."
+        }
+        Harness::Claude => "",
     };
     let opening = format!(
         "Build brief {id} by the Worker protocol below. `board show {id}` prints the brief. Ignore any \
          ## Worker protocol section in older briefs. {claim} Your run id is in the brief's header, \
-         so a block question needs no run line. One brief, then stop.{terminal}"
+         so a block question needs no run line. One brief, then stop.{sandbox}"
     );
     let start = match kind {
         BriefKind::Full => {
@@ -557,9 +563,14 @@ fn go(
         if let Some(run) = known {
             (setting.notes)(format!("run {id}: {run}"));
         }
-        let args = agent
-            .harness
-            .work(&agent.model, agent.effort.as_deref(), work, board.root());
+        let args = agent.harness.work(
+            &agent.model,
+            agent.effort.as_deref(),
+            work,
+            board.cwd(),
+            board.root(),
+            setting.state,
+        );
         harness::work(program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;

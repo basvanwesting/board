@@ -347,6 +347,7 @@ impl Board {
             Input::Review {
                 prompt: &mut prompt,
                 board_root: &self.root,
+                state: asked.state,
             },
             &checkout.root,
             asked.path,
