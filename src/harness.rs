@@ -56,6 +56,16 @@ impl Harness {
     pub(crate) fn launchable(self, path: Option<&OsStr>) -> Result<PathBuf, Unavailable> {
         let program = find(self.command(), path).ok_or(Unavailable::Missing(self.command()))?;
         let dir = self.state_dir();
+        // Lets binary integration tests count the probes, which leave no
+        // trace of their own (brief 133).
+        #[cfg(debug_assertions)]
+        if let Some(log) = env::var_os("BOARD_TEST_PROBE_LOG") {
+            let _ = File::options()
+                .append(true)
+                .create(true)
+                .open(log)
+                .and_then(|mut log| writeln!(log, "{}", self.command()));
+        }
         if !writable(&dir) {
             return Err(Unavailable::State(dir));
         }
@@ -377,6 +387,24 @@ impl Harness {
         Ok(answer)
     }
 
+    /// Whether `failed` is this harness's sign-in failure: the sign-in is
+    /// the harness's, not an entry's, so its other entries would fail the
+    /// same way (brief 133). Only an exact text on record counts:
+    /// Claude's, from brief 95's log of an expired OAuth token (text
+    /// output; `claude_answer` gives an error result's text the same way).
+    /// Codex and Agy have none until a log shows theirs; Agy prints a
+    /// not-logged-in line on a normal start, so that line is no sign.
+    pub(crate) fn signed_out(self, failed: &Failed) -> bool {
+        let text = match self {
+            Harness::Claude => "Failed to authenticate. API Error: 401",
+            Harness::Codex | Harness::Agy => return false,
+        };
+        // At the start of what the harness said, after the exit status:
+        // review text that quotes it (a turn cut off) is no sign.
+        matches!(failed, Failed::Exit(why)
+            if why.split_once(": ").is_some_and(|(_, said)| said.starts_with(text)))
+    }
+
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
         let session = ask.session;
@@ -447,7 +475,7 @@ pub(crate) enum Session<'a> {
     Continue(&'a str),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Unavailable {
     Missing(&'static str),
     State(PathBuf),
@@ -2824,6 +2852,25 @@ writable_roots = ["{}"]
             Harness::Claude.answer(&output(0, "Looks right.\n", ""), Session::None),
             Err(Failed::Exit("no result line in its output".to_owned()))
         );
+    }
+
+    /// Brief 95's text, where the harness's message starts; quoted inside
+    /// a cut-off review's text it is no sign.
+    #[test]
+    fn only_claude_s_message_that_starts_with_its_sign_in_text_is_signed_out() {
+        let text = "Failed to authenticate. API Error: 401 OAuth access token has expired.";
+        let exit = |why: &str| Failed::Exit(why.to_owned());
+        assert!(Harness::Claude.signed_out(&exit(&format!("exit 1: {text}"))));
+        for failed in [
+            exit(&format!("exit 0: error_max_turns: The log says {text}")),
+            exit(&format!("exit 1: quoting {text}")),
+            Failed::Denied(text.to_owned()),
+        ] {
+            assert!(!Harness::Claude.signed_out(&failed), "{failed:?}");
+        }
+        for harness in [Harness::Codex, Harness::Agy] {
+            assert!(!harness.signed_out(&exit(&format!("exit 1: {text}"))));
+        }
     }
 
     #[test]

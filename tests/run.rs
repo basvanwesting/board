@@ -325,6 +325,56 @@ fn run_checks_workers_before_publishing_an_assignment() {
     }
 }
 
+/// A worker's selection probes each harness's state directory once, and
+/// its note names every entry it covers, once (brief 133).
+#[test]
+fn run_probes_each_harness_s_state_once() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let blocked = world.dir().join("blocked");
+    world.unwritable_dir(&blocked);
+    let log = world.dir().join("probes");
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic work\n\
+         claude-std claude m - standard anthropic work\n\
+         claude-deep claude m - deep anthropic work\n\
+         codex-deep codex m - deep openai work\n",
+    );
+    fake(&bin, "claude");
+    fake(&bin, "codex");
+    act(&bin, "codex", 1, Some("report"));
+    queued(&a, 1, &["--light"], &[]);
+    let ran = run(a
+        .command()
+        .env("PATH", &bin)
+        .env("CLAUDE_CONFIG_DIR", &blocked)
+        .env("BOARD_TEST_PROBE_LOG", &log)
+        .arg("run"));
+    assert_eq!(ran.code, 0, "{ran:?}");
+    said(&ran.stdout, 1, "reported");
+    let note = format!(
+        "board: note: claude-fast, claude-std, claude-deep passed over: {} is not writable here\n",
+        blocked.display()
+    );
+    assert_eq!(ran.stderr.matches(&note).count(), 1, "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr.matches("passed over").count(),
+        1,
+        "{}",
+        ran.stderr
+    );
+    // The count is a debug build's (`BOARD_TEST_PROBE_LOG`).
+    if cfg!(debug_assertions) {
+        let probes = fs::read_to_string(&log).unwrap();
+        let mut probes: Vec<_> = probes.lines().collect();
+        probes.sort();
+        assert_eq!(probes, ["claude", "codex"]);
+    }
+    assert!(!bin.join("claude.args").exists());
+}
+
 /// `board run` started, its stderr read until the note of the run id.
 fn spawn_run(
     machine: &Machine,

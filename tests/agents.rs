@@ -1534,3 +1534,205 @@ fn a_roster_edited_on_two_clones_keeps_the_remote_s_and_saves_the_local_one() {
     fs::remove_file(&copy).unwrap();
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
 }
+
+/// A fake that counts its calls in `<name>.n`, then prints `stdout` and
+/// exits with `code`.
+fn counting(bin: &Path, name: &str, stdout: &str, code: i32) {
+    executable(
+        &bin.join(name),
+        &format!(
+            "#!/bin/sh\n\
+             /bin/cat > /dev/null\n\
+             printf 'x\\n' >> \"$0.n\"\n\
+             printf '%s' {}\n\
+             exit {code}\n",
+            quoted(stdout)
+        ),
+    );
+}
+
+fn calls(bin: &Path, name: &str) -> usize {
+    fs::read_to_string(bin.join(format!("{name}.n"))).map_or(0, |n| n.lines().count())
+}
+
+/// Brief 95's log: Claude's sign-in failure, in its text output.
+const SIGNED_OUT: &str = "Failed to authenticate. API Error: 401 OAuth access token has expired. \
+Re-authenticate to continue.\n";
+
+/// One expired sign-in is tried once: the harness's other entries are
+/// passed over with one note, and the next harness answers (brief 133).
+/// Any other failure leaves them eligible.
+#[test]
+fn a_claude_sign_in_failure_passes_its_other_entries_over() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic agent\n\
+         claude-std claude m - standard anthropic agent\n\
+         claude-deep claude m - deep anthropic agent\n\
+         codex-deep codex m - deep openai agent\n",
+    );
+    fake(&bin, "codex", &ANSWER);
+    counting(&bin, "claude", SIGNED_OUT, 1);
+    let ran = ask(&a, &bin, &["--tier", "fast"]);
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            ANSWER.stdout.as_bytes(),
+            "board: note: claude-fast failed: exit 1: Failed to authenticate. API Error: 401 \
+             OAuth access token has expired. Re-authenticate to continue.\n\
+             board: note: claude-std, claude-deep passed over: claude failed to sign in for \
+             claude-fast\n\
+             board: answered by codex-deep\n"
+        )
+    );
+    assert_eq!(calls(&bin, "claude"), 1);
+    // The same text as an error result of json output.
+    fs::remove_file(bin.join("claude.n")).unwrap();
+    counting(
+        &bin,
+        "claude",
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue."}"#,
+        1,
+    );
+    let ran = ask(&a, &bin, &["--tier", "fast"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(calls(&bin, "claude"), 1);
+    // A failure that is no sign-in failure: a model can fail where
+    // another answers.
+    fs::remove_file(bin.join("claude.n")).unwrap();
+    counting(
+        &bin,
+        "claude",
+        "There's an issue with the selected model (m).\n",
+        1,
+    );
+    fake(
+        &bin,
+        "codex",
+        &Fake {
+            stdout: "",
+            code: 1,
+        },
+    );
+    let ran = ask(&a, &bin, &["--tier", "fast"]);
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert!(!ran.stderr.contains("passed over"), "{}", ran.stderr);
+    assert_eq!(calls(&bin, "claude"), 3);
+}
+
+/// Codex and Agy have no sign-in text on record: any failure of theirs,
+/// Claude's text included, leaves their other entries tried.
+#[test]
+fn codex_and_agy_failures_leave_their_other_entries_tried() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai agent\n\
+         codex-std codex m - standard openai agent\n\
+         agy-fast agy m - fast google agent\n\
+         agy-std agy m - standard google agent\n",
+    );
+    for stdout in [SIGNED_OUT, "Not logged in. Run agy login.\n"] {
+        let _ = fs::remove_file(bin.join("codex.n"));
+        let _ = fs::remove_file(bin.join("agy.n"));
+        counting(&bin, "codex", stdout, 1);
+        counting(&bin, "agy", stdout, 1);
+        let ran = ask(&a, &bin, &["--tier", "fast"]);
+        assert_eq!(ran.code, 4, "{ran:?}");
+        assert!(!ran.stderr.contains("passed over"), "{}", ran.stderr);
+        assert_eq!((calls(&bin, "codex"), calls(&bin, "agy")), (2, 2));
+    }
+}
+
+/// An unwritable state directory is probed once per harness in a
+/// selection, and its note names every entry it covers, once.
+#[test]
+fn a_one_off_probes_each_harness_s_state_once() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let claude = a.home().join(".claude");
+    world.unwritable_dir(&claude);
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic agent\n\
+         claude-std claude m - standard anthropic agent\n\
+         claude-deep claude m - deep anthropic agent\n\
+         codex-deep codex m - deep openai agent\n",
+    );
+    fake(&bin, "claude", &CLAUDE_ANSWER);
+    fake(&bin, "codex", &ANSWER);
+    let log = world.dir().join("probes");
+    let mut command = board_command(&a, &bin, &a.proj(), &["agent", "--tier", "fast"]);
+    command.env("BOARD_TEST_PROBE_LOG", &log);
+    let ran = run_board(&mut command, PROMPT);
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (
+            0,
+            format!(
+                "board: note: claude-fast, claude-std, claude-deep passed over: {} is not \
+                 writable here\nboard: answered by codex-deep\n",
+                claude.display()
+            )
+            .as_str()
+        )
+    );
+    // The count is a debug build's (`BOARD_TEST_PROBE_LOG`).
+    if cfg!(debug_assertions) {
+        let probes = fs::read_to_string(&log).unwrap();
+        let mut probes: Vec<_> = probes.lines().collect();
+        probes.sort();
+        assert_eq!(probes, ["claude", "codex"]);
+    }
+    assert_eq!(args(&bin, "claude"), None);
+}
+
+/// The sign-in note names the entries passed over, not one launched
+/// before the sign-in failed.
+#[test]
+fn a_sign_in_note_names_only_the_entries_not_yet_launched() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write(
+        "agents.md",
+        "claude-fast claude gone - fast anthropic agent\n\
+         claude-std claude m - standard anthropic agent\n\
+         claude-deep claude m - deep anthropic agent\n\
+         codex-deep codex m - deep openai agent\n",
+    );
+    fake(&bin, "codex", &ANSWER);
+    executable(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             /bin/cat > /dev/null\n\
+             printf 'x\\n' >> \"$0.n\"\n\
+             [ \"$3\" = gone ] && {{ printf 'There is an issue with the selected model (gone).\\n'; exit 1; }}\n\
+             printf '%s' {}\n\
+             exit 1\n",
+            quoted(SIGNED_OUT)
+        ),
+    );
+    let ran = ask(&a, &bin, &["--tier", "fast"]);
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (
+            0,
+            "board: note: claude-fast failed: exit 1: There is an issue with the selected model \
+             (gone).\n\
+             board: note: claude-std failed: exit 1: Failed to authenticate. API Error: 401 OAuth \
+             access token has expired. Re-authenticate to continue.\n\
+             board: note: claude-deep passed over: claude failed to sign in for claude-std\n\
+             board: answered by codex-deep\n"
+        )
+    );
+    assert_eq!(calls(&bin, "claude"), 2);
+}

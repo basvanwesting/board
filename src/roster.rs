@@ -131,6 +131,90 @@ impl Agent {
     }
 }
 
+/// The launch check of one selection (brief 133). Every entry of a
+/// harness shares its state directory, so it is probed once per harness,
+/// and a failed probe's `passed over` note names every entry of the
+/// selection it covers, once. A harness whose launch failed with its
+/// sign-in failure passes its other entries over the same way.
+struct Launch<'a> {
+    path: Option<&'a OsStr>,
+    notes: &'a dyn Fn(String),
+    /// The selection, in order, an entry possibly twice.
+    entries: Vec<&'a Agent>,
+    checked: Vec<(Harness, Result<PathBuf, Unavailable>)>,
+    signed_out: Vec<Harness>,
+}
+
+impl<'a> Launch<'a> {
+    fn new(path: Option<&'a OsStr>, notes: &'a dyn Fn(String), entries: Vec<&'a Agent>) -> Self {
+        Self {
+            path,
+            notes,
+            entries,
+            checked: Vec::new(),
+            signed_out: Vec::new(),
+        }
+    }
+
+    /// The entry's program, or why it cannot start here.
+    fn check(&mut self, agent: &Agent) -> Result<PathBuf, Unavailable> {
+        if let Some((_, checked)) = self
+            .checked
+            .iter()
+            .find(|(harness, _)| *harness == agent.harness)
+        {
+            return checked.clone();
+        }
+        let checked = agent.harness.launchable(self.path);
+        if let Err(why @ Unavailable::State(_)) = &checked {
+            let names = self.names(agent.harness, |_| true);
+            (self.notes)(format!("note: {names} passed over: {why}"));
+        }
+        self.checked.push((agent.harness, checked.clone()));
+        checked
+    }
+
+    /// After the launch of the entry `at` in the selection failed: whether
+    /// that was its harness's sign-in failure, which passes the harness's
+    /// later entries over.
+    fn failed(&mut self, at: usize, failed: &Failed) {
+        let agent = self.entries[at];
+        if self.signed_out.contains(&agent.harness) || !agent.harness.signed_out(failed) {
+            return;
+        }
+        self.signed_out.push(agent.harness);
+        let launched: Vec<&str> = self.entries[..=at]
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let names = self.names(agent.harness, |other| {
+            !launched.contains(&other.name.as_str())
+        });
+        if !names.is_empty() {
+            (self.notes)(format!(
+                "note: {names} passed over: {} failed to sign in for {}",
+                agent.harness.command(),
+                agent.name
+            ));
+        }
+    }
+
+    fn is_signed_out(&self, agent: &Agent) -> bool {
+        self.signed_out.contains(&agent.harness)
+    }
+
+    /// The selection's entries of `harness` that `keep` keeps, each once.
+    fn names(&self, harness: Harness, keep: impl Fn(&Agent) -> bool) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for agent in &self.entries {
+            if agent.harness == harness && keep(agent) && !names.contains(&agent.name.as_str()) {
+                names.push(&agent.name);
+            }
+        }
+        names.join(", ")
+    }
+}
+
 /// What is wrong with a line of the roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineProblem {
@@ -353,10 +437,12 @@ impl Roster {
             .filter_map(|name| self.named(name))
             .filter(fits);
         let mut blocked = false;
+        let order: Vec<&Agent> = others.into_iter().chain(siblings).chain(again).collect();
+        let mut launch = Launch::new(path, notes, order.clone());
         // Check in launch order, inside the claim transaction. An
         // unavailable worker never becomes the published assignment.
-        for agent in others.into_iter().chain(siblings).chain(again) {
-            match agent.launchable(path, notes) {
+        for agent in order {
+            match launch.check(agent) {
                 Ok(program) => return Ok((agent, program)),
                 Err(Unavailable::State(_)) => blocked = true,
                 Err(Unavailable::Missing(_)) => {}
@@ -458,18 +544,31 @@ impl Roster {
                 Some(at) => kept = Some((order[at], Some(before.session.as_str()))),
             }
         }
-        let tries = kept
+        let tries: Vec<_> = kept
             .into_iter()
-            .chain(order.iter().map(|entry| (*entry, None)));
+            .chain(order.iter().map(|entry| (*entry, None)))
+            .collect();
+        let mut launch = Launch::new(
+            path,
+            notes,
+            tries.iter().map(|(entry, _)| entry.agent).collect(),
+        );
         // The kept reviewer, once a check before its launch passed it
         // over: the same check would pass over its fresh try, so that try
         // is left out and the entry is noted and counted once.
         let mut passed_over = None;
-        for (Try { agent, fallback }, continued) in tries {
+        for (at, (Try { agent, fallback }, continued)) in tries.into_iter().enumerate() {
             if passed_over == Some(agent.name.as_str()) {
                 continue;
             }
-            let program = match agent.launchable(path, notes) {
+            if launch.is_signed_out(agent) {
+                failures.push(format!("{}: signed out", agent.name));
+                if continued.is_some() {
+                    passed_over = Some(agent.name.as_str());
+                }
+                continue;
+            }
+            let program = match launch.check(agent) {
                 Ok(program) => program,
                 Err(why) => {
                     match why {
@@ -575,6 +674,11 @@ impl Roster {
                         agent.name
                     ));
                     failures.push(format!("{}{continuing}: {}", agent.name, brief(&failed)));
+                    launch.failed(at, &failed);
+                    // Its fresh try would fail to sign in the same way.
+                    if continued.is_some() && launch.is_signed_out(agent) {
+                        passed_over = Some(agent.name.as_str());
+                    }
                 }
             }
         }
