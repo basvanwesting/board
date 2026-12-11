@@ -236,7 +236,7 @@ const CLAUDE_RESTRICTIONS: [&str; 16] = [
 
 /// The call that starts a session and the one that continues `session`:
 /// what makes the one-off read-only is in both, whole.
-fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
+fn expected(harness: &str, session: &str, git_dir: &Path) -> (Vec<String>, Vec<String>) {
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     match harness {
         "claude" => {
@@ -283,7 +283,10 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
             ]),
         ),
         "agy" => {
-            let settings = r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#;
+            let settings = format!(
+                r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
+                git_dir.display()
+            );
             let start = [
                 "--input-format",
                 "stream-json",
@@ -295,11 +298,11 @@ fn expected(harness: &str, session: &str) -> (Vec<String>, Vec<String>) {
                 "low",
             ];
             (
-                words(&[&start[..], &["--settings", settings]].concat()),
+                words(&[&start[..], &["--settings", &settings]].concat()),
                 words(
                     &[
                         &start[..],
-                        &["--conversation", session, "--settings", settings],
+                        &["--conversation", session, "--settings", &settings],
                     ]
                     .concat(),
                 ),
@@ -342,8 +345,9 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             answered(harness, "fresh", ""),
             "{harness}"
         );
+        let git_dir = a.proj().join(".git");
         let session = session_of(&bin, harness, 1);
-        let (start, resume) = expected(harness, &session);
+        let (start, resume) = expected(harness, &session, &git_dir);
         assert_eq!(args(&bin, harness, 1), start, "{harness}");
         let first = prompt(&bin, harness, 1);
         assert!(first.contains("+first"), "{first}");
@@ -387,7 +391,10 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             "{harness}"
         );
         let renewed = session_of(&bin, harness, 3);
-        assert_eq!(args(&bin, harness, 3), expected(harness, &renewed).0);
+        assert_eq!(
+            args(&bin, harness, 3),
+            expected(harness, &renewed, &git_dir).0
+        );
         if harness != "agy" {
             assert_ne!(renewed, session, "{harness}");
         }
@@ -396,7 +403,10 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 4), expected(harness, &renewed).1);
+        assert_eq!(
+            args(&bin, harness, 4),
+            expected(harness, &renewed, &git_dir).1
+        );
 
         // The harness no longer has the session: the continue fails, the
         // selection starts over and its answer is the review.
@@ -420,9 +430,12 @@ fn each_harness_continues_its_review_session_read_only_with_the_current_input() 
         );
         assert_eq!(answered_by, "board: answered by rev\n");
         assert_eq!(calls(&bin, harness), 6, "{harness}");
-        assert_eq!(args(&bin, harness, 5), expected(harness, &renewed).1);
+        assert_eq!(
+            args(&bin, harness, 5),
+            expected(harness, &renewed, &git_dir).1
+        );
         let last = session_of(&bin, harness, 6);
-        assert_eq!(args(&bin, harness, 6), expected(harness, &last).0);
+        assert_eq!(args(&bin, harness, 6), expected(harness, &last, &git_dir).0);
         let fresh = prompt(&bin, harness, 6);
         assert!(!fresh.contains("continues your earlier review"), "{fresh}");
     }

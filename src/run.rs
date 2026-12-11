@@ -298,6 +298,7 @@ fn go(
             &agent.model,
             agent.effort.as_deref(),
             work,
+            board.cwd(),
             board.root(),
             setting.state,
         );
@@ -339,20 +340,35 @@ fn go(
             return Ok((said(id, "blocked", out.as_deref()), Exit::Ok));
         }
     };
+    let denied = agent.harness.run_denial(out.as_deref());
     let file = board.brief(id, "run")?;
     Ok(match file.status() {
-        Ok(Status::Reported) => (said(id, "reported", out.as_deref()), Exit::Ok),
-        Ok(Status::Blocked) => (said(id, "blocked", out.as_deref()), Exit::Ok),
+        Ok(Status::Reported) => {
+            if let Some(denied) = &denied {
+                (setting.notes)(format!("note: run {id}: {denied}"));
+            }
+            (said(id, "reported", out.as_deref()), Exit::Ok)
+        }
+        Ok(Status::Blocked) => {
+            if let Some(denied) = &denied {
+                (setting.notes)(format!("note: run {id}: {denied}"));
+            }
+            (said(id, "blocked", out.as_deref()), Exit::Ok)
+        }
         other => {
             let exit = match status.code() {
                 Some(code) => format!("exit {code}"),
                 None => "killed".to_owned(),
             };
+            let detail = match &denied {
+                Some(denied) => format!("{exit}; {denied}"),
+                None => exit,
+            };
             let word = other.map_or_else(|_| "unreadable".to_owned(), |s| s.as_str().to_owned());
             (
                 said(
                     id,
-                    &format!("{word}: the run ended without a report ({exit})"),
+                    &format!("{word}: the run ended without a report ({detail})"),
                     out.as_deref(),
                 ),
                 Exit::Refused,

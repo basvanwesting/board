@@ -368,20 +368,21 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
         (
             "agy-fast",
             "agy",
-            [
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                "gemini-4-hydrogen",
-                "--effort",
-                "low",
-                "--settings",
-                r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
+            vec![
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--model".to_owned(),
+                "gemini-4-hydrogen".to_owned(),
+                "--effort".to_owned(),
+                "low".to_owned(),
+                "--settings".to_owned(),
+                format!(
+                    r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
+                    a.proj().join(".git").display()
+                ),
+            ],
             concat!(
                 r#"{"event":"user","message":{"content":"This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.\n\nReview the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n","role":"user"}}"#,
                 "\n"
@@ -857,11 +858,21 @@ printf 'Looks right.\n'
         let prompt = stdin(&bin, "agy");
         let (_, after) = prompt.split_once("Read the entire diff file at ").unwrap();
         let (spill, _) = after.split_once(" before judging.").unwrap();
-        assert!(
-            args(&bin, "agy")
-                .unwrap()
-                .iter()
-                .any(|arg| arg.contains(&format!("read_file({spill})")))
+        assert_eq!(
+            args(&bin, "agy"),
+            Some(vec![
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--model".to_owned(),
+                "m".to_owned(),
+                "--settings".to_owned(),
+                format!(
+                    r#"{{"permissions":{{"allow":["read_file({})","read_file({spill})"]}}}}"#,
+                    clone.join(".git").display()
+                ),
+            ])
         );
         a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
 

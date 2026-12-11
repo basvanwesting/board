@@ -461,7 +461,10 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             harness == "codex"
         );
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
-        let agy_settings = r#"{"permissions":{"allow":["command(board)"]}}"#;
+        let agy_settings = format!(
+            r#"{{"permissions":{{"allow":["command(board)","read_file({})"]}}}}"#,
+            a.proj().join(".git").display()
+        );
         let codex_roots = format!(
             "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\"]",
             a.data().display(),
@@ -512,7 +515,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--add-dir",
                     a.data().to_str().unwrap(),
                     "--settings",
-                    agy_settings,
+                    &agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
@@ -574,7 +577,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--add-dir",
                     a.data().to_str().unwrap(),
                     "--settings",
-                    agy_settings,
+                    &agy_settings,
                     "--output-format",
                     "stream-json",
                 ]),
@@ -601,9 +604,25 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
     queued(&a, 1, &[], &["--worker", "deep"]);
     let custom = a.home().join("custom board");
     fs::rename(a.data(), &custom).unwrap();
+    let linked = world.dir().join("linked-wt");
+    a.git(
+        &a.proj(),
+        [
+            Path::new("worktree"),
+            Path::new("add"),
+            Path::new("-qb"),
+            Path::new("linked"),
+            &linked,
+        ],
+    );
+    let expected_settings = format!(
+        r#"{{"permissions":{{"allow":["command(board)","read_file({})"]}}}}"#,
+        a.proj().join(".git").display()
+    );
     for tail in [&[][..], &["--continue", "1", "resume"]] {
         let ran = run(a
             .command()
+            .current_dir(&linked)
             .env("PATH", &bin)
             .env("BOARD_ROOT", &custom)
             .arg("run")
@@ -614,11 +633,135 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
             1,
             "started: the run ended without a report (exit 0)",
         );
+        let agy_args = args(&bin, "agy");
         assert!(
-            args(&bin, "agy")
+            agy_args
                 .windows(2)
                 .any(|pair| pair == ["--add-dir", custom.to_str().unwrap()])
         );
+        assert!(
+            agy_args
+                .windows(2)
+                .any(|pair| pair == ["--settings", expected_settings.as_str()]),
+            "{agy_args:?}"
+        );
+    }
+}
+
+#[test]
+fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
+    let denied_stream = concat!(
+        r#"{"event":"init","conversation_id":"c-1"}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/earlier/allowed"}}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/outside/secret"}}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git push origin main"}}}}"#,
+        "\n",
+        r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"}]}}"#,
+        "\n",
+    );
+    let denial = "denied: read_file(/outside/secret), command(git push origin main)";
+
+    // Still started: both denied actions, with path and command, on one status
+    // line; exit 1. Result lines without denied_actions, empty denied_actions,
+    // unparsable output, or no result line leave the status line as before.
+    {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", ROSTER);
+        fake(&bin, "agy");
+        set(&bin, "agy", "first", denied_stream);
+        queued(&a, 1, &[], &["--worker", "deep"]);
+        let ran = board_run(&a, &bin, &[]);
+        assert_eq!(ran.code, 1, "{ran:?}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).lines().count(), 1);
+        said(
+            &ran.stdout,
+            1,
+            &format!("started: the run ended without a report (exit 0; {denial})"),
+        );
+        assert!(!ran.stderr.contains("denied:"), "{ran:?}");
+
+        for stream in [
+            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"\"}}\n",
+            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[]}}\n",
+            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\nnot-json\n",
+            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n",
+        ] {
+            set(&bin, "agy", "first", stream);
+            let ran = board_run(&a, &bin, &["--restart", "1"]);
+            assert_eq!(ran.code, 1, "{ran:?}");
+            said(
+                &ran.stdout,
+                1,
+                "started: the run ended without a report (exit 0)",
+            );
+            assert!(!ran.stderr.contains("denied:"), "{ran:?}");
+        }
+    }
+
+    // Worker reports or blocks before exiting with denied_actions: status line
+    // and exit 0 unchanged, same denial text as a note on stderr.
+    for (action, outcome) in [("report", "reported"), ("block", "blocked")] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", ROSTER);
+        fake(&bin, "agy");
+        // Print init first, act (report or block), then emit tool steps and result.
+        set(
+            &bin,
+            "agy",
+            "first",
+            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n",
+        );
+        let board = quote(env!("CARGO_BIN_EXE_board"));
+        let cmd = if action == "report" {
+            format!("printf 'built\\n' | {board} report 1 >/dev/null\n")
+        } else {
+            format!("{board} block 1 'which?' >/dev/null\n")
+        };
+        let tail = denied_stream.split_once('\n').unwrap().1;
+        set(
+            &bin,
+            "agy",
+            "act",
+            &format!("{cmd}printf '%s' '{}'\n", tail.replace('\'', r"'\''")),
+        );
+        queued(&a, 1, &[], &["--worker", "deep"]);
+        let ran = board_run(&a, &bin, &[]);
+        assert_eq!(ran.code, 0, "{action}: {ran:?}");
+        said(&ran.stdout, 1, outcome);
+        assert_eq!(
+            ran.stderr,
+            format!("board: run 1: c-1\nboard: note: run 1: {denial}\n"),
+            "{action}"
+        );
+    }
+
+    // Claude and Codex runs are untouched, even if stdout holds an Agy result line.
+    for (harness, tier) in [("claude", "fast"), ("codex", "standard")] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write(
+            "agents.md",
+            format!("{harness}-only {harness} m low {tier} x work\n"),
+        );
+        fake(&bin, harness);
+        set(&bin, harness, "first", denied_stream);
+        queued(&a, 1, &["--light"], &["--worker", tier]);
+        let ran = board_run(&a, &bin, &[]);
+        assert_eq!(ran.code, 1, "{harness}: {ran:?}");
+        said(
+            &ran.stdout,
+            1,
+            "started: the run ended without a report (exit 0)",
+        );
+        assert!(!ran.stderr.contains("denied:"), "{harness}: {ran:?}");
     }
 }
 

@@ -103,6 +103,7 @@ impl Harness {
         model: &str,
         effort: Option<&str>,
         prompt: &str,
+        cwd: &Path,
         diff_file: Option<&Path>,
         session: Session<'_>,
     ) -> Call {
@@ -219,12 +220,13 @@ impl Harness {
             // Let agy select the headless mode after login. In 1.5.25,
             // explicit --mode auto checks eligibility too early. The
             // read-only prompt reduces unintended parallel writes.
-            // Brief 102: Agy 1.5.25 denied the headless HEAD read until
-            // given this file rule. File and shell writes to .git still
-            // failed. A large review permits the exact spill path as well:
-            // the headless Read trial denied an unlisted path, and the
-            // exact rule read the state-directory patch in both a clone
-            // and a linked worktree on 1.5.27 (brief 120).
+            // Brief 122 (replacing brief 102's `.git/HEAD` rule): Agy
+            // 1.5.27 auto-denies headless `read_file` inside `.git` unless
+            // allowed; `read_file(<git dir>)` opens the checkout's Git
+            // directory recursively (including the common Git directory of
+            // a linked worktree) without opening its parent, while file
+            // writes to `.git` remain denied. A large review permits the
+            // exact spill path as well (brief 120).
             // Keep the caller's prompt intact. The stream-json input
             // line needs stream-json output.
             Harness::Agy => {
@@ -248,7 +250,7 @@ impl Harness {
                     arg(id);
                 }
                 arg("--settings");
-                let mut allow = vec!["read_file(.git/HEAD)".to_owned()];
+                let mut allow = agy_git_read_rules(cwd);
                 if let Some(path) = diff_file {
                     allow.push(format!("read_file({})", path.display()));
                 }
@@ -303,7 +305,14 @@ impl Harness {
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
         let session = ask.session;
-        let call = self.one_off(ask.model, ask.effort, ask.prompt, ask.diff_file, session);
+        let call = self.one_off(
+            ask.model,
+            ask.effort,
+            ask.prompt,
+            cwd,
+            ask.diff_file,
+            session,
+        );
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -427,8 +436,7 @@ pub enum Work<'a> {
 struct WorkEnv<'a> {
     board_root: &'a Path,
     state: &'a Path,
-    /// Base for relative paths; `None` uses the process's current directory.
-    cwd: Option<&'a Path>,
+    cwd: &'a Path,
     home: Option<&'a Path>,
     var: &'a dyn Fn(&str) -> Option<OsString>,
 }
@@ -459,9 +467,10 @@ fn codex_writable_roots(env: &WorkEnv<'_>) -> String {
     let mut formatted = String::from("sandbox_workspace_write.writable_roots=[");
     let mut first = true;
     for candidate in candidates {
-        let path = match env.cwd {
-            Some(base) if candidate.is_relative() => base.join(candidate),
-            _ => candidate,
+        let path = if candidate.is_relative() {
+            env.cwd.join(candidate)
+        } else {
+            candidate
         };
         let Ok(canonical) = fs::canonicalize(&path) else {
             continue;
@@ -507,6 +516,31 @@ fn toml_string(value: &str) -> String {
     out
 }
 
+/// `read_file(<git dir>)` rules for the Git directories `cwd` reads from.
+///
+/// On Agy 1.5.27 (brief 122), `read_file(<dir>/**)` still auto-denied
+/// `.git/info/exclude` in a clone, whereas the bare directory path
+/// `read_file(<dir>)` grants recursive read access (`info/exclude`,
+/// `config`, `HEAD`, `worktrees/<name>/HEAD`, refs) without opening `<dir>`'s
+/// parent or granting `write_file`. Outside a Git repository (`board agent`
+/// needs no project), no rule is added.
+fn agy_git_read_rules(cwd: &Path) -> Vec<String> {
+    match crate::git::Git::at(cwd).git_dirs() {
+        Ok(dirs) => dirs
+            .into_iter()
+            .map(|dir| format!("read_file({})", dir.display()))
+            .collect(),
+        Err(_) => {
+            let dot_git = cwd.join(".git");
+            if dot_git.exists() {
+                vec![format!("read_file({})", dot_git.display())]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// A leading hyphen is content, but harness CLIs can parse it as an option.
 /// A newline makes it positional without changing ordinary continuation text.
 fn continue_line(line: &str) -> String {
@@ -539,6 +573,7 @@ impl Harness {
         model: &str,
         effort: Option<&str>,
         work: Work<'_>,
+        cwd: &Path,
         board_root: &Path,
         state: &Path,
     ) -> Vec<OsString> {
@@ -546,7 +581,7 @@ impl Harness {
         let env = WorkEnv {
             board_root,
             state,
-            cwd: None,
+            cwd,
             home: home.as_deref(),
             var: &|name| env::var_os(name),
         };
@@ -659,14 +694,11 @@ impl Harness {
                 arg("--add-dir");
                 args.push(env.board_root.into());
                 // Push policy is the owner's todo, not a harness permission boundary.
+                let mut allow = vec!["command(board)".to_owned()];
+                allow.extend(agy_git_read_rules(env.cwd));
+                let settings = json!({"permissions": {"allow": allow}}).to_string();
                 args.extend(
-                    [
-                        "--settings",
-                        r#"{"permissions":{"allow":["command(board)"]}}"#,
-                        "--output-format",
-                        "stream-json",
-                    ]
-                    .map(OsString::from),
+                    ["--settings", &settings, "--output-format", "stream-json"].map(OsString::from),
                 );
             }
         }
@@ -684,6 +716,17 @@ impl Harness {
             Harness::Codex | Harness::Agy => return None,
         };
         id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    }
+
+    /// Any `denied_actions` recorded in a finished worker run's `.out`
+    /// file, formatted on one line with each action's name and its matching
+    /// path or command when present. Only Agy emits `denied_actions`.
+    pub(crate) fn run_denial(self, out: Option<&Path>) -> Option<String> {
+        if self != Harness::Agy {
+            return None;
+        }
+        let bytes = fs::read(out?).ok()?;
+        agy_run_denial(&String::from_utf8_lossy(&bytes))
     }
 }
 
@@ -903,14 +946,130 @@ fn codex_answer(output: &Output) -> Result<Answer, Failed> {
     })
 }
 
+/// The `result` object from the last non-empty line of Agy's stream-json.
+fn agy_result(stdout: &str) -> Option<Value> {
+    let last = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
+    serde_json::from_str::<Value>(last)
+        .ok()
+        .filter(|line| line["event"] == "result")
+        .map(|line| line["result"].clone())
+}
+
+/// Whether an Agy `step_update` tool name corresponds to a `denied_actions`
+/// permission action name. On Agy 1.5.27 (brief 122), `run_command` denies
+/// under action `"command"` and `edit_file` denies under `"write_file"`.
+fn agy_tool_matches(tool_name: &str, denied_action: &str) -> bool {
+    tool_name == denied_action
+        || matches!(
+            (denied_action, tool_name),
+            ("command", "run_command") | ("write_file", "edit_file")
+        )
+}
+
+/// Matches each distinct denied action name in `denied` to the latest
+/// `ACTIVE` tool `step_update` in `stdout`.
+fn agy_denied_calls<'a>(
+    stdout: &str,
+    denied: &'a [Value],
+) -> Vec<(&'a str, Option<serde_json::Map<String, Value>>)> {
+    let mut matched: Vec<(&'a str, Option<serde_json::Map<String, Value>>)> = Vec::new();
+    for name in denied
+        .iter()
+        .filter_map(|action| action["action"].as_str())
+        .filter(|name| !name.is_empty())
+    {
+        if !matched.iter().any(|(found, _)| *found == name) {
+            matched.push((name, None));
+        }
+    }
+    if matched.is_empty() {
+        return matched;
+    }
+    // A denial ends agy's turn, so the latest active call for each
+    // denied action name is the call whose arguments matter.
+    for line in stdout.lines().rev() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let step = &event["step_update"];
+        if event["event"] != "step_update"
+            || step["step_type"] != "tool"
+            || step["state"] != "ACTIVE"
+        {
+            continue;
+        }
+        let Some(info) = step["tool_info"].as_object() else {
+            continue;
+        };
+        let Some(name) = info.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((_, found)) = matched
+            .iter_mut()
+            .find(|(denied, found)| found.is_none() && agy_tool_matches(name, denied))
+        {
+            *found = Some(info.clone());
+        }
+        if matched.iter().all(|(_, found)| found.is_some()) {
+            break;
+        }
+    }
+    matched
+}
+
+fn agy_tool_target(info: &serde_json::Map<String, Value>) -> Option<&str> {
+    let params = info.get("parameters")?.as_object()?;
+    ["Path", "CommandLine"]
+        .into_iter()
+        .find_map(|key| params.get(key).and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+}
+
+/// Caps long denied commands (such as multi-line heredocs) in `board run`'s
+/// one-line status output while keeping ordinary paths and commands whole.
+const MAX_DENIED_TARGET_CHARS: usize = 200;
+
+fn append_bounded_one_line(output: &mut String, text: &str, max_chars: usize) {
+    let mut chars = text.chars();
+    for character in chars.by_ref().take(max_chars) {
+        let mut buf = [0u8; 4];
+        append_one_line(output, character.encode_utf8(&mut buf));
+    }
+    if chars.next().is_some() {
+        output.push('…');
+    }
+}
+
+fn agy_run_denial(stdout: &str) -> Option<String> {
+    let result = agy_result(stdout)?;
+    let denied = result["denied_actions"]
+        .as_array()
+        .filter(|denied| !denied.is_empty())?;
+    let calls = agy_denied_calls(stdout, denied);
+    let mut line = String::from("denied: ");
+    if calls.is_empty() {
+        let raw = serde_json::to_string(denied).unwrap_or_else(|_| "[]".to_owned());
+        append_one_line(&mut line, &raw);
+        return Some(line);
+    }
+    for (index, (action, info)) in calls.iter().enumerate() {
+        if index > 0 {
+            line.push_str(", ");
+        }
+        append_one_line(&mut line, action);
+        if let Some(target) = info.as_ref().and_then(agy_tool_target) {
+            line.push('(');
+            append_bounded_one_line(&mut line, target, MAX_DENIED_TARGET_CHARS);
+            line.push(')');
+        }
+    }
+    Some(line)
+}
+
 /// agy's answer: `result.response` of the last line of its stream-json.
 fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let last = stdout.lines().rev().find(|line| !line.trim().is_empty());
-    let result = last
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|line| line["event"] == "result")
-        .map(|line| line["result"].clone());
+    let result = agy_result(&stdout);
     let session = result.as_ref().and_then(|result| {
         result["conversation_id"]
             .as_str()
@@ -934,46 +1093,10 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
         if !message.is_empty() {
             details.push(format!("agy error: {}", diagnostic_string(message)));
         }
-        let denied_actions = denied
-            .iter()
-            .filter_map(|action| action["action"].as_str())
-            .collect::<Vec<_>>();
-        let mut matched: Vec<(&str, Option<Value>)> = Vec::new();
-        for name in denied_actions {
-            if !matched.iter().any(|(found, _)| *found == name) {
-                matched.push((name, None));
-            }
-        }
-        // A denial ends agy's turn, so the latest active call for each
-        // denied action name is the call whose arguments matter.
-        for line in stdout.lines().rev() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let step = &event["step_update"];
-            if event["event"] != "step_update"
-                || step["step_type"] != "tool"
-                || step["state"] != "ACTIVE"
-            {
-                continue;
-            }
-            let Some(info) = step["tool_info"].as_object() else {
-                continue;
-            };
-            let Some(name) = info.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some((_, found)) = matched
-                .iter_mut()
-                .find(|(denied, found)| *denied == name && found.is_none())
-            {
-                *found = Some(Value::Object(info.clone()));
-            }
-            if matched.iter().all(|(_, found)| found.is_some()) {
-                break;
-            }
-        }
-        let tool_info: Vec<Value> = matched.into_iter().filter_map(|(_, found)| found).collect();
+        let tool_info: Vec<Value> = agy_denied_calls(&stdout, denied)
+            .into_iter()
+            .filter_map(|(_, found)| found.map(Value::Object))
+            .collect();
         if !tool_info.is_empty() {
             let tool_info = serde_json::to_string(&tool_info).unwrap_or_else(|_| "[]".to_owned());
             details.push(format!(
@@ -1097,7 +1220,10 @@ mod tests {
     use super::*;
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
-        harness.one_off("m1", effort, "p", None, Session::None).args
+        let dir = tempfile::tempdir().unwrap();
+        harness
+            .one_off("m1", effort, "p", dir.path(), None, Session::None)
+            .args
     }
 
     #[test]
@@ -1135,7 +1261,7 @@ mod tests {
         let env = WorkEnv {
             board_root: Path::new("board-data"),
             state: &state,
-            cwd: Some(&root),
+            cwd: &root,
             home: Some(&home),
             var: &var,
         };
@@ -1204,7 +1330,7 @@ mod tests {
         let env = WorkEnv {
             board_root: &board_data,
             state: &state,
-            cwd: Some(&root),
+            cwd: &root,
             home: Some(&home),
             var: &var,
         };
@@ -1229,7 +1355,17 @@ mod tests {
     }
 
     #[test]
-    fn agy_adds_the_board_clone_and_board_permission_on_start_and_resume() {
+    fn agy_adds_the_board_clone_and_git_read_rule_on_start_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let clone = root.join("clone");
+        let worktree = root.join("worktree");
+        crate::git::Git::init_clone_and_worktree(&clone, &worktree);
+        let git_dir = clone.join(".git");
+        let settings = format!(
+            r#"{{"permissions":{{"allow":["command(board)","read_file({})"]}}}}"#,
+            git_dir.display()
+        );
         let suffix = [
             "--model",
             "m",
@@ -1238,7 +1374,7 @@ mod tests {
             "--add-dir",
             "board-data",
             "--settings",
-            r#"{"permissions":{"allow":["command(board)"]}}"#,
+            &settings,
             "--output-format",
             "stream-json",
         ];
@@ -1250,26 +1386,38 @@ mod tests {
             run: "run-id",
             line: "continue",
         };
-        assert_eq!(
-            Harness::Agy.work(
-                "m",
-                Some("low"),
-                start,
-                Path::new("board-data"),
-                Path::new("state"),
-            ),
-            [&["-p", "build"][..], &suffix].concat(),
-        );
-        assert_eq!(
-            Harness::Agy.work(
-                "m",
-                Some("low"),
-                resume,
-                Path::new("board-data"),
-                Path::new("state"),
-            ),
-            [&["-p", "continue", "--conversation", "run-id"][..], &suffix].concat(),
-        );
+        for cwd in [&clone, &worktree] {
+            assert_eq!(
+                Harness::Agy.work(
+                    "m",
+                    Some("low"),
+                    start,
+                    cwd,
+                    Path::new("board-data"),
+                    Path::new("state"),
+                ),
+                [&["-p", "build"][..], &suffix]
+                    .concat()
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                Harness::Agy.work(
+                    "m",
+                    Some("low"),
+                    resume,
+                    cwd,
+                    Path::new("board-data"),
+                    Path::new("state"),
+                ),
+                [&["-p", "continue", "--conversation", "run-id"][..], &suffix]
+                    .concat()
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            );
+        }
     }
 
     #[test]
@@ -1347,11 +1495,29 @@ mod tests {
     }
 
     #[test]
-    fn agy_one_off_allows_reading_only_head_in_its_session_rule() {
-        assert_eq!(
-            Harness::Agy
-                .one_off("m", None, "review", None, Session::None)
-                .args,
+    fn agy_one_off_allows_reading_the_git_directory_and_spilled_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let clone = root.join("clone");
+        let worktree = root.join("worktree");
+        let outside = root.join("outside");
+        let plain = outside.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        // Stops git discovery at `outside` even if `TMPDIR` sits inside a checkout.
+        fs::write(outside.join(".git"), "not a gitfile\n").unwrap();
+        crate::git::Git::init_clone_and_worktree(&clone, &worktree);
+        let git_dir = clone.join(".git");
+        let patch = root.join("state/board/reviews/proj/patch-1/patch.diff");
+        let without_patch = format!(
+            r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
+            git_dir.display()
+        );
+        let with_patch = format!(
+            r#"{{"permissions":{{"allow":["read_file({})","read_file({})"]}}}}"#,
+            git_dir.display(),
+            patch.display()
+        );
+        fn expected(settings: &str) -> [&str; 8] {
             [
                 "--input-format",
                 "stream-json",
@@ -1360,16 +1526,95 @@ mod tests {
                 "--model",
                 "m",
                 "--settings",
-                r#"{"permissions":{"allow":["read_file(.git/HEAD)"]}}"#,
+                settings,
             ]
+        }
+        for cwd in [&clone, &worktree] {
+            assert_eq!(
+                Harness::Agy
+                    .one_off("m", None, "review", cwd, None, Session::None)
+                    .args,
+                expected(&without_patch),
+            );
+            assert_eq!(
+                Harness::Agy
+                    .one_off("m", None, "review", cwd, Some(&patch), Session::None)
+                    .args,
+                expected(&with_patch),
+            );
+        }
+        assert_eq!(
+            Harness::Agy
+                .one_off("m", None, "review", &plain, None, Session::None)
+                .args,
+            expected(r#"{"permissions":{"allow":[]}}"#),
         );
     }
 
     #[test]
+    fn agy_run_denial_pairs_actions_with_latest_active_calls_on_one_line() {
+        let stream = concat!(
+            r#"{"event":"init","conversation_id":"c-1"}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/earlier/ok"}}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/outside/secret"}}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_info":{"name":"edit_file","parameters":{"Path":".git/info/exclude"}}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"git push\n--force"}}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"},{"action":"write_file"},{"action":"command"}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            agy_run_denial(stream).as_deref(),
+            Some(
+                r"denied: read_file(/outside/secret), write_file(.git/info/exclude), command(git push\u000a--force)"
+            )
+        );
+        // `agy_answer` shares the same `edit_file` -> `write_file` and `run_command` -> `command` matcher.
+        let Err(Failed::Denied(note)) = agy_answer(&output(0, stream, "")) else {
+            panic!("expected Denied");
+        };
+        assert!(
+            note.contains(r#"{"name":"edit_file","parameters":{"Path":".git/info/exclude"}}"#)
+                && note.contains(
+                    r#"{"name":"run_command","parameters":{"CommandLine":"git push\n--force"}}"#
+                ),
+            "{note}"
+        );
+        // Long targets (such as heredocs) are bounded to MAX_DENIED_TARGET_CHARS + ellipsis.
+        let long_cmd = "x".repeat(MAX_DENIED_TARGET_CHARS + 25);
+        let long_stream = format!(
+            "{{\"event\":\"step_update\",\"step_update\":{{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"{long_cmd}\"}}}}}}}}\n\
+             {{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{{\"action\":\"command\"}}]}}}}\n"
+        );
+        assert_eq!(
+            agy_run_denial(&long_stream).as_deref(),
+            Some(format!("denied: command({}…)", "x".repeat(MAX_DENIED_TARGET_CHARS)).as_str())
+        );
+        assert_eq!(
+            agy_run_denial(
+                r#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"read_file"}]}}"#
+            )
+            .as_deref(),
+            Some("denied: read_file")
+        );
+        assert_eq!(
+            agy_run_denial(r#"{"event":"result","result":{"status":"SUCCESS"}}"#),
+            None
+        );
+        assert_eq!(agy_run_denial("not json\n"), None);
+        assert_eq!(agy_run_denial(""), None);
+    }
+
+    #[test]
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
         let prompt = "two\nlines with \"quotes\" and 'these'";
         let stdin = Harness::Agy
-            .one_off("m", None, prompt, None, Session::None)
+            .one_off("m", None, prompt, dir.path(), None, Session::None)
             .stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);
