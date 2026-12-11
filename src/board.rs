@@ -76,6 +76,41 @@ fn remember(scope: &Scope, kept: Option<&Kept>, command: OneOff, notes: &dyn Fn(
     }
 }
 
+/// The kept session a call may continue. Before a call sends it a
+/// changed packet, the record's digest is dropped: once sent, what the
+/// session last saw is unknown until an answer is recorded, whether the
+/// call fails or is stopped, so the next follow-up gets everything (brief
+/// 133). A record that can be neither rewritten nor dropped would keep
+/// the stale digest, so its session is not continued. With `--fresh` it
+/// is not continued anyway, and the selection needs its reviewer's name.
+fn continuable(
+    scope: &Scope,
+    asked: &Reviewing<'_>,
+    current: &str,
+    command: OneOff,
+) -> Option<Kept> {
+    let kept = scope.kept()?;
+    if asked.fresh
+        || kept
+            .digest
+            .as_deref()
+            .is_none_or(|digest| digest == current)
+    {
+        return Some(kept);
+    }
+    let unknown = Kept {
+        digest: None,
+        ..kept
+    };
+    if scope.keep(&unknown).is_ok() || scope.forget().is_ok() {
+        return Some(unknown);
+    }
+    (asked.notes)(format!(
+        "note: {command}: the review session's record cannot be updated, so it is not continued"
+    ));
+    None
+}
+
 pub struct Board {
     /// Absolute: a path the board prints is one an agent can open from
     /// anywhere.
@@ -366,7 +401,9 @@ impl Board {
                 return Err(error);
             }
         };
-        let kept = scope.as_ref().and_then(Scope::kept);
+        let kept = scope
+            .as_ref()
+            .and_then(|scope| continuable(scope, asked, &prompt.resend.digest, command));
         let answer = roster.ask_with(
             command,
             &pick,
@@ -386,8 +423,13 @@ impl Board {
                 None => Sessions::None,
             },
         );
+        // The session is recorded before the spill's cleanup can fail:
+        // its reviewer has seen this packet either way.
         if let Ok(answer) = &answer {
             self.record_review(id, Attribution::Build, answer, command, asked.notes);
+            if let Some(scope) = &scope {
+                remember(scope, answer.kept.as_ref(), command, asked.notes);
+            }
         }
         if !matches!(answer, Err(Error::WriteRefused(_))) {
             let cleanup = prompt.clean_up();
@@ -395,11 +437,7 @@ impl Board {
                 cleanup?;
             }
         }
-        let answer = answer?;
-        if let Some(scope) = &scope {
-            remember(scope, answer.kept.as_ref(), command, asked.notes);
-        }
-        Ok(answer.text)
+        Ok(answer?.text)
     }
 
     /// The fresh read of a draft, which was `board agent --tier deep
@@ -425,7 +463,8 @@ impl Board {
             .map_err(|why| refused(ops::no_brief(id, why)))?;
         let sources = source_records(&project, sources).map_err(refused)?;
         let path = self.root.join(draft.path(&self.project).to_string());
-        let prompt = review::draft_prompt(draft, &path, &sources, note).map_err(refused)?;
+        let (prompt, resend) =
+            review::draft_prompt(draft, &path, &sources, note).map_err(refused)?;
         if asked.preview {
             return Ok(prompt);
         }
@@ -463,11 +502,14 @@ impl Board {
             not_supplier,
         };
         let scope = Scope::new(&self.state, &self.project, id, Stage::Brief, &self.cwd);
-        let kept = scope.kept();
+        let kept = continuable(&scope, asked, &resend.digest, command);
         let answer = roster.ask_with(
             command,
             &pick,
-            Input::Plain(&prompt),
+            Input::Draft {
+                text: &prompt,
+                resend: &resend,
+            },
             &self.cwd,
             asked.path,
             asked.notes,

@@ -7,9 +7,9 @@
 //! would take the board-data lock and push mid-run (SPEC.md, Brief
 //! attribution). One file per project, brief and stage under the state
 //! directory, beside the run output; it names the checkout and, for a
-//! build, the worker run it belongs to. A record of another checkout or
-//! run is not this scope's, so the read is fresh and its answer replaces
-//! the record.
+//! build, the worker run it belongs to, and keeps a digest of what the
+//! reviewer was last sent. A record of another checkout or run is not
+//! this scope's, so the read is fresh and its answer replaces the record.
 //!
 //! Reuse is a preference, never a requirement: a record that is missing,
 //! unreadable or of another scope reads as none, and one that cannot be
@@ -45,6 +45,9 @@ pub(crate) struct Scope {
 pub(crate) struct Kept {
     pub(crate) agent: String,
     pub(crate) session: String,
+    /// What the reviewer was last sent but the note, as a digest
+    /// (`review::Resend`): a follow-up with the same sends the note alone.
+    pub(crate) digest: Option<String>,
 }
 
 pub(crate) fn review_dir(state: &Path, project: &ProjectName) -> PathBuf {
@@ -90,6 +93,7 @@ impl Scope {
         let kept = Kept {
             agent: value("agent")?.to_owned(),
             session: value("session")?.to_owned(),
+            digest: value("digest").map(str::to_owned),
         };
         // The id becomes an argument of the harness: never an option.
         usable(&kept.session).then_some(kept)
@@ -105,6 +109,9 @@ impl Scope {
         );
         if let Some(run) = &self.run {
             text.push_str(&format!("run: {run}\n"));
+        }
+        if let Some(digest) = &kept.digest {
+            text.push_str(&format!("digest: {digest}\n"));
         }
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
@@ -149,6 +156,7 @@ mod tests {
         Kept {
             agent: "codex-deep".to_owned(),
             session: session.to_owned(),
+            digest: Some("d1".to_owned()),
         }
     }
 

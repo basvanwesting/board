@@ -104,12 +104,47 @@ fn draft_definitions_match_the_planner_skill() {
     assert_eq!(format!("- **Prompt:**{definitions}"), DEFINITIONS);
 }
 
+/// What a follow-up in a kept session sends in place of the whole packet
+/// when the reviewer's last turn had the same content (brief 133).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resend {
+    /// Of the packet but its note: for a build the brief's sections sent
+    /// and the pending diff, for a draft read the draft and the Source
+    /// records. Never of a spill's path or token, which differ per call.
+    pub(crate) digest: String,
+    /// The note's part of the packet, its heading included, always sent:
+    /// the builder's or planner's note, or a report under review. Empty
+    /// without one.
+    pub(crate) note: String,
+}
+
+/// A content digest, so a session record knows an unchanged packet
+/// without keeping it. Two keyed passes of std's SipHash (`DefaultHasher`
+/// has fixed keys) give 128 bits without a dependency: a collision would
+/// hide a change from a reviewer, and is out of reach at that width. std
+/// does not promise the algorithm across releases; a new toolchain then
+/// costs one whole packet, never a missed change.
+fn digest(parts: &[&[u8]]) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let pass = |key: u8| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write_u8(key);
+        for part in parts {
+            hasher.write_usize(part.len());
+            hasher.write(part);
+        }
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", pass(0), pass(1))
+}
+
+/// The draft read's packet, and its [`Resend`].
 pub(crate) fn draft_prompt(
     draft: &BriefFile,
     path: &Path,
     sources: &str,
     note: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, Resend), String> {
     // The rubric is for full drafts. Before queue or park records a tier,
     // use standard and let the planner supply a different intended tier.
     let tier = if draft.brief.get(WORKER).is_some() {
@@ -136,14 +171,14 @@ pub(crate) fn draft_prompt(
         path.display(),
         String::from_utf8_lossy(&draft.brief.to_bytes()),
     );
-    if let Some(note) = note {
-        write!(
-            text,
+    let digest = digest(&[text.as_bytes()]);
+    let note = note.map_or_else(String::new, |note| {
+        format!(
             "\n\n## Planner's note\n\nChat Source (verbatim, marked by speaker), worker tier, or earlier findings and resolutions.\n\n{note}"
         )
-        .expect("writing to a String");
-    }
-    Ok(text)
+    });
+    text.push_str(&note);
+    Ok((text, Resend { digest, note }))
 }
 
 // A one-off has a fresh context and a single turn, so an inline patch stays
@@ -295,19 +330,15 @@ impl Checkout {
             )
             .expect("writing to a String");
         }
-        match input {
-            BuildReview::Diff(Some(note)) => {
-                text.push_str(
-                    "\n\nBuilder's note (findings and resolutions, or draft commit message)\n\n",
-                );
-                text.push_str(note);
-            }
-            BuildReview::Report(report) => {
-                text.push_str("\n\n## Draft report\n\n");
-                text.push_str(report);
-            }
-            BuildReview::Diff(None) => (),
-        }
+        let digest = digest(&[text.as_bytes(), &diff]);
+        let note = match input {
+            BuildReview::Diff(Some(note)) => format!(
+                "\n\nBuilder's note (findings and resolutions, or draft commit message)\n\n{note}"
+            ),
+            BuildReview::Report(report) => format!("\n\n## Draft report\n\n{report}"),
+            BuildReview::Diff(None) => String::new(),
+        };
+        text.push_str(&note);
         if !diff.is_empty() {
             text.push_str("\n\nPending diff against HEAD\n\n");
         }
@@ -330,6 +361,7 @@ impl Checkout {
         };
         Ok(Prompt {
             text,
+            resend: Resend { digest, note },
             checkout: self,
             delivery,
         })
@@ -338,6 +370,7 @@ impl Checkout {
 
 pub(crate) struct Prompt<'a> {
     pub(crate) text: String,
+    pub(crate) resend: Resend,
     checkout: &'a Checkout,
     delivery: Delivery,
 }
