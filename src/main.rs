@@ -1251,7 +1251,23 @@ mod docs {
     /// the first alone.
     const PLAN: &str = include_str!("../skill/my-plan.SKILL.md");
     const RUN: &str = include_str!("../skill/my-run.SKILL.md");
+    const PLAN_OPENAI: &str = include_str!("../skill/my-plan.agents.openai.yaml");
+    const RUN_OPENAI: &str = include_str!("../skill/my-run.agents.openai.yaml");
     const README: &str = include_str!("../README.md");
+
+    #[test]
+    fn skills_disable_implicit_invocation() {
+        for (name, skill, openai) in [("my-plan", PLAN, PLAN_OPENAI), ("my-run", RUN, RUN_OPENAI)] {
+            assert!(
+                skill.contains("disable-model-invocation: true"),
+                "{name} skill must disable model invocation"
+            );
+            assert!(
+                openai.contains("allow_implicit_invocation: false"),
+                "{name} openai.yaml must disable implicit invocation"
+            );
+        }
+    }
 
     #[test]
     fn the_readme_roster_example_parses() {
