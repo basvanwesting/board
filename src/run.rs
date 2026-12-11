@@ -22,7 +22,7 @@ use crate::board::Board;
 use crate::brief::{BriefKind, Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
-use crate::harness::{self, Harness, Unavailable, Work};
+use crate::harness::{self, Denial, Harness, Unavailable, Work};
 use crate::id::BriefId;
 use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster, Tier};
@@ -91,11 +91,11 @@ enum Became {
     Blocked,
     /// Neither reported nor blocked: `status` is what the brief is now
     /// (`started` for a stall), `exit` the harness's exit, `denied` the
-    /// actions Agy denied in it.
+    /// calls denied in it.
     Unreported {
         status: Option<Status>,
         exit: String,
-        denied: Option<String>,
+        denied: Option<Denial>,
     },
 }
 
@@ -106,7 +106,7 @@ enum Became {
 /// order: a call that was itself `--continue` adds no second continue,
 /// one that was itself `--restart` (or a `--continue` that had to
 /// restart) no second restart. A continue is skipped when the ended run
-/// named a denied action: the same session would meet the same denial.
+/// named a denial that ends a turn: the same session would meet it again.
 pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String, Exit), Error> {
     let (mut ended, mut steps, mut may_continue, mut may_restart) = match asked {
         Asked::Next => match start(board, setting, None, false)? {
@@ -166,15 +166,17 @@ pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String
         let id = ended.id;
         let how = format!(
             "ended without a report ({}), output {}",
-            detail(exit, denied.as_deref()),
+            detail(exit, denied.as_ref()),
             shown(ended.out.as_deref())
         );
         let note = |next: &str| (setting.notes)(format!("note: run {id}: {how}; {next}"));
         let mut why_not = None;
         if std::mem::take(&mut may_continue) {
             match denied {
-                Some(_) => why_not = Some("a continue would meet the same denial".to_owned()),
-                None => match continuable(board, setting, id) {
+                Some(denial) if denial.ends_turn => {
+                    why_not = Some("a continue would meet the same denial".to_owned())
+                }
+                _ => match continuable(board, setting, id) {
                     Ok(Continuable::Yes {
                         agent,
                         program,
@@ -249,7 +251,7 @@ fn say(ended: &Ended, steps: &[Step]) -> (String, Exit) {
                     ended.id,
                     &format!(
                         "{word}: the run ended without a report ({}); tried {}",
-                        detail(exit, denied.as_deref()),
+                        detail(exit, denied.as_ref()),
                         tried.join(", ")
                     ),
                     out,
@@ -260,9 +262,9 @@ fn say(ended: &Ended, steps: &[Step]) -> (String, Exit) {
     }
 }
 
-fn detail(exit: &str, denied: Option<&str>) -> String {
+fn detail(exit: &str, denied: Option<&Denial>) -> String {
     match denied {
-        Some(denied) => format!("{exit}; {denied}"),
+        Some(denied) => format!("{exit}; {}", denied.line),
         None => exit.to_owned(),
     }
 }
@@ -650,7 +652,7 @@ fn go(
         }
     };
     if let Some(denied) = &denied {
-        (setting.notes)(format!("note: run {id}: {denied}"));
+        (setting.notes)(format!("note: run {id}: {}", denied.line));
     }
     Ok(Ended { id, became, out })
 }

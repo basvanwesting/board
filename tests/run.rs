@@ -510,7 +510,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--permission-mode",
                     "auto",
                     "--output-format",
-                    "json",
+                    "stream-json",
+                    "--verbose",
                     "--session-id",
                 ]),
                 vec![run.clone(), prompt(Harness::Claude)],
@@ -571,7 +572,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--permission-mode",
                     "auto",
                     "--output-format",
-                    "json",
+                    "stream-json",
+                    "--verbose",
                     &format!("\n{line}"),
                 ]),
             ]
@@ -791,7 +793,47 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         );
     }
 
-    // Claude and Codex runs are untouched, even if stdout holds an Agy result line.
+    // A Claude worker's stream-json ends with a result line whose
+    // `permission_denials` name the denied calls (brief 133): the same
+    // status line. Claude's turn goes on after a denied call, so the
+    // denial is no reason to skip the continue.
+    {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", "claude-only claude m low fast x work\n");
+        fake(&bin, "claude");
+        set(
+            &bin,
+            "claude",
+            "first",
+            concat!(
+                r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git push origin main"}}]}}"#,
+                "\n",
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Stopped.","permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"git push origin main","description":"Push"}},{"tool_name":"Read","tool_use_id":"t2","tool_input":{"file_path":"/outside/secret"}}]}"#,
+                "\n",
+            ),
+        );
+        queued(&a, 1, &["--light"], &["--worker", "fast"]);
+        let ran = board_run(&a, &bin, &[]);
+        assert_eq!(ran.code, 1, "{ran:?}");
+        said(
+            &ran.stdout,
+            1,
+            "started: the run ended without a report (exit 0; denied: Bash(git push origin main), \
+             Read(/outside/secret)); tried start, continue, restart",
+        );
+        assert!(
+            ran.stderr.contains("; continuing it once\n")
+                && !ran.stderr.contains("would meet the same denial"),
+            "{ran:?}"
+        );
+    }
+
+    // Codex runs are untouched, even if stdout holds an Agy result line,
+    // and so are Claude's.
     for (harness, tier) in [("claude", "fast"), ("codex", "standard")] {
         let world = World::new();
         let a = world.a();

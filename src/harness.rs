@@ -1248,8 +1248,11 @@ impl Harness {
         let mut args = Vec::new();
         let mut arg = |word: &str| args.push(OsString::from(word));
         match self {
-            // `my-run`'s Worker call (skill/my-run.SKILL.md): auto mode, a
-            // JSON result, the session id ours.
+            // Auto mode and the session id ours. `stream-json` (which
+            // `-p` takes only with `--verbose`) writes each event as it
+            // happens, so the `.out` grows during the run and keeps the
+            // tool history, as the other two harnesses' do; its last line is
+            // the result `run_denial` reads (brief 133).
             Harness::Claude => {
                 arg("-p");
                 if let Work::Continue { run, .. } = work {
@@ -1266,7 +1269,8 @@ impl Harness {
                     "--permission-mode",
                     CLAUDE_WORK_MODE,
                     "--output-format",
-                    "json",
+                    "stream-json",
+                    "--verbose",
                 ] {
                     arg(word);
                 }
@@ -1363,16 +1367,36 @@ impl Harness {
         id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
     }
 
-    /// Any `denied_actions` recorded in a finished worker run's `.out`
-    /// file, formatted on one line with each action's name and its matching
-    /// path or command when present. Only Agy emits `denied_actions`.
-    pub(crate) fn run_denial(self, out: Option<&Path>) -> Option<String> {
-        if self != Harness::Agy {
-            return None;
-        }
-        let bytes = fs::read(out?).ok()?;
-        agy_run_denial(&String::from_utf8_lossy(&bytes))
+    /// The calls a finished worker run was denied, from its `.out` file's
+    /// result line, on one line: each action or tool with its path or
+    /// command when shown. Agy's `denied_actions` and Claude's
+    /// `permission_denials`; Codex records none.
+    pub(crate) fn run_denial(self, out: Option<&Path>) -> Option<Denial> {
+        let read = || fs::read(out?).ok();
+        let line = match self {
+            Harness::Agy => agy_run_denial(&String::from_utf8_lossy(&read()?)),
+            Harness::Claude => {
+                claude_denied_calls(&claude_result(&String::from_utf8_lossy(&read()?))?)
+                    .map(|calls| format!("denied: {calls}"))
+            }
+            Harness::Codex => None,
+        }?;
+        Some(Denial {
+            line,
+            ends_turn: self == Harness::Agy,
+        })
     }
+}
+
+/// The calls a worker run was denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Denial {
+    /// `denied: …`, for the status line or a note.
+    pub(crate) line: String,
+    /// Agy's denial ends its turn, so a continue of that session would
+    /// meet the same denial. Claude's turn goes on after a denied call
+    /// (auto mode), so the denial is no reason the run stalled (brief 133).
+    pub(crate) ends_turn: bool,
 }
 
 /// Runs `program` with `args` in `cwd` to its end, its stdin empty, its
