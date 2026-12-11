@@ -147,8 +147,8 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 
 - **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft requires a planner name from the roster, with any role. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
 - **Worker** (`work`) is the unattended shell runner started by `board run`. It edits, tests and commits in the checkout, calls a reviewer, and reports or blocks on the board.
-- **Reviewer** (`review`) reads the Task, amendments, supplied diff and checkout, then reports findings.
-- **Reader** (`agent`) answers a one-off prompt, consulting the checkout as needed. Planners use readers for fresh reads and exploration.
+- **Reviewer** (`review`) judges the supplied diff against the Task and amendments. It can consult other files, including run logs and board files, before reporting findings.
+- **Reader** (`agent`) answers a one-off prompt and can consult files outside the checkout. Planners use readers for fresh reads and exploration.
 
 | Backend | Planner | Worker | Reviewer | Reader |
 |---|---|---|---|---|
@@ -158,7 +158,11 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 
 This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker), with 2026-12-10 updates for Codex build review and Antigravity planner waits, and 2026-12-11 trials of Codex 0.175.0 worker writable roots (with Claude Code 2.1.340 and Antigravity 1.5.27 as nested brief readers) and Antigravity 1.5.27 Git directory reads and worker denial reporting. The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
-For one-offs, Claude disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity selects its own headless mode, gets a read-only instruction and receives a session rule for reading the checkout's Git directory (including the common Git directory in a linked worktree) and, when needed, the supplied patch. For unattended workers, Claude uses Auto and Codex uses workspace write access, network access, writable roots for the board-data clone, its `.git`, existing harness state directories and `<state>/board`, and automatic approval review for commands outside those roots (such as commits in the checkout). Antigravity selects Auto after login. On start and continue, Board adds its board-data clone to the workspace and allows `command(board)` and reading the checkout's Git directory.
+One-offs can read files wherever the launching user can read them. The owner’s reason is to “trust inside and review afterwards (by another agent)”. Brief 123 verified reads in a clone, a linked worktree and directories outside both with Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27.
+
+Claude adds `/` for file reads and disables editing tools, user and project settings, and MCP servers. Its Git reads are `git diff`, `git log`, `git show` and `git status`, with output-file options denied, so it cannot run tests. Codex launches read-only. Antigravity receives a recursive `read_file(/)` session rule and a read-only instruction. Its headless Auto mode can still approve workspace edits.
+
+For unattended workers, Claude uses Auto and Codex uses workspace write access, network access, writable roots for the board-data clone, its `.git`, existing harness state directories and `<state>/board`, and automatic approval review for commands outside those roots (such as commits in the checkout). Antigravity selects Auto after login. On start and continue, Board adds its board-data clone to the workspace and allows `command(board)` and reading the checkout's Git directory.
 
 On 1.5.27, three workers stopped at their first read when the sandbox hid the board clone. With the clone added, all three edited, passed the test, looked up a public HTTPS ref, obtained a cross-supplier review, committed and reported to the bare board. A continuation denied a direct push, and Auto approved a separate unsandboxed HTTPS lookup. Brief 112 also observed a file-tool write outside the checkout. In brief 82 a shell-wrapped push reached the remote under broad allow rules. Brief 83 tested the direct denial with permission prompts skipped. Wrapped pushes under the current flags remain unmeasured and subject to Auto command review. [Worker trials](SPEC.md#commands)
 
@@ -202,7 +206,7 @@ Before launching a candidate for a one-off read, review or worker run, Board che
 
 Run `board review <id>` from the project's checkout. Board supplies read-only instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
 
-Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). Claude gets read access to that directory, which holds only the patch. A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
+Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
 
 ### The worker run
 

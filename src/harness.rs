@@ -103,8 +103,6 @@ impl Harness {
         model: &str,
         effort: Option<&str>,
         prompt: &str,
-        cwd: &Path,
-        diff_file: Option<&Path>,
         session: Session<'_>,
     ) -> Call {
         let mut args: Vec<String> = Vec::new();
@@ -150,15 +148,10 @@ impl Harness {
                 for word in ["--disallowedTools", "Bash(*--output*)"] {
                     arg(word);
                 }
-                if let Some(path) = diff_file {
-                    // Brief 120, Claude 2.1.340: Read needed this grant in
-                    // both checkouts. The adjacent record and an unrelated
-                    // file were still denied. --add-dir skips CLAUDE.md by
-                    // default, --restricted ignores local settings, and the
-                    // added directory contains only the patch.
-                    arg("--add-dir");
-                    arg(&path.parent().expect("patch directory").to_string_lossy());
-                }
+                // Reviewers can consult run logs and linked Git directories.
+                // Give Read, Glob and Grep the same reach on every turn.
+                arg("--add-dir");
+                arg("/");
                 match session {
                     Session::None => arg("--no-session-persistence"),
                     Session::Start { picked } => {
@@ -220,13 +213,8 @@ impl Harness {
             // Let agy select the headless mode after login. In 1.5.25,
             // explicit --mode auto checks eligibility too early. The
             // read-only prompt reduces unintended parallel writes.
-            // Brief 122 (replacing brief 102's `.git/HEAD` rule): Agy
-            // 1.5.27 auto-denies headless `read_file` inside `.git` unless
-            // allowed; `read_file(<git dir>)` opens the checkout's Git
-            // directory recursively (including the common Git directory of
-            // a linked worktree) without opening its parent, while file
-            // writes to `.git` remain denied. A large review permits the
-            // exact spill path as well (brief 120).
+            // A directory read_file rule is recursive in 1.5.27. Adding
+            // a workspace root would also extend workspace edit permissions.
             // Keep the caller's prompt intact. The stream-json input
             // line needs stream-json output.
             Harness::Agy => {
@@ -250,11 +238,7 @@ impl Harness {
                     arg(id);
                 }
                 arg("--settings");
-                let mut allow = agy_git_read_rules(cwd);
-                if let Some(path) = diff_file {
-                    allow.push(format!("read_file({})", path.display()));
-                }
-                arg(&json!({"permissions": {"allow": allow}}).to_string());
+                arg(r#"{"permissions":{"allow":["read_file(/)"]}}"#);
             }
         }
         let stdin = match self {
@@ -305,14 +289,7 @@ impl Harness {
     /// Runs the one-off with `program` in `cwd`.
     pub(crate) fn ask(self, program: &Path, cwd: &Path, ask: &Ask<'_>) -> Result<Answer, Failed> {
         let session = ask.session;
-        let call = self.one_off(
-            ask.model,
-            ask.effort,
-            ask.prompt,
-            cwd,
-            ask.diff_file,
-            session,
-        );
+        let call = self.one_off(ask.model, ask.effort, ask.prompt, session);
         #[expect(
             clippy::disallowed_methods,
             reason = "a harness, never git: see the module"
@@ -351,8 +328,6 @@ pub(crate) struct Ask<'a> {
     /// `None`: the harness's default.
     pub(crate) effort: Option<&'a str>,
     pub(crate) prompt: &'a str,
-    /// A spilled review's patch, which the harness has to be let read.
-    pub(crate) diff_file: Option<&'a Path>,
     pub(crate) session: Session<'a>,
 }
 
@@ -516,14 +491,13 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-/// `read_file(<git dir>)` rules for the Git directories `cwd` reads from.
+/// `read_file(<git dir>)` rules for an Agy worker's Git directories.
 ///
 /// On Agy 1.5.27 (brief 122), `read_file(<dir>/**)` still auto-denied
 /// `.git/info/exclude` in a clone, whereas the bare directory path
 /// `read_file(<dir>)` grants recursive read access (`info/exclude`,
 /// `config`, `HEAD`, `worktrees/<name>/HEAD`, refs) without opening `<dir>`'s
-/// parent or granting `write_file`. Outside a Git repository (`board agent`
-/// needs no project), no rule is added.
+/// parent or granting `write_file`.
 fn agy_git_read_rules(cwd: &Path) -> Vec<String> {
     match crate::git::Git::at(cwd).git_dirs() {
         Ok(dirs) => dirs
@@ -1220,10 +1194,7 @@ mod tests {
     use super::*;
 
     fn args(harness: Harness, effort: Option<&str>) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
-        harness
-            .one_off("m1", effort, "p", dir.path(), None, Session::None)
-            .args
+        harness.one_off("m1", effort, "p", Session::None).args
     }
 
     #[test]
@@ -1495,63 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn agy_one_off_allows_reading_the_git_directory_and_spilled_patch() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
-        let clone = root.join("clone");
-        let worktree = root.join("worktree");
-        let outside = root.join("outside");
-        let plain = outside.join("plain");
-        fs::create_dir_all(&plain).unwrap();
-        // Stops git discovery at `outside` even if `TMPDIR` sits inside a checkout.
-        fs::write(outside.join(".git"), "not a gitfile\n").unwrap();
-        crate::git::Git::init_clone_and_worktree(&clone, &worktree);
-        let git_dir = clone.join(".git");
-        let patch = root.join("state/board/reviews/proj/patch-1/patch.diff");
-        let without_patch = format!(
-            r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
-            git_dir.display()
-        );
-        let with_patch = format!(
-            r#"{{"permissions":{{"allow":["read_file({})","read_file({})"]}}}}"#,
-            git_dir.display(),
-            patch.display()
-        );
-        fn expected(settings: &str) -> [&str; 8] {
-            [
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                "m",
-                "--settings",
-                settings,
-            ]
-        }
-        for cwd in [&clone, &worktree] {
-            assert_eq!(
-                Harness::Agy
-                    .one_off("m", None, "review", cwd, None, Session::None)
-                    .args,
-                expected(&without_patch),
-            );
-            assert_eq!(
-                Harness::Agy
-                    .one_off("m", None, "review", cwd, Some(&patch), Session::None)
-                    .args,
-                expected(&with_patch),
-            );
-        }
-        assert_eq!(
-            Harness::Agy
-                .one_off("m", None, "review", &plain, None, Session::None)
-                .args,
-            expected(r#"{"permissions":{"allow":[]}}"#),
-        );
-    }
-
-    #[test]
     fn agy_run_denial_pairs_actions_with_latest_active_calls_on_one_line() {
         let stream = concat!(
             r#"{"event":"init","conversation_id":"c-1"}"#,
@@ -1611,11 +1525,8 @@ mod tests {
 
     #[test]
     fn agy_s_prompt_is_one_json_line_whatever_it_holds() {
-        let dir = tempfile::tempdir().unwrap();
         let prompt = "two\nlines with \"quotes\" and 'these'";
-        let stdin = Harness::Agy
-            .one_off("m", None, prompt, dir.path(), None, Session::None)
-            .stdin;
+        let stdin = Harness::Agy.one_off("m", None, prompt, Session::None).stdin;
         let text = String::from_utf8(stdin).unwrap();
         assert_eq!(text.matches('\n').count(), 1);
         let line: Value = serde_json::from_str(&text).unwrap();

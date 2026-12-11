@@ -15,7 +15,8 @@ use crate::run::run_id;
 const INSTRUCTIONS: &str = concat!(
     "Judge the diff against the Task and any Amendments. ",
     "Edit nothing and run nothing that writes. ",
-    "Read only inside this checkout and, when supplied, the diff file named below. ",
+    "Read what helps you judge this change. Run logs are under $XDG_STATE_HOME/board/runs/ ",
+    "(default ~/.local/state/board/runs/) and board files under $BOARD_ROOT (default ~/Work/board-data). ",
     "Report concrete failures or costs, no taste. ",
     "If the builder's note is a draft commit message, check each claim against the diff.\n\n"
 );
@@ -171,14 +172,6 @@ enum Delivery {
 }
 
 impl Prompt<'_> {
-    pub(crate) fn diff_file(&self) -> Option<&Path> {
-        match &self.delivery {
-            Delivery::Pending { path, .. } => Some(path),
-            Delivery::Spilled(spill) => Some(&spill.path),
-            Delivery::Inline | Delivery::Cleared => None,
-        }
-    }
-
     pub(crate) fn prepare(&mut self) -> Result<(), Error> {
         // Defer writes until a reviewer can launch in the current sandbox.
         if let Delivery::Pending { path, diff } =
@@ -224,8 +217,7 @@ impl Spill {
     fn write(path: PathBuf, project_lock: File, diff: &[u8]) -> Result<Self, Error> {
         let token = run_id()?;
         let dir = path.parent().expect("patch directory");
-        // Claude grants access to a directory. Create it exclusively so
-        // settings, instructions and other reviews can never accompany the patch.
+        // Each live review locks its own directory until it finishes.
         fs::DirBuilder::new()
             .mode(0o700)
             .create(dir)

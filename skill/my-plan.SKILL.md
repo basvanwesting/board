@@ -126,7 +126,7 @@ Before queueing or parking any non-light brief, a deep model checks the draft ag
 
 ## Delegating
 
-Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). One-offs keep no session and read only cwd; a draft's fresh read goes through Fresh read above. Pass context on stdin. Write access depends on harness (SPEC.md).
+Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). These one-offs keep no session and can read files across the filesystem, including run logs and board files. For a draft, use Fresh read above. Pass context on stdin. Write access depends on harness (SPEC.md).
 
 ## Talking to the user
 

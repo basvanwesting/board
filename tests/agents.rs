@@ -337,6 +337,8 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 [
                     "--disallowedTools",
                     "Bash(*--output*)",
+                    "--add-dir",
+                    "/",
                     "--no-session-persistence",
                     "--output-format",
                     "text",
@@ -378,10 +380,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 "--effort".to_owned(),
                 "low".to_owned(),
                 "--settings".to_owned(),
-                format!(
-                    r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
-                    a.proj().join(".git").display()
-                ),
+                r#"{"permissions":{"allow":["read_file(/)"]}}"#.to_owned(),
             ],
             concat!(
                 r#"{"event":"user","message":{"content":"This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.\n\nReview the diff below.\n\nIt's a \"small\" change:\n  `x` -> 'y'\n","role":"user"}}"#,
@@ -391,7 +390,8 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
         ),
     ];
     for (name, command, expected_args, expected_stdin) in cases {
-        let ran = ask(&a, &bin, &[name]);
+        // A named one-off also works outside a Git checkout.
+        let ran = board(&a, &bin, &a.home(), &["agent", name], PROMPT);
         assert_eq!(
             (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
             (
@@ -405,7 +405,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
         assert_eq!(stdin(&bin, command), expected_stdin, "{name}");
         assert_eq!(
             fs::read_to_string(bin.join(format!("{command}.cwd"))).unwrap(),
-            format!("{}\n", a.proj().display()),
+            format!("{}\n", a.home().display()),
             "{name}"
         );
     }
@@ -618,7 +618,7 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
     let ordered = [
         "Judge the diff against the Task and any Amendments.",
         "Edit nothing and run nothing that writes.",
-        "Read only inside this checkout",
+        "Read what helps you judge this change",
         "Report concrete failures or costs, no taste.",
         "check each claim against the diff.",
         "## Task\n  task marker  \n",
@@ -795,18 +795,17 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
 
         // The clone's reviewer runs a second review before reading its own
         // token. The linked reviewer inherits a known permissive umask.
-        // Both must still have only their own private patch in the grant.
+        // Both must still find their own token in a private patch file.
         executable(
             &bin.join("claude"),
             &format!(
                 r#"#!/bin/sh
 set -eu
-while [ "$1" != --add-dir ]; do shift; done
-grant=$2
-[ "${{grant%/*}}" = {reviews} ]
-/bin/grep -Fq "Read the entire diff file at $grant/patch.diff"
-set -- "$grant"/*
-[ "$#" -eq 1 ] && [ "$1" = "$grant/patch.diff" ] || exit 91
+patch=$(/bin/sed -n 's/^Read the entire diff file at \(.*\) before judging\..*/\1/p')
+dir=${{patch%/*}}
+[ "${{dir%/*}}" = {reviews} ]
+set -- "$dir"/*
+[ "$#" -eq 1 ] && [ "$1" = "$patch" ] || exit 91
 [ -n "$(/usr/bin/find "$1" -perm 0600 -type f)" ] || exit 92
 if [ "$PWD" = {clone} ]; then
     (cd {linked} && umask 000 && {board} review 1 >/dev/null)
@@ -855,9 +854,6 @@ printf 'Looks right.\n'
         assert!(stderr.contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]"));
         assert!(stderr.contains("agy-fast failed: did not read the diff file"));
         assert!(empty());
-        let prompt = stdin(&bin, "agy");
-        let (_, after) = prompt.split_once("Read the entire diff file at ").unwrap();
-        let (spill, _) = after.split_once(" before judging.").unwrap();
         assert_eq!(
             args(&bin, "agy"),
             Some(vec![
@@ -868,10 +864,7 @@ printf 'Looks right.\n'
                 "--model".to_owned(),
                 "m".to_owned(),
                 "--settings".to_owned(),
-                format!(
-                    r#"{{"permissions":{{"allow":["read_file({})","read_file({spill})"]}}}}"#,
-                    clone.join(".git").display()
-                ),
+                r#"{"permissions":{"allow":["read_file(/)"]}}"#.to_owned(),
             ])
         );
         a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");

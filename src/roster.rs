@@ -507,7 +507,6 @@ impl Roster {
                         model: &agent.model,
                         effort: agent.effort.as_deref(),
                         prompt: &text,
-                        diff_file: input.diff_file(),
                         session,
                     },
                 )
@@ -605,13 +604,6 @@ impl Input<'_, '_> {
         match self {
             Self::Plain(text) => text,
             Self::Review(prompt) => &prompt.text,
-        }
-    }
-
-    fn diff_file(&self) -> Option<&Path> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Review(prompt) => prompt.diff_file(),
         }
     }
 
