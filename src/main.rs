@@ -1685,6 +1685,11 @@ mod docs {
             for restart in [false, true] {
                 for harness in Harness::ALL {
                     let prompt = worker_prompt(BriefId::new(128), kind, restart, harness);
+                    assert!(!prompt.contains("If the sandbox refuses a command"));
+                    assert_eq!(
+                        prompt.contains("BypassSandbox: true"),
+                        harness == Harness::Agy
+                    );
                     let wrong = failing(&prompt);
                     assert!(
                         wrong.is_empty(),

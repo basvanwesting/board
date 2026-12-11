@@ -279,21 +279,6 @@ impl Git {
         self.path(&["rev-parse", "--absolute-git-dir"])
     }
 
-    /// The Git directories a checkout at `self.dir` reads from: its common
-    /// Git directory (`config`, `info/exclude`, refs, objects), and its own
-    /// Git directory (`HEAD`, index) when not already beneath the common one.
-    pub(crate) fn git_dirs(&self) -> Result<Vec<PathBuf>, Failure> {
-        let shared = self.path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let own = self.git_dir()?;
-        if own.starts_with(&shared) {
-            Ok(vec![shared])
-        } else if shared.starts_with(&own) {
-            Ok(vec![own])
-        } else {
-            Ok(vec![shared, own])
-        }
-    }
-
     /// Run at the checkout root. Diff untracked files individually so even
     /// a prompt preview can include them without creating a temporary index.
     pub(crate) fn pending_diff(&self) -> Result<Vec<u8>, Failure> {
@@ -884,28 +869,6 @@ impl Git {
     #[cfg(test)]
     fn local_env_vars(&self) -> Result<Vec<u8>, Failure> {
         self.run(&["rev-parse", "--local-env-vars"])
-    }
-
-    #[cfg(test)]
-    pub(crate) fn init_clone_and_worktree(clone: &Path, worktree: &Path) {
-        std::fs::create_dir_all(clone).unwrap();
-        let git = Git::at(clone);
-        git.run(&["init", "-q", "-b", "main"]).unwrap();
-        git.run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ])
-        .unwrap();
-        let wt = worktree.to_str().expect("utf-8 test path");
-        git.run(&["worktree", "add", "-q", "-b", "linked", wt])
-            .unwrap();
     }
 }
 
