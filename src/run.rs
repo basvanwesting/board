@@ -294,9 +294,13 @@ fn go(
         if let Some(run) = known {
             (setting.notes)(format!("run {id}: {run}"));
         }
-        let args = agent
-            .harness
-            .work(&agent.model, agent.effort.as_deref(), work, board.root());
+        let args = agent.harness.work(
+            &agent.model,
+            agent.effort.as_deref(),
+            work,
+            board.root(),
+            setting.state,
+        );
         harness::work(program, &args, board.cwd(), stdout, stderr, &|line| {
             if known.is_some() {
                 return;

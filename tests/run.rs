@@ -462,6 +462,12 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         );
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
         let agy_settings = r#"{"permissions":{"allow":["command(board)"]}}"#;
+        let codex_roots = format!(
+            "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\"]",
+            a.data().display(),
+            a.data().join(".git").display(),
+            a.home().join(".local/state/board").display(),
+        );
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -485,6 +491,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--approve-for-me",
                     "-c",
                     "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &codex_roots,
                     "-m",
                     "gpt-6-luna",
                     "-c",
@@ -543,6 +551,8 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--approve-for-me",
                     "-c",
                     "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &codex_roots,
                     "resume",
                     "-m",
                     "gpt-6-luna",

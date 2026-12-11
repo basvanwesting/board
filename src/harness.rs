@@ -62,6 +62,14 @@ impl Harness {
     }
 
     fn state_dir(self) -> PathBuf {
+        self.state_dir_with(|name| env::var_os(name), env::home_dir().as_deref())
+    }
+
+    fn state_dir_with(
+        self,
+        var: impl Fn(&str) -> Option<OsString>,
+        home: Option<&Path>,
+    ) -> PathBuf {
         // Codex 0.174.0 documents CODEX_HOME, Claude Code 2.1.337
         // documents CLAUDE_CONFIG_DIR. Agy 1.5.25 uses HOME for its
         // documented app-data directory, including the agentapi helper
@@ -72,10 +80,10 @@ impl Harness {
             Self::Agy => (None, ".gemini/antigravity-cli"),
         };
         override_var
-            .and_then(env::var_os)
+            .and_then(var)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(default))
+            .unwrap_or_else(|| home.unwrap_or_else(|| Path::new("")).join(default))
     }
 
     /// The one-off: `prompt` answered on `model`, at `effort`
@@ -405,6 +413,90 @@ pub enum Work<'a> {
     },
 }
 
+/// Inputs [`Harness::work_with`] reads to build harness worker arguments.
+struct WorkEnv<'a> {
+    board_root: &'a Path,
+    state: &'a Path,
+    /// Base for relative paths; `None` uses the process's current directory.
+    cwd: Option<&'a Path>,
+    home: Option<&'a Path>,
+    var: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+/// The `-c` override for Codex's `sandbox_workspace_write.writable_roots`:
+/// the board-data clone, its `.git`, every harness's state directory (in
+/// [`Harness::ALL`] order), and `<state>/board` for review session records.
+///
+/// Each root is canonicalized and checked to be an existing UTF-8 directory
+/// (TOML strings are UTF-8, so non-UTF-8 paths are omitted). Passing
+/// `-c sandbox_workspace_write.writable_roots=[…]` replaces any
+/// `writable_roots` set in `~/.codex/config.toml` for the invocation.
+/// On Codex 0.175.0 (brief 119), bubblewrap fails on an absent root under
+/// a writable parent such as `/tmp` (`No such file or directory`), panics
+/// on a non-directory, and aborts if a writable root crosses a symlink
+/// inside a writable parent, while an absent root under a read-only parent
+/// still refuses `mkdir`. Omitting absent or non-UTF-8 roots leaves them
+/// to automatic approval rather than widening to a parent such as `$HOME`.
+fn codex_writable_roots(env: &WorkEnv<'_>) -> String {
+    let mut candidates = Vec::with_capacity(2 + Harness::ALL.len() + 1);
+    candidates.push(env.board_root.to_path_buf());
+    candidates.push(env.board_root.join(".git"));
+    for harness in Harness::ALL {
+        candidates.push(harness.state_dir_with(env.var, env.home));
+    }
+    candidates.push(env.state.join("board"));
+
+    let mut formatted = String::from("sandbox_workspace_write.writable_roots=[");
+    let mut first = true;
+    for candidate in candidates {
+        let path = match env.cwd {
+            Some(base) if candidate.is_relative() => base.join(candidate),
+            _ => candidate,
+        };
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.is_dir() {
+            continue;
+        }
+        let Some(text) = canonical.to_str() else {
+            continue;
+        };
+        if !first {
+            formatted.push(',');
+        }
+        first = false;
+        formatted.push_str(&toml_string(text));
+    }
+    formatted.push(']');
+    formatted
+}
+
+/// Formats `value` as a TOML basic string (`"…"`).
+fn toml_string(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x00'..='\x1f' | '\x7f' => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// A leading hyphen is content, but harness CLIs can parse it as an option.
 /// A newline makes it positional without changing ordinary continuation text.
 fn continue_line(line: &str) -> String {
@@ -438,6 +530,25 @@ impl Harness {
         effort: Option<&str>,
         work: Work<'_>,
         board_root: &Path,
+        state: &Path,
+    ) -> Vec<OsString> {
+        let home = env::home_dir();
+        let env = WorkEnv {
+            board_root,
+            state,
+            cwd: None,
+            home: home.as_deref(),
+            var: &|name| env::var_os(name),
+        };
+        self.work_with(model, effort, work, &env)
+    }
+
+    fn work_with(
+        self,
+        model: &str,
+        effort: Option<&str>,
+        work: Work<'_>,
+        env: &WorkEnv<'_>,
     ) -> Vec<OsString> {
         let mut args = Vec::new();
         let mut arg = |word: &str| args.push(OsString::from(word));
@@ -474,16 +585,23 @@ impl Harness {
             }
             // Brief 78: `--approve-for-me` selects workspace-write
             // and reviews requests to write protected Git metadata.
-            // The trial needed approval for the board-data lock even
-            // with `--add-dir`, so the report uses that approval path.
+            // `--add-dir` failed on `board-data/.git` (Codex keeps
+            // `.git` read-only inside a writable root); naming `.git`
+            // directly in `sandbox_workspace_write.writable_roots`,
+            // beside the board-data clone, each harness's state dir
+            // and `<state>/board`, opens them inside the sandbox.
             // HTTPS Git and nested reviewers need network access.
-            // `--approve-for-me` is an exec option, before `resume`.
+            // `--approve-for-me` and `-c` overrides are exec options,
+            // before `resume`.
             Harness::Codex => {
+                let roots = codex_writable_roots(env);
                 for word in [
                     "exec",
                     "--approve-for-me",
                     "-c",
                     "sandbox_workspace_write.network_access=true",
+                    "-c",
+                    &roots,
                 ] {
                     arg(word);
                 }
@@ -529,7 +647,7 @@ impl Harness {
                     arg(effort);
                 }
                 arg("--add-dir");
-                args.push(board_root.into());
+                args.push(env.board_root.into());
                 // Push policy is the owner's todo, not a harness permission boundary.
                 args.extend(
                     [
@@ -987,11 +1105,45 @@ mod tests {
 
     #[test]
     fn codex_uses_the_same_automatic_approval_settings_on_start_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_data = root.join("board-data");
+        let board_git = board_data.join(".git");
+        let home = root.join("home");
+        let claude = home.join(".claude");
+        let codex = root.join("rel-codex");
+        let agy = home.join(".gemini/antigravity-cli");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        for path in [&board_git, &claude, &codex, &agy, &board_state] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let var = |name: &str| match name {
+            "CODEX_HOME" => Some(OsString::from("rel-codex")),
+            _ => None,
+        };
+        let env = WorkEnv {
+            board_root: Path::new("board-data"),
+            state: &state,
+            cwd: Some(&root),
+            home: Some(&home),
+            var: &var,
+        };
+        let expected_roots = format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            [&board_data, &board_git, &claude, &codex, &agy, &board_state]
+                .into_iter()
+                .map(|path| toml_string(path.to_str().unwrap()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let prefix = [
             "exec",
             "--approve-for-me",
             "-c",
             "sandbox_workspace_write.network_access=true",
+            "-c",
+            &expected_roots,
         ];
         let start = Work::Start {
             prompt: "build",
@@ -1002,16 +1154,67 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Codex.work("m", None, start, Path::new("board-data")),
+            Harness::Codex.work_with("m", None, start, &env),
             [&prefix[..], &["-m", "m", "--json", "build"]].concat(),
         );
         assert_eq!(
-            Harness::Codex.work("m", None, resume, Path::new("board-data")),
+            Harness::Codex.work_with("m", None, resume, &env),
             [
                 &prefix[..],
                 &["resume", "-m", "m", "--json", "run-id", "continue"],
             ]
             .concat(),
+        );
+    }
+
+    #[test]
+    fn codex_writable_roots_escapes_toml_and_omits_absent_and_non_dir_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let board_data = root.join(r#"board "q" \b"#);
+        let board_git = board_data.join(".git");
+        let home = root.join("home");
+        let claude_real = root.join("custom-claude");
+        let claude_link = root.join("claude-link");
+        let state = root.join("state");
+        let board_state = state.join("board");
+        for path in [&board_git, &home, &claude_real, &board_state] {
+            fs::create_dir_all(path).unwrap();
+        }
+        std::os::unix::fs::symlink(&claude_real, &claude_link).unwrap();
+        // Absent `.gemini/antigravity-cli` (must not fall back to `home`) and
+        // non-directory `CODEX_HOME` (bwrap panics on a file).
+        let codex_file = root.join("codex-file");
+        fs::write(&codex_file, "").unwrap();
+        let var = |name: &str| match name {
+            "CLAUDE_CONFIG_DIR" => Some(claude_link.as_os_str().to_owned()),
+            "CODEX_HOME" => Some(codex_file.as_os_str().to_owned()),
+            _ => None,
+        };
+        let env = WorkEnv {
+            board_root: &board_data,
+            state: &state,
+            cwd: Some(&root),
+            home: Some(&home),
+            var: &var,
+        };
+        let roots = codex_writable_roots(&env);
+        let expected = format!(
+            "sandbox_workspace_write.writable_roots=[\"{0}/board \\\"q\\\" \\\\b\",\"{0}/board \\\"q\\\" \\\\b/.git\",{1},{2}]",
+            root.display(),
+            toml_string(claude_real.to_str().unwrap()),
+            toml_string(board_state.to_str().unwrap()),
+        );
+        assert_eq!(roots, expected);
+        assert!(!roots.contains(&format!("\"{}\"", home.display())));
+        assert!(!roots.contains("codex-file"));
+    }
+
+    #[test]
+    fn toml_string_escapes_quotes_backslashes_and_control_characters() {
+        assert_eq!(
+            toml_string("a\"b\\c\t\n\r\u{08}\u{0c}\x00\x7f"),
+            r#""a\"b\\c\t\n\r\b\f\u0000\u007f""#,
         );
     }
 
@@ -1038,11 +1241,23 @@ mod tests {
             line: "continue",
         };
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), start, Path::new("board-data")),
+            Harness::Agy.work(
+                "m",
+                Some("low"),
+                start,
+                Path::new("board-data"),
+                Path::new("state"),
+            ),
             [&["-p", "build"][..], &suffix].concat(),
         );
         assert_eq!(
-            Harness::Agy.work("m", Some("low"), resume, Path::new("board-data")),
+            Harness::Agy.work(
+                "m",
+                Some("low"),
+                resume,
+                Path::new("board-data"),
+                Path::new("state"),
+            ),
             [&["-p", "continue", "--conversation", "run-id"][..], &suffix].concat(),
         );
     }
