@@ -374,9 +374,10 @@ fn a_body_command_that_says_nothing_or_names_no_item_is_refused() {
             "board: add backlog: no text on stdin, which is where it is read from\n",
         ),
         (
-            &["amend", "1", "--replace"][..],
+            &["amend", "t1", "--replace"][..],
             &b"x"[..],
-            "board: amend 1: --replace is for a chore's or backlog item's body; a brief's amendments are a record of what was decided when\n",
+            "board: amend t1: --replace is for a chore's or backlog item's body or a draft or \
+             parked brief; a talk's turns are a record of what was said when\n",
         ),
     ] {
         assert_eq!(
@@ -401,10 +402,10 @@ fn a_command_refused_before_it_reads_stdin_is_judged_by_its_output() {
     let a = world.a();
     let input = vec![b'x'; 1 << 20];
     assert_eq!(
-        a.board_with_input(&["amend", "1", "--replace"], &input)
+        a.board_with_input(&["amend", "t1", "--replace"], &input)
             .failed(2),
-        "board: amend 1: --replace is for a chore's or backlog item's body; a brief's \
-         amendments are a record of what was decided when\n"
+        "board: amend t1: --replace is for a chore's or backlog item's body or a draft or \
+         parked brief; a talk's turns are a record of what was said when\n"
     );
 }
 
@@ -612,6 +613,7 @@ fn what_is_no_command_line_for_a_write_is_a_usage_error() {
     for args in [
         &["done", "b41"][..],
         &["drop", "c12"],
+        &["drop", "b1", "t3"],
         &["done"],
         &["add", "chore", "text", "--group", " "],
         &["add", "backlog", "text", "--group", ""],
@@ -1737,5 +1739,145 @@ fn a_clone_the_board_cannot_write_to_is_a_setup_failure() {
     assert_eq!(
         b.board(&["add", "backlog", "x"]).failed(4),
         not_ready(&b, "it has no .git directory")
+    );
+}
+
+// ---- a clone this shell may not write ----
+
+/// Directories made read-only for a test, made writable again when it
+/// ends, a failed one too, so the temp dir can be removed.
+struct ReadOnly(Vec<std::path::PathBuf>);
+
+impl ReadOnly {
+    /// Read-only, and proved so: a file cannot be made in any of them (a
+    /// root user would pass every check here vacuously).
+    fn new(dirs: &[std::path::PathBuf]) -> ReadOnly {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let guard = ReadOnly(dirs.to_vec());
+        for dir in dirs {
+            assert!(
+                fs::File::create_new(dir.join("probe")).is_err(),
+                "{} is still writable",
+                dir.display()
+            );
+        }
+        guard
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in &self.0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// What a write refused by the clone's file system says: exit 5, the
+/// path, and the retry outside the sandbox.
+#[track_caller]
+fn refused_write(said: &str, path: &std::path::Path) {
+    assert!(
+        said.starts_with(&format!("board: cannot write {}: ", path.display())),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            "; this shell may not write the board-data clone; if sandboxed, request approval \
+             and run the same command again outside the sandbox\n"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_clone_whose_lock_cannot_be_made_refuses_with_exit_5() {
+    let world = World::new();
+    let a = world.a();
+    let lock = a.data().join(".git/board.lock");
+    let _ = fs::remove_file(&lock);
+    let before = world.remote_main();
+    let git = a.data().join(".git");
+    let _read_only = ReadOnly::new(std::slice::from_ref(&git));
+    refused_write(&a.board(&["add", "backlog", "x"]).failed(5), &lock);
+    assert_eq!(world.remote_main(), before);
+}
+
+/// Once the lock is there, the refusal comes later: from git in the Git
+/// directory, or from the files the write brings up to date.
+#[test]
+fn a_clone_whose_git_directory_or_files_refuse_a_write_refuses_with_exit_5() {
+    let world = World::new();
+    let a = world.a();
+    a.board(&["add", "backlog", "x"]).ok();
+    assert!(a.data().join(".git/board.lock").exists());
+    let before = world.remote_main();
+    let git = a.data().join(".git");
+    {
+        let _read_only = ReadOnly::new(std::slice::from_ref(&git));
+        refused_write(&a.board(&["add", "backlog", "y"]).failed(5), &git);
+    }
+    assert_eq!(world.remote_main(), before);
+    {
+        // A fetch that cannot write its ref is no unreached remote (exit
+        // 3): with something to fetch, `sync` says what refused it.
+        world.b().board(&["add", "backlog", "from b"]).ok();
+        let dirs = [git.clone(), git.join("refs/remotes/origin")];
+        let _read_only = ReadOnly::new(&dirs);
+        refused_write(&a.board(&["sync"]).failed(5), &git);
+    }
+    {
+        let objects = git.join("objects");
+        let _read_only = ReadOnly::new(std::slice::from_ref(&objects));
+        refused_write(&a.board(&["add", "backlog", "y"]).failed(5), &objects);
+    }
+    {
+        let files = [
+            a.data(),
+            a.data().join("proj"),
+            a.data().join("proj/backlog"),
+        ];
+        let _read_only = ReadOnly::new(&files);
+        refused_write(
+            &a.board(&["retitle", "b1", "z", "--local"]).failed(5),
+            &a.data(),
+        );
+    }
+    // Writable again, the next write goes through.
+    a.board(&["add", "backlog", "y"]).ok();
+}
+
+/// A refused read and a missing file are no refused write: they keep
+/// their exits.
+#[test]
+fn a_refused_read_keeps_its_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let a = world.a();
+    a.board(&["add", "backlog", "x"]).ok();
+    let item = a.data().join("proj/backlog/b1.md");
+    fs::set_permissions(&item, fs::Permissions::from_mode(0o000)).unwrap();
+    let ls = a.board(&["ls", "backlog"]);
+    let add = a.board(&["add", "backlog", "y"]);
+    fs::set_permissions(&item, fs::Permissions::from_mode(0o644)).unwrap();
+    for ran in [ls, add] {
+        assert!(
+            ran.failed(4)
+                .starts_with(&format!("board: cannot read {}: ", item.display()))
+        );
+    }
+    let roster = a.data().join("agents.md");
+    fs::write(&roster, "").unwrap();
+    fs::set_permissions(&roster, fs::Permissions::from_mode(0o000)).unwrap();
+    let agents = a.board(&["agents"]);
+    fs::set_permissions(&roster, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(agents.failed(4).contains(&roster.display().to_string()));
+    assert_eq!(
+        a.board(&["show", "b9"]).failed(1),
+        "board: show b9: no such backlog item\n"
     );
 }

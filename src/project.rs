@@ -857,6 +857,17 @@ impl Project {
         self.briefs.sort_by(brief_order);
     }
 
+    /// Deletes the brief with this number, found before; the write it runs
+    /// in commits the deletion.
+    pub(crate) fn remove_brief(&mut self, number: BriefId) {
+        let path = self
+            .find_brief(number)
+            .expect("found by the command")
+            .path(&self.name);
+        self.changed.insert(path);
+        self.briefs.retain(|file| file.name.number() != number);
+    }
+
     /// A kind's items to edit: [`Project::touched`] then names the files the
     /// edit changed, which the write commits.
     pub(crate) fn list_mut(&mut self, kind: ListKind) -> &mut Items {

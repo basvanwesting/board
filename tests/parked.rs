@@ -23,9 +23,7 @@ fn draft(machine: &Machine, number: u32) {
     let path = machine.board(&["new", "brief", "b"]).ok();
     assert!(path.ends_with(&format!("/{number}-b.md\n")), "{path}");
     let file = format!("proj/briefs/{number}-b.md");
-    let mut bytes = machine.file(&file).expect("the brief is there");
-    bytes.extend_from_slice(SECTIONS.as_bytes());
-    machine.write(&file, bytes);
+    machine.write_body(&file, "", SECTIONS);
     machine.board(&["sync"]).ok();
 }
 

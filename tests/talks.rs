@@ -283,7 +283,7 @@ fn every_refusal_changes_nothing() {
             &["amend", "t1", "--replace"],
             Some("a"),
             2,
-            "board: amend t1: --replace is for a chore's or backlog item's body; a talk's turns are a record of what was said when\n",
+            "board: amend t1: --replace is for a chore's or backlog item's body or a draft or parked brief; a talk's turns are a record of what was said when\n",
         ),
         (
             &["file", "t1"],
@@ -392,14 +392,18 @@ fn every_refusal_changes_nothing() {
         assert_eq!(state(&world, &a), before, "{args:?}");
     }
     // `done`, `drop` and `group` take no talk id: the id is refused where
-    // it is read.
+    // it is read, or by `drop`, which takes a backlog item or a brief, with
+    // the command a talk takes.
     for args in [
         &["done", "t1"][..],
         &["drop", "t1"],
         &["group", "t1", "--to", "Later"],
     ] {
         let said = a.board(args).failed(2);
-        assert!(said.contains("`t1` is not a"), "{args:?}: {said}");
+        assert!(
+            said.contains("`t1` is not a") || said.contains("`file` a talk"),
+            "{args:?}: {said}"
+        );
         assert_eq!(state(&world, &a), before, "{args:?}");
     }
 }
@@ -545,9 +549,7 @@ fn queued(machine: &Machine, number: u32, args: &[&str]) {
     let path = machine.board(&["new", "brief", "b"]).ok();
     assert!(path.ends_with(&format!("/{number}-b.md\n")), "{path}");
     let file = format!("proj/briefs/{number}-b.md");
-    let mut bytes = machine.file(&file).expect("the brief is there");
-    bytes.extend_from_slice(SECTIONS.as_bytes());
-    machine.write(&file, bytes);
+    machine.write_body(&file, "", SECTIONS);
     let id = number.to_string();
     machine
         .board(&[&["queue", &id, "--plan-reviewer", "reader"][..], args].concat())

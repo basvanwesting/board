@@ -51,7 +51,8 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
    - `<id> blocked`: handle block (step 3).
    - `<id> started: …; tried …`: every run `tried` names ended without a report (stderr notes say why a step was skipped). Tell the user once with the line and what the logs show; start no recovery of your own.
    - `queue empty…`: nothing to start; say so only if the user is waiting on it.
-   - Stderr refusal (a brief already `started` or `blocked`, missing agent, unreachable remote): tell the user once and end the cycle so a refusal cannot retrigger it. A `blocked` brief is step 3's.
+   - Exit 5 (this shell may not write what the run needs): request approval and run the same command again, as its message says; it is no end of the cycle.
+   - Other stderr refusal (a brief already `started` or `blocked`, missing agent, unreachable remote): tell the user once and end the cycle so a refusal cannot retrigger it. A `blocked` brief is step 3's.
    - **Read the run log** (`board run` prints its path) whenever the outcome isn't `reported` or the report is unclear; keep the status line and give the user what the log shows alongside it. Even a clean exit may hide a denied action or harness-only explanation.
 
 ## Talking to the user

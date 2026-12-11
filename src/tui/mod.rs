@@ -50,7 +50,7 @@ use crate::board::Board;
 use crate::brief::Stamp;
 use crate::doc::Text;
 use crate::error::Error;
-use crate::id::{BacklogId, BriefId, ChoreId};
+use crate::id::{BacklogId, BriefId, ChoreId, ItemId};
 use crate::list::Line;
 use crate::project::{Project, ProjectName};
 use crate::sync::Note;
@@ -610,7 +610,7 @@ fn worker(board: Board, messages: Sender<Message>) -> impl FnMut(Job) -> Event +
             board.set_local(reach == Reach::Clone);
             let result = match &action {
                 Action::Done(id) => board.done(&[*id]),
-                Action::Drop(id) => board.drop_items(&[*id]),
+                Action::Drop(id) => board.drop_items(&[ItemId::Backlog(*id)]),
                 Action::Queue(id) => board.queue(*id, crate::ops::Queueing::default()),
                 Action::First(id) => board.queue(
                     *id,

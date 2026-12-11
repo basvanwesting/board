@@ -20,9 +20,7 @@ const SECTIONS: &str = "# Fix the login\n\n## Task\nt\n## Design\nd\n## Premises
 fn queued(machine: &Machine, number: u32, slug: &str) {
     machine.board(&["new", "brief", slug]).ok();
     let file = format!("proj/briefs/{number}-{slug}.md");
-    let mut bytes = machine.file(&file).expect("the brief is there");
-    bytes.extend_from_slice(SECTIONS.as_bytes());
-    machine.write(&file, bytes);
+    machine.write_body(&file, "", SECTIONS);
     machine
         .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
         .ok();

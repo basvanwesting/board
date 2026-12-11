@@ -386,13 +386,13 @@ fn queued(machine: &Machine, slug: &str) -> u32 {
         .and_then(|number| number.parse().ok())
         .expect("a number");
     let file = format!("proj/briefs/{name}");
-    let mut bytes = machine.file(&file).expect("the brief is there");
-    bytes.extend_from_slice(
-        b"# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
-          ## Out of scope\no\n## Verification\nv\n\
-          ## Not doable by the worker\nn\n",
+    machine.write_body(
+        &file,
+        "",
+        "# A brief\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
+         ## Out of scope\no\n## Verification\nv\n\
+         ## Not doable by the worker\nn\n",
     );
-    machine.write(&file, bytes);
     machine
         .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
         .ok();

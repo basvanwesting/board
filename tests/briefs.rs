@@ -33,9 +33,7 @@ fn new_brief(machine: &Machine, slug: &str) -> String {
 
 /// Writes the planner's sections below a brief's header, by hand.
 fn write_sections(machine: &Machine, file: &str) {
-    let mut bytes = machine.file(file).expect("the brief is there");
-    bytes.extend_from_slice(SECTIONS.as_bytes());
-    machine.write(file, bytes);
+    machine.write_body(file, "", SECTIONS);
 }
 
 /// A brief that is new, written and queued.
@@ -90,7 +88,12 @@ fn new_brief_prints_its_path_and_pushes_its_header() {
         ]
     );
     a_stamp(lines[3].strip_prefix("created: ").map(str::to_owned));
-    assert_eq!(lines[4..], ["", ""]);
+    // The sections to fill, empty, so `queue` refuses the draft as it is.
+    assert_eq!(
+        file.split_once("\n\n").unwrap().1,
+        "# \n\n## Task\n\n## Design\n\n## Premises\n\n## Out of scope\n\n\
+         ## Verification\n\n## Not doable by the worker\n"
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), file);
     assert_eq!(world.remote_log(), ["proj: new brief 1-fix-login", "start"]);
     in_step(&world, &a);

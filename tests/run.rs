@@ -175,15 +175,11 @@ fn write_draft(machine: &Machine, number: u32, new: &[&str], sections: &str) {
     args.extend_from_slice(new);
     machine.board(&args).ok();
     let file = format!("proj/briefs/{number}-fix-it.md");
-    let mut bytes = machine.file(&file).unwrap();
     let roster = String::from_utf8(machine.file("agents.md").unwrap()).unwrap();
     let planner = board::roster::Roster::parse(&roster).agents()[0]
         .name
         .clone();
-    bytes.pop(); // Leave the header open for the planner key.
-    bytes.extend_from_slice(format!("planner: {planner}\n\n").as_bytes());
-    bytes.extend_from_slice(sections.as_bytes());
-    machine.write(&file, bytes);
+    machine.write_body(&file, &format!("planner: {planner}\n"), sections);
 }
 
 /// A brief that is new, written and queued with `flags`.
@@ -1899,9 +1895,7 @@ fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     assert_eq!(header(&brief(&world, 1), "worker").as_deref(), Some("deep"));
     a.board(&["new", "brief", "fix-it"]).ok();
     let file = "proj/briefs/2-fix-it.md";
-    let mut bytes = a.file(file).unwrap();
-    bytes.extend_from_slice(SECTIONS.as_bytes());
-    a.write(file, bytes);
+    a.write_body(file, "", SECTIONS);
     assert_eq!(
         a.board(&["park", "2", "--worker", "fast", "--plan-reviewer", "reader"])
             .ok(),

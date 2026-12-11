@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::after;
-use crate::brief::{Stamp, Status};
+use crate::brief::{BriefBody, Stamp, Status};
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::{Failure, Git, Oid};
@@ -389,7 +389,7 @@ impl Board {
         if let Ok(answer) = &answer {
             self.record_review(id, Attribution::Build, answer, command, asked.notes);
         }
-        if !matches!(answer, Err(Error::HarnessState(_))) {
+        if !matches!(answer, Err(Error::WriteRefused(_))) {
             let cleanup = prompt.clean_up();
             if answer.is_ok() {
                 cleanup?;
@@ -613,9 +613,9 @@ impl Board {
         })
     }
 
-    /// Deletes backlog items' files, all or none; gives what it did, as
-    /// `dropped b41`.
-    pub fn drop_items(&self, ids: &[BacklogId]) -> Result<String, Error> {
+    /// Deletes the files of backlog items and of draft or parked briefs,
+    /// all or none; gives what it did, as `dropped b41 128`.
+    pub fn drop_items(&self, ids: &[ItemId]) -> Result<String, Error> {
         self.local_first("drop", &|tx| {
             let dropped = ops::drop_items(&mut tx.project, ids)?;
             Ok((dropped.clone(), dropped))
@@ -633,14 +633,31 @@ impl Board {
     }
 
     /// Adds the project's next brief, its header written, marked when
-    /// `light`; gives the brief's path. The base is the commit the project
-    /// repository is on now.
-    pub fn new_brief(&self, slug: &Slug, light: bool) -> Result<PathBuf, Error> {
+    /// `light`, with the planner's `body` or else the scaffold; gives the
+    /// brief's path. The base is the commit the project repository is on
+    /// now.
+    pub fn new_brief(
+        &self,
+        slug: &Slug,
+        light: bool,
+        body: Option<&Text>,
+    ) -> Result<PathBuf, Error> {
+        let body = body
+            .map(|text| brief_body(text, &format!("new brief {slug}")))
+            .transpose()?;
         let base = self.project_head()?;
         let now = now()?;
         let path = self.refereed("new brief", &|tx| {
             let number = tx.alloc_brief()?;
-            let path = ops::new_brief(&mut tx.project, number, slug, &base, now, light);
+            let path = ops::new_brief(
+                &mut tx.project,
+                number,
+                slug,
+                &base,
+                now,
+                light,
+                body.as_ref(),
+            );
             Ok((path, format!("new brief {number}-{slug}")))
         })?;
         Ok(self.path(&path))
@@ -835,6 +852,16 @@ impl Board {
         self.local_first("amend", &|tx| {
             let amended = ops::amend(&mut tx.project, id, &text, now)?;
             Ok((amended, format!("amended {id}")))
+        })
+    }
+
+    /// Makes the text the whole of a draft's or a parked brief's file under
+    /// its header; gives what it did, as `amended 128`.
+    pub fn replace_brief(&self, id: BriefId, text: &Text) -> Result<String, Error> {
+        let body = brief_body(text, &format!("amend {id} --replace"))?;
+        self.local_first("amend", &|tx| {
+            let amended = ops::replace_brief(&mut tx.project, id, &body)?;
+            Ok((amended.clone(), amended))
         })
     }
 
@@ -1103,6 +1130,13 @@ pub(crate) fn trailers(message: &[u8]) -> impl Iterator<Item = BriefId> + '_ {
 /// would not stay in its section: no state of the board makes it fit.
 fn entry(text: &Text, what: &str) -> Result<EntryText, Error> {
     EntryText::new(text.clone()).map_err(|why| Error::Refused(format!("{what}: {why}")))
+}
+
+/// A brief's body as the planner gives it, refused before the write when
+/// it would cut off the sections after it: no state of the board makes it
+/// fit.
+fn brief_body(text: &Text, what: &str) -> Result<BriefBody, Error> {
+    BriefBody::new(text.clone()).map_err(|why| Error::Refused(format!("{what}: {why}")))
 }
 
 /// Use the same stored bytes for `show` and as evidence in a draft read.

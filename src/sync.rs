@@ -43,8 +43,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::error::Error;
+use crate::error::{Error, refuses_write};
 use crate::git::{Failure, Git, Oid, TreeEntry};
+use crate::harness::probe_write;
 use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListKind, TalkId};
 use crate::lint::{Finding, lint};
 use crate::list::{Entry, IdsExhausted, parse_line};
@@ -565,6 +566,38 @@ pub(crate) fn write<T>(
     run: Run<'_, T>,
 ) -> Result<Option<T>, Error> {
     write_waiting(root, what, notes, run, &std::thread::sleep)
+        .map_err(|error| refused_by_clone(root, error))
+}
+
+/// A git failure of a write, as [`Error::clone_write`] when the clone's
+/// file system refuses writes: the exit 5 of a sandboxed caller, whose
+/// answer is to run the command again outside the sandbox.
+///
+/// The file system is asked after the failure, not git's message read:
+/// that differs per git command and version (`insufficient permission for
+/// adding an object`, `unable to create '…/index.lock': Read-only file
+/// system`, a fetch that cannot write `FETCH_HEAD`). The directories are
+/// the ones a write's git writes in: the object store, the Git directory
+/// (refs, index) and the work tree. Rejected: matching the words of git's
+/// message, which a git update can change without a test noticing. A git
+/// failure with the three writable stays a git failure. Rejected: probing
+/// every directory a write touches (a sandbox refuses the clone whole, and
+/// a single unwritable project directory is no case seen).
+fn refused_by_clone(root: &Path, error: Error) -> Error {
+    // A fetch that cannot write `FETCH_HEAD` or its objects looks like an
+    // unreached remote to the loop, so that refusal is asked about too.
+    let (Error::Git(said) | Error::NeedsRemote(said)) = &error else {
+        return error;
+    };
+    let git_dir = root.join(".git");
+    for dir in [git_dir.join("objects"), git_dir, root.to_owned()] {
+        if let Err(source) = probe_write(&dir)
+            && refuses_write(&source)
+        {
+            return Error::clone_write(&dir, format!("{source} ({said})"));
+        }
+    }
+    error
 }
 
 /// The wait after a write's `race`th lost race (1 to 7, whatever round it
@@ -792,7 +825,7 @@ fn lock(root: &Path, notes: &dyn Fn(Note)) -> Result<File, Error> {
     notes(Note::LockWait);
     let (path, file) = lock_file(root)?;
     file.lock()
-        .map_err(|source| Error::io("lock", &path, source))?;
+        .map_err(|source| Error::clone_io("lock", &path, source))?;
     Ok(file)
 }
 
@@ -802,7 +835,7 @@ fn try_lock(root: &Path) -> Result<Option<File>, Error> {
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(source)) => Err(Error::io("lock", &path, source)),
+        Err(TryLockError::Error(source)) => Err(Error::clone_io("lock", &path, source)),
     }
 }
 
@@ -815,7 +848,7 @@ fn lock_file(root: &Path) -> Result<(PathBuf, File), Error> {
         .open(&path)
         .map_err(|source| match source.kind() {
             io::ErrorKind::NotFound => not_a_clone(root, "it has no .git directory"),
-            _ => Error::io("open", &path, source),
+            _ => Error::clone_io("open", &path, source),
         })?;
     Ok((path, file))
 }
@@ -1028,7 +1061,7 @@ fn build<T>(
                     Some(Ok(value)),
                 ),
                 Err(
-                    refusal @ (Error::Refused(_) | Error::NeedsRemote(_) | Error::HarnessState(_)),
+                    refusal @ (Error::Refused(_) | Error::NeedsRemote(_) | Error::WriteRefused(_)),
                 ) => (base, Some(Err(refusal))),
                 Err(error) => return Err(error),
             }
@@ -1138,7 +1171,7 @@ fn remove_if_there(path: &Path) -> Result<(), Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(Error::io("remove", path, source)),
+        Err(source) => Err(Error::clone_io("remove", path, source)),
     }
 }
 
@@ -1160,9 +1193,10 @@ fn save_copies(ctx: &Ctx<'_>, copies: &[LocalCopy<TreeEntry>]) -> Result<(), Err
                 Err(source) if source.kind() == io::ErrorKind::NotFound => {
                     if let Some(dir) = file.parent() {
                         fs::create_dir_all(dir)
-                            .map_err(|source| Error::io("create", dir, source))?;
+                            .map_err(|source| Error::clone_io("create", dir, source))?;
                     }
-                    fs::write(&file, &bytes).map_err(|source| Error::io("write", &file, source))?;
+                    fs::write(&file, &bytes)
+                        .map_err(|source| Error::clone_io("write", &file, source))?;
                     (ctx.notes)(Note::Conflict {
                         of: copy.of,
                         copy: file,

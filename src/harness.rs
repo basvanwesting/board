@@ -467,7 +467,7 @@ fn writable(dir: &Path) -> bool {
     // alone miss sandbox mounts; attempt the same kind of write instead.
     for parent in absolute.ancestors() {
         match fs::symlink_metadata(parent) {
-            Ok(_) => return probe_write(parent),
+            Ok(_) => return probe_write(parent).is_ok(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
@@ -475,15 +475,17 @@ fn writable(dir: &Path) -> bool {
     false
 }
 
-fn probe_write(dir: &Path) -> bool {
+/// Creates and removes a file in `dir`: whether this process may write
+/// there, as the file system answers it, and why not.
+pub(crate) fn probe_write(dir: &Path) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let probe = dir.join(format!(".board-write-{}-{number}", std::process::id()));
         match File::options().write(true).create_new(true).open(&probe) {
-            Ok(_) => return fs::remove_file(probe).is_ok(),
+            Ok(_) => return fs::remove_file(probe),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => return false,
+            Err(error) => return Err(error),
         }
     }
 }

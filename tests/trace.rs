@@ -873,9 +873,34 @@ fn after_of(text: &str) -> Option<String> {
         .map(|value| value.trim().to_owned())
 }
 
-/// Whether the planner's sections are in the brief.
+/// A line of `done` or `file` of a talk without the briefs it names as no
+/// longer waiting (brief 131), which the board files and not the line
+/// decide; each named brief is checked to be a number and a status it
+/// can wait in.
+fn without_freed(stdout: &str) -> String {
+    match stdout.trim_end().split_once("; no longer waiting: ") {
+        Some((line, freed)) => {
+            assert!(
+                freed.split(", ").all(|brief| brief
+                    .split_once(' ')
+                    .is_some_and(|(n, status)| n.parse::<u32>().is_ok()
+                        && ["draft", "queued", "parked"].contains(&status))),
+                "{stdout}"
+            );
+            format!("{line}\n")
+        }
+        None => stdout.to_owned(),
+    }
+}
+
+/// Whether the planner's sections are in the brief: text under `## Task`,
+/// which `new brief` writes empty.
 fn written(brief: &BriefSeen) -> bool {
-    brief.text.lines().any(|line| line == "## Task")
+    let mut lines = brief.text.lines().skip_while(|line| *line != "## Task");
+    lines.next().is_some()
+        && lines
+            .take_while(|line| !line.starts_with("## "))
+            .any(|line| !line.trim().is_empty())
 }
 
 /// A brief of the path grammar: `<digits>-<name>.md`.
@@ -2509,6 +2534,10 @@ impl<'w> Oracle<'w> {
                     }
                 };
                 if chosen.is_none_or(|brief| !written(brief)) {
+                    // In place of the sections `new brief` left to fill.
+                    let header = lines.iter().take_while(|line| is_key_line(line)).count();
+                    lines.truncate(header);
+                    lines.push(String::new());
                     lines.extend(SECTIONS.lines().map(str::to_owned));
                 }
                 let token = self.token();
@@ -3403,7 +3432,10 @@ impl<'w> Oracle<'w> {
                 match run.code {
                     Some(0) => {
                         let past = if id.0 == 'c' { "done" } else { "dropped" };
-                        prop_assert_eq!(&run.stdout, &format!("{past} {}\n", show(*id)));
+                        prop_assert_eq!(
+                            without_freed(&run.stdout),
+                            format!("{past} {}\n", show(*id))
+                        );
                         prop_assert!(!here, "{id:?} is still in {who:?} after {run:?}");
                         if pushed {
                             prop_assert!(
@@ -3922,7 +3954,7 @@ impl<'w> Oracle<'w> {
                         format!("filed t{id}\n")
                     }
                 };
-                prop_assert_eq!(&run.stdout, &printed);
+                prop_assert_eq!(&without_freed(&run.stdout), &printed);
                 // Deleted by hand while the write ran: nothing to look in.
                 if !self.talks_deleted_in_step.contains(&id) {
                     let place = if pushed { 2 } else { who.slot() };

@@ -472,6 +472,15 @@ impl Machine<'_> {
     }
 
     /// Writes a file of the board-data clone, as an editor would.
+    /// Writes `body` below a brief's header by hand, in place of the
+    /// sections `new brief` put there to fill; `extra` goes at the end of
+    /// the header.
+    pub fn write_body(&self, file: &str, extra: &str, body: &str) {
+        let text = String::from_utf8(self.file(file).expect("the brief is there")).unwrap();
+        let (header, _) = text.split_once("\n\n").expect("a header and a body");
+        self.write(file, format!("{header}\n{extra}\n{body}"));
+    }
+
     pub fn write(&self, file: &str, content: impl AsRef<[u8]>) {
         let path = self.data().join(file);
         fs::create_dir_all(path.parent().expect("a file in the clone")).expect("mkdir");

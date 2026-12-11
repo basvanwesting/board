@@ -8,7 +8,10 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::after;
-use crate::brief::{BadStatus, Brief, BriefKind, Stamp, Status, Transition, TransitionError};
+use crate::brief::{
+    AMENDMENTS, BadStatus, Brief, BriefBody, BriefKind, QUESTIONS, SECTIONS, Stamp, Status,
+    Transition, TransitionError,
+};
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::Oid;
@@ -19,20 +22,13 @@ use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
 use crate::roster::{self, Agent, Roster, Tier};
 use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
 
-/// The sections a brief needs text in before it is queued: what the worker
-/// works from. The planner skill supplies the template; the launcher
-/// supplies the current Worker protocol even for old queued briefs.
-const REQUIRED_SECTIONS: [&str; 6] = [
-    "Task",
-    "Design",
-    "Premises",
-    "Out of scope",
-    "Verification",
-    "Not doable by the worker",
-];
+/// The sections a brief needs text in before it is queued ([`SECTIONS`]).
+fn required_sections() -> impl Iterator<Item = &'static str> {
+    SECTIONS.iter().map(|(name, _)| *name)
+}
 
-/// Adds brief `number`, header only, marked when `light`
-/// ([`Brief::light`]); gives its path.
+/// Adds brief `number`, marked when `light` ([`Brief::light`]), with the
+/// planner's `body` or the scaffold ([`Brief::new`]); gives its path.
 pub(crate) fn new_brief(
     project: &mut Project,
     number: BriefId,
@@ -40,11 +36,12 @@ pub(crate) fn new_brief(
     base: &Oid,
     now: Stamp,
     light: bool,
+    body: Option<&BriefBody>,
 ) -> BoardPath {
     let file = BriefFile {
         name: BriefName::new(number, slug),
         place: Place::Open,
-        brief: Brief::new(number, base.as_str(), now, light),
+        brief: Brief::new(number, base.as_str(), now, light, body),
     };
     let path = file.path(project.name());
     project.create_brief(file);
@@ -252,15 +249,14 @@ fn written(project: &Project, number: BriefId, after: Option<ItemId>) -> Result<
     let file = project
         .find_brief(number)
         .map_err(|why| no_brief(number, why))?;
-    let empty: Vec<&str> = REQUIRED_SECTIONS
-        .into_iter()
+    let empty: Vec<&str> = required_sections()
         .filter(|name| !file.brief.section(name).is_some_and(|s| s.has_text()))
         .collect();
     if !empty.is_empty() {
         return Err(format!(
             "no text under ## {}; every one of {} needs a line",
             empty.join(", ## "),
-            REQUIRED_SECTIONS.join(", ")
+            required_sections().collect::<Vec<_>>().join(", ")
         ));
     }
     let id = ItemId::Brief(number);
@@ -659,10 +655,6 @@ fn list_id(id: ItemId) -> ListId {
     }
 }
 
-/// The tool's sections, each the place of one command's entries.
-const QUESTIONS: &str = "Questions";
-const AMENDMENTS: &str = "Amendments";
-
 /// Blocks a started brief on a question, appended under `## Questions`.
 pub(crate) fn block(
     project: &mut Project,
@@ -736,6 +728,44 @@ pub(crate) fn amend(
         Ok(format!("amended {number}, resumed"))
     } else {
         Ok(format!("amended {number}"))
+    }
+}
+
+/// Makes `body` the whole of a draft's or a parked brief's file under its
+/// header (`amend --replace`): both are still the planner's to edit. A
+/// queued or later brief is refused, as its amendments are a record of
+/// what was decided when.
+pub(crate) fn replace_brief(
+    project: &mut Project,
+    number: BriefId,
+    body: &BriefBody,
+) -> Result<String, Error> {
+    let refused = |why: String| Error::Refused(format!("amend {number} --replace: {why}"));
+    let file = project
+        .find_brief(number)
+        .map_err(|why| refused(no_brief(number, why)))?;
+    planners(
+        file,
+        "is rewritten whole; a queued or later brief's amendments are a record",
+    )
+    .map_err(refused)?;
+    project
+        .brief_mut(number)
+        .map_err(|why| refused(no_brief(number, why)))?
+        .brief
+        .set_body(body);
+    Ok(format!("amended {number}"))
+}
+
+/// A brief that is still the planner's: a draft or a parked brief. Why not
+/// for any other, with what only those two get (`what`).
+fn planners(file: &BriefFile, what: &str) -> Result<(), String> {
+    match file.status() {
+        Ok(Status::Draft | Status::Parked) => Ok(()),
+        Ok(status) => Err(format!(
+            "it is {status}; only a draft or a parked brief {what}"
+        )),
+        Err(bad) => Err(bad_status(&bad)),
     }
 }
 
@@ -995,11 +1025,13 @@ pub(crate) fn file_talk(
     now: Stamp,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("file {id}: {why}"));
+    let waiting = after::waiting_briefs(project, ItemId::Talk(id));
     let file = open_talk(project, id).map_err(refused)?;
     file.talk.append(Speaker::Filed, now, outcome);
     file.transition(TalkTransition::File, now)
         .map_err(|error| refused(talk_not_moved(&error)))?;
-    Ok(format!("filed {id}"))
+    let freed = freed(project, &waiting);
+    Ok(format!("filed {id}{freed}"))
 }
 
 /// Changes an open talk's title: the talk's title follows the talk, and
@@ -1174,30 +1206,101 @@ pub(crate) fn amend_item(
     Ok(format!("amended {id}"))
 }
 
-/// Deletes the chores' files, all or none; gives what `done` prints.
+/// Deletes the chores' files, all or none; gives what `done` prints, with
+/// the briefs that no longer wait ([`freed`]).
 /// A chore done is what a brief waits for, so waiting briefs do not hold `done`.
 pub(crate) fn done(project: &mut Project, ids: &[ChoreId]) -> Result<String, Error> {
     let ids: Vec<ListId> = ids.iter().copied().map(ListId::Chore).collect();
     let unique = unique_list_ids(&ids);
     find_all(project, &unique, "done")?;
-    Ok(delete_all(project, &unique, "done"))
+    let waiting = waiting_on(project, unique.iter().map(|id| ItemId::from(*id)));
+    let done = delete_all(project, &unique, "done");
+    Ok(done + &freed(project, &waiting))
 }
 
-/// Deletes the backlog items' files, all or none; gives what `drop` prints.
+/// The draft, queued and parked briefs that wait on one of `targets`
+/// ([`after::waiting_briefs`]), each once, by number: asked before the
+/// command that satisfies the targets.
+fn waiting_on(project: &Project, targets: impl Iterator<Item = ItemId>) -> Vec<BriefId> {
+    let mut briefs: Vec<BriefId> = targets
+        .flat_map(|target| after::waiting_briefs(project, target))
+        .collect();
+    briefs.sort_unstable();
+    briefs.dedup();
+    briefs
+}
+
+/// What `done` and `file` of a talk add to their line: the briefs that
+/// waited on what the command satisfied, each with its status, so the
+/// planner sees what the next `run` may claim (a queued one) without a look
+/// at `ls` (brief 131). Empty when none. A brief waits on one item
+/// (`after.rs`), so each of them waits on nothing now.
+fn freed(project: &Project, waiting: &[BriefId]) -> String {
+    if waiting.is_empty() {
+        return String::new();
+    }
+    // By the files `waiting_briefs` read: a number on two files (lint's
+    // finding) is named with the status of each.
+    let briefs: Vec<String> = waiting
+        .iter()
+        .flat_map(|number| {
+            project
+                .briefs()
+                .iter()
+                .filter(move |file| file.name.number() == *number)
+                .filter_map(|file| file.status().ok())
+                .map(move |status| format!("{number} {status}"))
+        })
+        .collect();
+    format!("; no longer waiting: {}", briefs.join(", "))
+}
+
+/// Deletes the files of backlog items and of draft or parked briefs, all
+/// or none; gives what `drop` prints, as `dropped b41 128`.
 ///
+/// A brief is dropped only while it is the planner's (draft or parked): a
+/// queued one may be claimed at any moment, and a later one is a record.
 /// Refused while a draft, queued or parked brief waits on one of the given
 /// items (`after:`): `after::satisfied` treats a missing item as satisfied for
 /// hand-deleted files, so dropping an item here would release waiting briefs
 /// onto work never built. Only brief waits count; a chore's or backlog item's
 /// `after:` is display only.
-pub(crate) fn drop_items(project: &mut Project, ids: &[BacklogId]) -> Result<String, Error> {
-    let ids: Vec<ListId> = ids.iter().copied().map(ListId::Backlog).collect();
-    let unique = unique_list_ids(&ids);
-    find_all(project, &unique, "drop")?;
-    let blocked: Vec<(ListId, Vec<BriefId>)> = unique
+pub(crate) fn drop_items(project: &mut Project, ids: &[ItemId]) -> Result<String, Error> {
+    let mut unique: Vec<ItemId> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !unique.contains(id) {
+            unique.push(*id);
+        }
+    }
+    let mut items = Vec::new();
+    let mut briefs = Vec::new();
+    for id in &unique {
+        let refused = |why: String| Error::Refused(format!("drop {id}: {why}"));
+        match *id {
+            ItemId::Backlog(backlog) => items.push(ListId::Backlog(backlog)),
+            ItemId::Brief(number) => {
+                let file = project
+                    .find_brief(number)
+                    .map_err(|why| refused(no_brief(number, why)))?;
+                planners(file, "is dropped").map_err(refused)?;
+                briefs.push(number);
+            }
+            // The command line says so first, as a usage error; here for
+            // any other caller of `Board::drop_items`.
+            ItemId::Chore(_) | ItemId::Talk(_) => {
+                return Err(refused(
+                    "drop is for a backlog item or a draft or parked brief".to_owned(),
+                ));
+            }
+        }
+    }
+    find_all(project, &items, "drop")?;
+    // A brief dropped in the same command waits on nothing any more.
+    let blocked: Vec<(ItemId, Vec<BriefId>)> = unique
         .iter()
         .filter_map(|id| {
-            let waiting = after::waiting_briefs(project, ItemId::from(*id));
+            let mut waiting = after::waiting_briefs(project, *id);
+            waiting.retain(|number| !briefs.contains(number));
             (!waiting.is_empty()).then_some((*id, waiting))
         })
         .collect();
@@ -1214,7 +1317,7 @@ pub(crate) fn drop_items(project: &mut Project, ids: &[BacklogId]) -> Result<Str
         )));
     }
     if !blocked.is_empty() {
-        let items: Vec<String> = blocked.iter().map(|(id, _)| id.to_string()).collect();
+        let ids: Vec<String> = blocked.iter().map(|(id, _)| id.to_string()).collect();
         let details: Vec<String> = blocked
             .iter()
             .map(|(id, waiting)| {
@@ -1230,11 +1333,19 @@ pub(crate) fn drop_items(project: &mut Project, ids: &[BacklogId]) -> Result<Str
         return Err(Error::Refused(format!(
             "drop {}: {} have waiting briefs; `board after <brief> <id>` or \
              `board after <brief> --none` comes first",
-            items.join(" "),
+            ids.join(" "),
             details.join(", ")
         )));
     }
-    Ok(delete_all(project, &unique, "dropped"))
+    for id in &items {
+        project.list_mut(id.kind()).remove(id.get());
+        project.touched(*id);
+    }
+    for number in briefs {
+        project.remove_brief(number);
+    }
+    let ids: Vec<String> = unique.iter().map(ItemId::to_string).collect();
+    Ok(format!("dropped {}", ids.join(" ")))
 }
 
 /// Puts chores and backlog items, mixed, into group `to`; gives what
@@ -1582,10 +1693,13 @@ mod tests {
         assert_eq!(file_text(&shop, "c2").unwrap(), files[1]);
         assert_eq!(changed(&shop), ["shop/chores/c1.md", "shop/chores/c3.md"]);
         assert_eq!(
-            refusal(drop_items(&mut shop, &[backlog(4)])),
+            refusal(drop_items(&mut shop, &[ItemId::Backlog(backlog(4))])),
             "drop b4: no such backlog item"
         );
-        assert_eq!(drop_items(&mut shop, &[backlog(1)]).unwrap(), "dropped b1");
+        assert_eq!(
+            drop_items(&mut shop, &[ItemId::Backlog(backlog(1))]).unwrap(),
+            "dropped b1"
+        );
         assert_eq!(file_text(&shop, "b1"), None);
     }
 
@@ -1670,7 +1784,10 @@ mod tests {
         retitle(&mut chores, c3_id, Some(&line("Named")), None).unwrap();
         amend_item(&mut chores, c3_id, &Body::new(b"more"), false).unwrap();
         assert_eq!(done(&mut chores, &[chore(3)]).unwrap(), "done c3");
-        assert_eq!(drop_items(&mut shop, &[backlog(2)]).unwrap(), "dropped b2");
+        assert_eq!(
+            drop_items(&mut shop, &[ItemId::Backlog(backlog(2))]).unwrap(),
+            "dropped b2"
+        );
         let mut chores = project(&[(3, c3)], &[]);
         group(&mut chores, &[c3_id], &line("G")).unwrap();
         assert_eq!(
@@ -1732,14 +1849,14 @@ mod tests {
             &base,
             at("2026-11-20T16:31:07Z"),
             false,
+            None,
         );
         assert_eq!(path.to_string(), "shop/briefs/129-fix-login.md");
         assert_eq!(changed(&shop), ["shop/briefs/129-fix-login.md"]);
-        assert_eq!(
-            text_of(&shop, "briefs/129-fix-login.md"),
+        assert!(text_of(&shop, "briefs/129-fix-login.md").starts_with(
             "id: 129\nstatus: draft\nbase: 86743aa86743aa86743aa86743aa86743aa86743\n\
-             created: 2026-11-20T16:31:07Z\n\n"
-        );
+                 created: 2026-11-20T16:31:07Z\n\n# \n\n## Task\n"
+        ));
     }
 
     #[test]
@@ -2085,11 +2202,17 @@ mod tests {
     fn drop_checks_existence_first_and_only_counts_draft_queued_or_parked_briefs() {
         let mut shop = with_briefs(&[("briefs/1-wait.md", "status: queued\nafter: b1\n")], &[1]);
         assert_eq!(
-            refusal(drop_items(&mut shop, &[backlog(1), backlog(9)])),
+            refusal(drop_items(
+                &mut shop,
+                &[ItemId::Backlog(backlog(1)), ItemId::Backlog(backlog(9))]
+            )),
             "drop b9: no such backlog item"
         );
         assert_eq!(
-            refusal(drop_items(&mut shop, &[backlog(1), backlog(1)])),
+            refusal(drop_items(
+                &mut shop,
+                &[ItemId::Backlog(backlog(1)), ItemId::Backlog(backlog(1))]
+            )),
             "drop b1: brief 1 waits on it; `board after 1 <id>` or `board after 1 --none` comes first"
         );
 
@@ -2102,7 +2225,10 @@ mod tests {
             ],
             &[1],
         );
-        assert_eq!(drop_items(&mut shop, &[backlog(1)]).unwrap(), "dropped b1");
+        assert_eq!(
+            drop_items(&mut shop, &[ItemId::Backlog(backlog(1))]).unwrap(),
+            "dropped b1"
+        );
     }
 
     /// Each command from every status it does not take, and on a number that

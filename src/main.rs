@@ -8,9 +8,9 @@ use board::roster::{OneOff, Pick, Roster, Tier};
 use board::run::{Asked, Setting};
 use board::talk::TalkStatus;
 use board::{
-    BacklogId, Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP,
-    EmptyText, Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore,
-    Next, Planning, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
+    Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP, EmptyText,
+    Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore, Next,
+    Planning, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
@@ -27,7 +27,8 @@ struct Cli {
     /// sweep of many writes, published by one `board sync` after. Not for
     /// `add`, `new brief`, `next` and `sync`, which need the remote, nor for
     /// a brief's commands (`queue`, `park`, `block`, `report`, and `amend`,
-    /// `file` and `after` of a brief), whose status another session reads
+    /// `file`, `after` and `drop` of a brief), whose status another session
+    /// reads
     #[arg(long, global = true)]
     local: bool,
     #[command(subcommand)]
@@ -54,7 +55,8 @@ enum Command {
     },
     /// Check the board's files: `ok`, or a line per finding
     Lint,
-    /// Write a new draft brief's header; prints its path
+    /// Write a new draft brief: its header and the sections to fill, or
+    /// with --body the body on stdin; prints its path
     New {
         #[command(subcommand)]
         item: NewItem,
@@ -133,13 +135,14 @@ enum Command {
     /// Append stdin under a brief's ## Amendments (a blocked brief resumes),
     /// to a talk as the owner's words (an asked talk resumes), or to a
     /// chore's or backlog item's body after a blank line: Markdown, stored
-    /// as given
+    /// as given. With --replace, stdin in place of a body
     Amend {
         /// Like 128, c12, b41 or t7
         id: ItemId,
         /// Make stdin the item's body in place of the one it has; empty
-        /// stdin removes it. Not for a brief or a talk: its amendments or
-        /// turns are a record of what was decided when
+        /// stdin removes it. For a draft or a parked brief, all of its file
+        /// under the header. Not for a talk or a queued or later brief: its
+        /// turns or amendments are a record of what was decided when
         #[arg(long)]
         replace: bool,
     },
@@ -155,7 +158,8 @@ enum Command {
         not_built: bool,
     },
     /// Check a reported brief's commits and move it to briefs/done/.
-    /// Or file a talk with its outcome and move it to talks/done/
+    /// Or file a talk with its outcome and move it to talks/done/, naming
+    /// the briefs that waited on it
     File {
         /// Like 128 or t7
         id: ItemId,
@@ -182,17 +186,19 @@ enum Command {
         #[command(subcommand)]
         item: AddItem,
     },
-    /// Delete chores that are done
+    /// Delete chores that are done; names the briefs that waited on them
     Done {
         /// Like c12
         #[arg(required = true)]
         ids: Vec<ChoreId>,
     },
-    /// Delete backlog items that are dropped or exhausted into briefs
+    /// Delete backlog items that are dropped or exhausted into briefs, and
+    /// draft or parked briefs that are not to be built. Refused while a
+    /// draft, queued or parked brief waits on one
     Drop {
-        /// Like b41
+        /// Like b41 or 128
         #[arg(required = true)]
-        ids: Vec<BacklogId>,
+        ids: Vec<ItemId>,
     },
     /// Change a chore's, backlog item's or open talk's title, a chore's
     /// check, or both. Its id, group, reference, body and other keys stay
@@ -320,9 +326,14 @@ enum NewItem {
         /// Like fix-login: a-z and 0-9, words joined by dashes
         slug: Slug,
         /// A light brief: no design of the planner's and no fresh read;
-        /// `light: true` in its header, `(light)` on its row
+        /// `light: true` in its header, `(light)` on its row, and the fixed
+        /// lines of a light brief in its sections
         #[arg(long)]
         light: bool,
+        /// Read the body from stdin, from the `# ` title line on, in place
+        /// of the sections to fill: Markdown, stored as given
+        #[arg(long)]
+        body: bool,
     },
 }
 
@@ -484,8 +495,12 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Show { id }) => Run::Show(id),
         Some(Command::Lint) => Run::Lint,
         Some(Command::New {
-            item: NewItem::Brief { slug, light },
-        }) => Run::NewBrief(slug, light),
+            item: NewItem::Brief { slug, light, body },
+        }) => Run::NewBrief(
+            slug,
+            light,
+            body.then(|| stdin_text("new brief --body")).transpose()?,
+        ),
         Some(Command::Queue { id: None, .. }) => Run::QueueParked,
         Some(Command::Queue {
             id: Some(id),
@@ -577,7 +592,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             body: stdin_body(body, "add backlog")?,
         }),
         Some(Command::Done { ids }) => Run::Done(ids),
-        Some(Command::Drop { ids }) => Run::Drop(ids),
+        Some(Command::Drop { ids }) => Run::Drop(drop_ids(ids)?),
         Some(Command::Group { ids, to }) => Run::Group(ids, to),
         Some(Command::After { id, target, none }) => {
             Run::After(id, if none { None } else { target })
@@ -717,7 +732,10 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
                 line(result)
             }
         }
-        Run::NewBrief(slug, light) => Ok((path_line(&board.new_brief(&slug, light)?), Exit::Ok)),
+        Run::NewBrief(slug, light, body) => Ok((
+            path_line(&board.new_brief(&slug, light, body.as_ref())?),
+            Exit::Ok,
+        )),
         Run::Queue(id, after, first, worker, planning) => line(board.queue(
             id,
             Queueing {
@@ -753,6 +771,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line(format!("blocked {id}"))
         }
         Run::Amend(id, text) => line(board.amend(id, &text)?),
+        Run::ReplaceBrief(id, text) => line(board.replace_brief(id, &text)?),
         Run::AmendItem(id, body, replace) => line(board.amend_item(id, &body, replace)?),
         Run::Report(id, text, reviewer, not_built) => {
             board.report(id, &text, reviewer.as_deref(), not_built)?;
@@ -804,10 +823,11 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
 /// allocates nothing: `sync::Offline::Asked`). The TUI is refused with the
 /// plain board: it decides per action (its `d` and `x` stay on the clone
 /// and the sync after them follows by itself; `F` and `Q` go out), and a
-/// flag would make `F` and `Q` local too. A
-/// brief's commands are refused, `amend`, `file` and `after` by the kind
-/// in the ID: the planner and the worker, on another machine too, act on
-/// a brief's status, and one left on the clone shows them the old one (a
+/// flag would make `F` and `Q` local too. A brief's commands are refused,
+/// `amend`, `file` and `after` by the kind in the ID, and `drop` when a
+/// brief is among its IDs: the planner and the worker, on another machine
+/// too, act on a brief's status, and one left on the clone shows them the
+/// old one (a
 /// `reported` never seen, the brief still `started`). A note on exit was
 /// passed over for that reason: the other session still sees the old
 /// status. So the flag stays a sweep's flag, for chores, backlog items
@@ -882,6 +902,9 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
             id: ItemId::Brief(_),
             ..
         }) => hands_off("after"),
+        Some(Command::Drop { ids }) if ids.iter().any(|id| matches!(id, ItemId::Brief(_))) => {
+            hands_off("drop")
+        }
         Some(
             Command::Amend { .. }
             | Command::Ask { .. }
@@ -913,7 +936,7 @@ enum Run {
     Ls(Selection),
     Show(ItemId),
     Lint,
-    NewBrief(Slug, bool),
+    NewBrief(Slug, bool, Option<Text>),
     Queue(BriefId, Option<ItemId>, bool, Option<Tier>, PlanningArgs),
     QueueParked,
     Park(BriefId, Option<ItemId>, Option<Tier>, PlanningArgs),
@@ -921,6 +944,7 @@ enum Run {
     Worker(Asked),
     Block(BriefId, Text),
     Amend(BriefId, Text),
+    ReplaceBrief(BriefId, Text),
     AmendItem(ListId, Body, bool),
     AmendTalk(TalkId, Text),
     Ask(TalkId, Text),
@@ -931,7 +955,7 @@ enum Run {
     AddTalk(Line, Text, Option<TalkFrom>),
     AddBacklog(NewBacklog),
     Done(Vec<ChoreId>),
-    Drop(Vec<BacklogId>),
+    Drop(Vec<ItemId>),
     Group(Vec<ListId>, Line),
     After(ItemId, Option<ItemId>),
     Retitle(ListId, Option<Line>, Option<CheckChange>),
@@ -1025,21 +1049,38 @@ fn file(
     }
 }
 
+/// The IDs of `drop`: a backlog item or a brief; a chore is `done` and a
+/// talk filed, which the command line alone says, before the board is
+/// read.
+fn drop_ids(ids: Vec<ItemId>) -> Result<Vec<ItemId>, Error> {
+    if let Some(id) = ids
+        .iter()
+        .find(|id| matches!(id, ItemId::Chore(_) | ItemId::Talk(_)))
+    {
+        return Err(Error::Usage(format!(
+            "drop {id}: drop is for a backlog item or a draft or parked brief; \
+             `done` a chore, `file` a talk"
+        )));
+    }
+    Ok(ids)
+}
+
 /// `amend` of a brief, or of a chore's or backlog item's body.
 fn amend(id: ItemId, replace: bool) -> Result<Run, Error> {
     let what = format!("amend {id}");
     let item = match id {
-        ItemId::Brief(_) if replace => {
-            return Err(Error::Usage(format!(
-                "{what}: --replace is for a chore's or backlog item's body; a brief's \
-                 amendments are a record of what was decided when"
-            )));
+        // Whether the brief is still the planner's is the board's to say.
+        ItemId::Brief(number) if replace => {
+            return Ok(Run::ReplaceBrief(
+                number,
+                stdin_text(&format!("{what} --replace"))?,
+            ));
         }
         ItemId::Brief(number) => return Ok(Run::Amend(number, stdin_text(&what)?)),
         ItemId::Talk(_) if replace => {
             return Err(Error::Usage(format!(
-                "{what}: --replace is for a chore's or backlog item's body; a talk's turns are \
-                 a record of what was said when"
+                "{what}: --replace is for a chore's or backlog item's body or a draft or parked \
+                 brief; a talk's turns are a record of what was said when"
             )));
         }
         ItemId::Talk(talk) => return Ok(Run::AmendTalk(talk, stdin_text(&what)?)),
@@ -1239,7 +1280,7 @@ mod docs {
     use board::roster::Roster;
     use board::run::worker_prompt;
     use board::talk::TalkStatus;
-    use board::{BriefId, Status};
+    use board::{Brief, BriefId, Stamp, Status};
 
     use clap::Parser;
 
@@ -1627,16 +1668,6 @@ mod docs {
             .unwrap_or_else(|| panic!("no section {heading}"))
     }
 
-    /// The brief templates of `my-plan`, in their order: the full one, then
-    /// the light one. Each is the text of a `markdown` fence.
-    fn templates(skill: &str) -> Vec<&str> {
-        skill
-            .split("```markdown\n")
-            .skip(1)
-            .map(|rest| rest.split("\n```").next().unwrap_or(rest))
-            .collect()
-    }
-
     /// The review by another supplier, as the worker calls it, and the
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
@@ -1696,16 +1727,19 @@ mod docs {
         assert_eq!(missing_parts(PLAN, RUN), Vec::<&str>::new());
     }
 
+    /// The sections a draft starts with are board's (`new brief`, brief
+    /// 131): `my-plan` holds no template of its own, and neither the
+    /// scaffold of a full brief nor that of a light one has the Worker
+    /// protocol, which `board run` supplies at launch.
     #[test]
     fn my_plan_leaves_the_worker_protocol_to_the_launcher() {
-        let templates = templates(PLAN);
-        assert_eq!(
-            templates.len(),
-            2,
-            "my-plan has a full and a light template"
-        );
-        for template in templates {
-            assert!(!template.contains("## Worker protocol"));
+        assert!(!PLAN.contains("```markdown"), "my-plan holds a template");
+        for light in [false, true] {
+            let created = Stamp::from_unix(0).unwrap();
+            let draft = Brief::new(BriefId::new(1), "base", created, light, None);
+            let text = String::from_utf8(draft.to_bytes()).unwrap();
+            assert!(text.contains("\n## Task\n"), "{text}");
+            assert!(!text.contains("## Worker protocol"), "{text}");
         }
         assert!(!PLAN.contains("parked Start line"));
         assert!(!PLAN.contains("replace its Start line"));

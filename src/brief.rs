@@ -17,7 +17,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::doc::{Doc, EntryText, Section, Text};
+use crate::doc::{BodyLine, Doc, EntryText, REPORT, Section, Text};
 use crate::id::{BriefId, ItemId};
 use crate::list::Line;
 use crate::roster::Tier;
@@ -28,6 +28,115 @@ pub(crate) const WORKER: &str = "worker";
 const AGENT: &str = "agent";
 const TRIED: &str = "tried";
 const RUN: &str = "run";
+
+/// The sections a brief needs text in before it is queued or parked: what
+/// the worker works from. Each with what `new brief --light` writes under
+/// it, the lines every light brief has the same; empty where the planner
+/// writes it (Task, the notes, Not doable), so that `queue` still refuses
+/// a light draft nobody wrote. One list for the check and the scaffold, so
+/// the scaffold has every section the check asks for. `board run` supplies
+/// the Worker protocol at launch.
+pub(crate) const SECTIONS: [(&str, &str); 6] = [
+    ("Task", ""),
+    (
+        "Design",
+        "Light brief: no planner design or fresh read. Impact analysis and remaining choices \
+         are the worker's.\n\nPlanner's notes (unreviewed hints, not premises; where one \
+         disagrees with Task, Task wins):\n",
+    ),
+    ("Premises", "None checked by the planner.\n"),
+    ("Out of scope", "Nothing named by the planner.\n"),
+    (
+        "Verification",
+        "The worker's: focused tests for touched code plus the project's green checks.\n",
+    ),
+    ("Not doable by the worker", ""),
+];
+
+/// The sections the tool writes entries into, each the place of one
+/// command's entries.
+pub(crate) const QUESTIONS: &str = "Questions";
+pub(crate) const AMENDMENTS: &str = "Amendments";
+
+/// A brief's body as the planner gives it (`new brief --body`, `amend
+/// --replace`): from the title line on, without the header.
+///
+/// No section is required here: a draft is unfinished, and `queue` and
+/// `park` ask for the sections. What is refused is what would cut off the
+/// sections after it once the tool writes: a code fence left open (every
+/// heading after it is quoted text), and a heading of a section the tool
+/// writes itself (`## Report` runs to the end of the file, and a
+/// question or an amendment would go under the planner's heading of that
+/// name). A section of the planner's own (`## Notes`) is the planner's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefBody(Text);
+
+/// Why a body is not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BadBody {
+    /// The `## ` line, as it is in the text.
+    Reserved(String),
+    OpenFence,
+}
+
+impl fmt::Display for BadBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BadBody::Reserved(line) => write!(
+                f,
+                "the line `{}` outside a code fence is a section board writes itself \
+                 (## {}); use another heading",
+                line.escape_debug(),
+                [REPORT, AMENDMENTS, QUESTIONS].join(", ## ")
+            ),
+            BadBody::OpenFence => f.write_str(
+                "a code fence is opened and not closed, which would make the sections after it \
+                 quoted text",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BadBody {}
+
+impl BriefBody {
+    pub fn new(text: Text) -> Result<BriefBody, BadBody> {
+        let mut fenced = false;
+        for line in crate::raw::lines(text.as_bytes()) {
+            let content = crate::raw::content(line);
+            match BodyLine::of(content) {
+                BodyLine::Fence => fenced = !fenced,
+                BodyLine::Heading if !fenced => {
+                    let name = content["## ".len()..].trim_ascii();
+                    if [REPORT, AMENDMENTS, QUESTIONS]
+                        .iter()
+                        .any(|reserved| name.eq_ignore_ascii_case(reserved.as_bytes()))
+                    {
+                        return Err(BadBody::Reserved(
+                            String::from_utf8_lossy(content).into_owned(),
+                        ));
+                    }
+                }
+                BodyLine::Heading | BodyLine::Other => {}
+            }
+        }
+        if fenced {
+            return Err(BadBody::OpenFence);
+        }
+        Ok(BriefBody(text))
+    }
+
+    /// The headings of [`SECTIONS`] under a `# ` title line for the
+    /// planner to fill, and nothing under them; for a light brief with
+    /// their fixed lines.
+    fn scaffold(light: bool) -> String {
+        let sections: Vec<String> = SECTIONS
+            .iter()
+            .map(|(name, fixed)| format!("## {name}\n{}", if light { fixed } else { "" }))
+            .collect();
+        format!("# \n\n{}", sections.join("\n"))
+    }
+}
 const PLANNER: &str = "planner";
 const PLAN_REVIEWER: &str = "plan-reviewer";
 const REVIEWER: &str = "reviewer";
@@ -338,14 +447,35 @@ pub enum BriefKind {
 
 impl Brief {
     /// A new brief's file: `id`, `status: draft`, `base`, `light: true` for
-    /// a light brief, `created` and one blank line. The planner writes the
-    /// rest.
-    pub fn new(id: BriefId, base: &str, created: Stamp, light: bool) -> Brief {
-        let light = if light { "light: true\n" } else { "" };
-        Brief::parse(
-            format!("id: {id}\nstatus: draft\nbase: {base}\n{light}created: {created}\n\n")
-                .as_bytes(),
-        )
+    /// a light brief, `created` and one blank line, then the planner's
+    /// `body`, or without one the scaffold for the planner to fill
+    /// ([`BriefBody::scaffold`]).
+    pub fn new(
+        id: BriefId,
+        base: &str,
+        created: Stamp,
+        light: bool,
+        body: Option<&BriefBody>,
+    ) -> Brief {
+        let mark = if light { "light: true\n" } else { "" };
+        let mut brief = Brief::parse(
+            format!("id: {id}\nstatus: draft\nbase: {base}\n{mark}created: {created}\n").as_bytes(),
+        );
+        match body {
+            Some(body) => brief.set_body(body),
+            None => brief.doc.body = format!("\n{}", BriefBody::scaffold(light)).into_bytes(),
+        }
+        brief
+    }
+
+    /// Makes `body` all of the file under the header, after one blank
+    /// line; the header stays.
+    pub(crate) fn set_body(&mut self, body: &BriefBody) {
+        let terminator = self.doc.terminator();
+        let mut bytes = terminator.to_vec();
+        bytes.extend_from_slice(body.0.as_bytes());
+        bytes.extend_from_slice(terminator);
+        self.doc.body = bytes;
     }
 
     /// Whether the planner made it a light brief (`light: true`, written by
@@ -1037,36 +1167,119 @@ mod tests {
         );
     }
 
+    /// The header lines, without the body the planner writes.
+    fn header_of(brief: &Brief) -> String {
+        utf8(&brief.doc.header.to_bytes()).to_owned()
+    }
+
     #[test]
-    fn a_new_brief_is_its_header_and_a_blank_line() {
+    fn a_new_brief_is_its_header_and_the_sections_to_fill() {
         let created = stamp("2026-11-20T16:31:07Z");
-        let brief = Brief::new(BriefId::new(129), "86743aa8", created, false);
+        let brief = Brief::new(BriefId::new(129), "86743aa8", created, false, None);
         assert_eq!(
             utf8(&brief.to_bytes()),
-            "id: 129\nstatus: draft\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n"
+            "id: 129\nstatus: draft\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n\
+             # \n\n## Task\n\n## Design\n\n## Premises\n\n## Out of scope\n\n\
+             ## Verification\n\n## Not doable by the worker\n"
         );
         assert_eq!(brief.status(), Ok(Status::Draft));
-        assert_eq!(brief.sections(), []);
+        let names: Vec<&str> = brief.sections().iter().map(|s| utf8(s.name)).collect();
+        assert_eq!(names, SECTIONS.map(|(name, _)| name));
+        assert!(brief.sections().iter().all(|section| !section.has_text()));
         assert!(!brief.light());
+    }
+
+    #[test]
+    fn a_new_light_brief_has_the_fixed_lines_and_leaves_the_planner_s_empty() {
+        let created = stamp("2026-11-20T16:31:07Z");
+        let brief = Brief::new(BriefId::new(129), "86743aa8", created, true, None);
+        assert_eq!(
+            utf8(&brief.to_bytes()),
+            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+             # \n\n## Task\n\n## Design\nLight brief: no planner design or fresh read. Impact \
+             analysis and remaining choices are the worker's.\n\nPlanner's notes (unreviewed \
+             hints, not premises; where one disagrees with Task, Task wins):\n\n\
+             ## Premises\nNone checked by the planner.\n\n\
+             ## Out of scope\nNothing named by the planner.\n\n\
+             ## Verification\nThe worker's: focused tests for touched code plus the project's \
+             green checks.\n\n## Not doable by the worker\n"
+        );
+        let empty: Vec<&str> = brief
+            .sections()
+            .iter()
+            .filter(|section| !section.has_text())
+            .map(|section| utf8(section.name))
+            .collect();
+        assert_eq!(empty, ["Task", "Not doable by the worker"]);
+    }
+
+    #[test]
+    fn a_body_replaces_the_scaffold_and_keeps_the_header() {
+        let created = stamp("2026-11-20T16:31:07Z");
+        let body = BriefBody::new("\n# Fix\n\n## Task\nt\n\n".parse().unwrap()).unwrap();
+        let mut brief = Brief::new(BriefId::new(7), "86743aa8", created, true, Some(&body));
+        assert_eq!(
+            utf8(&brief.to_bytes()),
+            "id: 7\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+             # Fix\n\n## Task\nt\n"
+        );
+        assert!(brief.light());
+        let other = BriefBody::new("# Other".parse().unwrap()).unwrap();
+        brief.set_body(&other);
+        assert_eq!(
+            utf8(&brief.to_bytes()),
+            "id: 7\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+             # Other\n"
+        );
+    }
+
+    #[test]
+    fn a_body_may_not_hold_a_section_the_tool_writes_or_leave_a_fence_open() {
+        let check = |text: &str| BriefBody::new(text.parse().unwrap()).map(drop);
+        for fits in [
+            "# T\n## Task\nt\n## Notes\nn",
+            "```\n## Report\n```",
+            "### Report",
+            "## Reported findings",
+        ] {
+            assert_eq!(check(fits), Ok(()), "{fits}");
+        }
+        for (text, line) in [
+            ("# T\n## Report\nr", "## Report"),
+            ("## amendments ", "## amendments"),
+            ("x\n## Questions", "## Questions"),
+        ] {
+            assert_eq!(
+                check(text),
+                Err(BadBody::Reserved(line.to_owned())),
+                "{text}"
+            );
+        }
+        assert_eq!(check("# T\n```\n## Task"), Err(BadBody::OpenFence));
+        assert_eq!(
+            check("## Report").unwrap_err().to_string(),
+            "the line `## Report` outside a code fence is a section board writes itself \
+             (## Report, ## Amendments, ## Questions); use another heading"
+        );
     }
 
     #[test]
     fn a_light_brief_says_so_in_its_header_and_keeps_it_through_its_writes() {
         let created = stamp("2026-11-20T16:31:07Z");
-        let mut brief = Brief::new(BriefId::new(129), "86743aa8", created, true);
+        let mut brief = Brief::new(BriefId::new(129), "86743aa8", created, true, None);
         assert_eq!(
-            utf8(&brief.to_bytes()),
+            header_of(&brief),
             "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\n\
-             created: 2026-11-20T16:31:07Z\n\n"
+             created: 2026-11-20T16:31:07Z\n"
         );
         assert!(brief.light());
         // What `queue` and `park` write goes below the mark.
         brief.set_after(Some("c9".parse().unwrap()));
         brief.set_first(1);
         assert_eq!(
-            utf8(&brief.to_bytes()),
+            header_of(&brief),
             "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\nafter: c9\nfirst: 1\n\
-             created: 2026-11-20T16:31:07Z\n\n"
+             created: 2026-11-20T16:31:07Z\n"
         );
         assert!(brief.light());
         // Only the word the tool writes is the mark.
@@ -1078,17 +1291,17 @@ mod tests {
     #[test]
     fn the_tier_a_brief_asks_for_is_its_worker_key_else_by_its_light_mark() {
         let created = stamp("2026-11-20T16:31:07Z");
-        let plain = Brief::new(BriefId::new(1), "86743aa8", created, false);
-        let mut light = Brief::new(BriefId::new(2), "86743aa8", created, true);
+        let plain = Brief::new(BriefId::new(1), "86743aa8", created, false, None);
+        let mut light = Brief::new(BriefId::new(2), "86743aa8", created, true, None);
         assert_eq!(plain.worker(), Ok(Tier::Standard));
         assert_eq!(light.worker(), Ok(Tier::Fast));
         light.set_worker(Tier::Deep);
         light.set_after(Some("c9".parse().unwrap()));
         assert_eq!(light.worker(), Ok(Tier::Deep));
         assert_eq!(
-            utf8(&light.to_bytes()),
+            header_of(&light),
             "id: 2\nstatus: draft\nbase: 86743aa8\nlight: true\nworker: deep\nafter: c9\n\
-             created: 2026-11-20T16:31:07Z\n\n"
+             created: 2026-11-20T16:31:07Z\n"
         );
         // Without the light mark it follows `base`.
         let mut plain = plain;
@@ -1106,7 +1319,7 @@ mod tests {
         plain.set_run("t-1");
         assert_eq!(plain.agent().as_deref(), Some("codex-std"));
         assert_eq!(plain.run().as_deref(), Some("t-1"));
-        assert!(utf8(&plain.to_bytes()).ends_with("agent: codex-std\nrun: t-1\n\n"));
+        assert!(header_of(&plain).ends_with("agent: codex-std\nrun: t-1\n"));
         assert_eq!(Brief::parse(b"id: 3\nrun:\n").run(), None);
     }
 
