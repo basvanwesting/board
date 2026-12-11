@@ -438,7 +438,7 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
                 review(
                     &a,
                     &bin,
-                    &["1", "--brief", "--not-supplier", "p"],
+                    &["1", "--brief", "--note", "--not-supplier", "p"],
                     "Read this."
                 ),
                 answered(harness, how, notes)
@@ -487,7 +487,7 @@ fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
     assert_eq!(review(&a, &bin, &["2"], ""), fresh());
     assert_eq!(thread(2), None);
     // The other stage of the same brief, and its own follow-up.
-    let draft = ["1", "--brief", "--not-supplier", "p"];
+    let draft = ["1", "--brief", "--note", "--not-supplier", "p"];
     assert_eq!(review(&a, &bin, &draft, "Read the draft."), fresh());
     assert_eq!(thread(3), None);
     assert_eq!(review(&a, &bin, &draft, "Read it again."), continued());
@@ -591,14 +591,16 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
     a.write("proj/briefs/1-plan.md", "id: 1\nstatus: draft\n\n# Plan\n");
     let cwd = a.proj().join("sub");
     fs::create_dir(&cwd).unwrap();
-    let draft = ["review", "1", "--brief", "--not-supplier", "p"];
+    let draft = ["review", "1", "--brief", "--note", "--not-supplier", "p"];
     let ran = board(&a, &bin, &cwd, &draft, "Source and draft.\n");
     assert_eq!(
         (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
         (0, &b"fresh by codex\n"[..], "board: answered by rev\n")
     );
     assert_eq!(calls(&bin, "claude") + calls(&bin, "agy"), 0);
-    assert_eq!(prompt(&bin, "codex", 1), "Source and draft.\n");
+    let first = prompt(&bin, "codex", 1);
+    assert!(first.contains("## Draft at "));
+    assert!(first.ends_with("\n\nSource and draft.\n"));
     assert_eq!(
         fs::read_to_string(bin.join("codex.cwd.1")).unwrap(),
         format!("{}\n", cwd.display())
@@ -618,7 +620,7 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
         "{second}"
     );
     assert!(
-        second.ends_with("\n\nSource and the draft as fixed.\n"),
+        second.ends_with(&first.replace("Source and draft.", "Source and the draft as fixed.")),
         "{second}"
     );
 
@@ -628,7 +630,15 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
         &a,
         &bin,
         &cwd,
-        &["review", "1", "--brief", "--fresh", "--not-supplier", "p"],
+        &[
+            "review",
+            "1",
+            "--brief",
+            "--note",
+            "--fresh",
+            "--not-supplier",
+            "p",
+        ],
         "Source and draft.\n",
     );
     assert_eq!(
@@ -643,7 +653,13 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
 
     // Refused before any reader starts: no such brief, and no prompt.
     let calls_before = calls(&bin, "claude");
-    let missing = board(&a, &bin, &cwd, &["review", "9", "--brief"], "Source.\n");
+    let missing = board(
+        &a,
+        &bin,
+        &cwd,
+        &["review", "9", "--brief", "--note"],
+        "Source.\n",
+    );
     assert_eq!(missing.code, 1, "{}", missing.stderr);
     assert!(
         missing.stderr.contains("review 9 --brief"),
@@ -652,7 +668,240 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
     );
     let empty = board(&a, &bin, &cwd, &["review", "1", "--brief"], "");
     assert_eq!(empty.code, 2, "{}", empty.stderr);
+    assert!(empty.stderr.contains("--source") && empty.stderr.contains("--note"));
     assert_eq!(calls(&bin, "claude"), calls_before);
+}
+
+#[test]
+fn draft_packet_reads_source_chains_and_the_stored_draft() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    let draft_path = "proj/briefs/1-plan.md";
+    let draft = "id: 1\nstatus: draft\nworker: deep\n\n# Stored draft\n";
+    a.write(draft_path, draft);
+    let records = [
+        ("t2", "talks/t2.md", "from: b3", "Source talk"),
+        (
+            "b3",
+            "backlog/b3.md",
+            "group: Default\nfrom: c4",
+            "Source backlog",
+        ),
+        (
+            "c4",
+            "chores/c4.md",
+            "group: Default\nfrom: 5",
+            "Source chore",
+        ),
+        (
+            "5",
+            "briefs/done/5-found.md",
+            "status: filed\nfrom: b3",
+            "Source brief",
+        ),
+        (
+            "t6",
+            "talks/t6.md",
+            "from: c99",
+            "Source with deleted ancestor",
+        ),
+    ];
+    for (id, path, header, title) in records {
+        a.write(
+            &format!("proj/{path}"),
+            format!("id: {id}\n{header}\n\n# {title}\n"),
+        );
+    }
+    let args = [
+        "1", "--brief", "--source", "t2", "--source", "c4", "--source", "t6", "--note",
+    ];
+    let note = "owner: chat context\nEarlier finding: fixed.";
+    let mut preview_args = args.to_vec();
+    preview_args.push("--prompt");
+    let (code, preview, stderr) = review(&a, &bin, &preview_args, note);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(calls(&bin, "codex"), 0);
+
+    assert_eq!(
+        review(&a, &bin, &args, note),
+        answered("codex", "fresh", "")
+    );
+    let packet = prompt(&bin, "codex", 1);
+    assert_eq!(packet, preview);
+    let mut remaining = packet.as_str();
+    let mut after = |part: &str| {
+        remaining = remaining
+            .split_once(part)
+            .unwrap_or_else(|| panic!("missing or out of order: {part}\n{packet}"))
+            .1;
+    };
+    for part in [
+        "Edit nothing. Run nothing writing worker state",
+        "Read `git show HEAD:<path>` if the tree is dirty",
+        "1. Design adds beyond or contradicts Source",
+        "2. A Premise fails at HEAD",
+        "3. Verification would pass with the change wrong.",
+        "4. `Task` contains anything other than Prompt/Finding",
+        "5. *(Finding-based parked brief with no design talk)*",
+        "6. The brief asks for a worker tier too low for the work. The requested tier is deep.",
+        "## Definitions\n\n- **Prompt:**",
+        "- **Finding:**",
+        "- **Task:**",
+        "- **Source:**",
+    ] {
+        after(part);
+    }
+    for (id, ..) in records {
+        let heading = format!("## Source {id}\n\n");
+        assert_eq!(packet.matches(&heading).count(), 1);
+        after(&heading);
+        let shown = board(&a, &bin, &a.proj(), &["show", id], "");
+        assert_eq!(shown.code, 0, "{}", shown.stderr);
+        after(std::str::from_utf8(&shown.stdout).unwrap());
+    }
+    after("Source c99 is no longer on the board.");
+    after(&format!(
+        "## Draft at {}\n\n",
+        a.data().join(draft_path).display()
+    ));
+    after(draft);
+    after("## Planner's note\n\n");
+    after(note);
+
+    a.write(
+        draft_path,
+        draft
+            .replace("worker: deep\n", "")
+            .replace("Stored draft", "Revised draft"),
+    );
+    assert_eq!(
+        review(&a, &bin, &args, "owner: tier fast"),
+        answered("codex", "continued", CONTINUED)
+    );
+    let revised = prompt(&bin, "codex", 2);
+    assert!(
+        revised.ends_with(
+            &packet
+                .replace(
+                    "tier is deep.",
+                    "tier is standard unless the planner's note names another tier."
+                )
+                .replace("worker: deep\n", "")
+                .replace("Stored draft", "Revised draft")
+                .replace(note, "owner: tier fast")
+        )
+    );
+
+    let (code, _, stderr) = review(&a, &bin, &["1", "--source", "t2"], "");
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("--brief"), "{stderr}");
+    let (code, _, stderr) = review(&a, &bin, &["1", "--brief", "--source", "c99"], "");
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("Source c99"), "{stderr}");
+    assert_eq!(calls(&bin, "codex"), 2);
+}
+
+#[test]
+fn draft_read_with_a_source_and_no_note_does_not_wait_for_stdin() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "");
+    brief(&a, 2, "");
+    let mut child = a
+        .command()
+        .env("PATH", &bin)
+        .args(["review", "1", "--brief", "--source", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let open = child.stdin.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || send.send(child.wait_with_output()).unwrap());
+    let result = receive.recv_timeout(std::time::Duration::from_secs(3));
+    drop(open);
+    waiter.join().unwrap();
+    let output = result.expect("draft read waited for EOF").unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"fresh by codex\n");
+    let packet = prompt(&bin, "codex", 1);
+    assert!(packet.contains("## Source 2\n\nid: 2"));
+    assert!(packet.contains("The requested tier is standard."));
+    assert!(!packet.contains("## Planner's note"));
+}
+
+#[test]
+fn report_review_checks_cited_evidence_with_or_without_a_diff() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    let file = "proj/briefs/1-build.md";
+    brief(&a, 1, "agent: builder\nrun: r1\n");
+    let body = a.file(file).unwrap();
+    let mut body = String::from_utf8(body).unwrap();
+    body.push_str("\n## Design\nprivate design\n\n## Amendments\nCheck the log.\n\n## Out of scope\nDeploy.\n\n## Not doable by the worker\nRestart production.\n");
+    a.write(file, body);
+    let report = "The investigated command failed. See log.txt.";
+    let (code, preview, stderr) = review(&a, &bin, &["1", "--report", "--prompt"], report);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(calls(&bin, "codex"), 0);
+
+    assert_eq!(
+        review(&a, &bin, &["1", "--report"], report),
+        answered("codex", "fresh", "")
+    );
+    let packet = prompt(&bin, "codex", 1);
+    assert_eq!(packet, preview);
+    assert!(packet.starts_with("Project proj, brief 1: Build. `board show 1`"));
+    for expected in [
+        "Review the draft report against the Task and any Amendments.",
+        "claims are borne out by the evidence it cites (files, commands and logs)",
+        "whether it answers the Task",
+        "## Task\nBuild it.",
+        "## Amendments\nCheck the log.",
+        "## Out of scope\nDeploy.",
+        "## Not doable by the worker\nRestart production.",
+        "## Draft report\n\nThe investigated command failed. See log.txt.",
+    ] {
+        assert!(packet.contains(expected), "{expected}: {packet}");
+    }
+    assert!(!packet.contains("private design"));
+    assert!(!packet.contains("Pending diff"));
+
+    fs::write(a.proj().join("trace.txt"), "pending trace\n").unwrap();
+    let revised = "Revised report.\n\nFinding: cited the trace. Resolution: verified.";
+    assert_eq!(
+        review(&a, &bin, &["1", "--report"], revised),
+        answered("codex", "continued", CONTINUED)
+    );
+    let second = prompt(&bin, "codex", 2);
+    assert!(second.contains(revised));
+    assert!(second.contains("Pending diff against HEAD"));
+    assert!(second.contains("diff --git a/trace.txt b/trace.txt"));
+    assert!(second.contains("+pending trace\n"));
+    for (args, input, expected) in [
+        (&["1", "--report", "--note"][..], report, "--note"),
+        (&["1", "--report", "--brief"][..], report, "--brief"),
+        (&["1", "--report"][..], " \n", "no text on stdin"),
+    ] {
+        let (code, _, stderr) = review(&a, &bin, args, input);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert_eq!(calls(&bin, "codex"), 2);
 }
 
 /// The kept reviewer left the roster's selection: a note, and a fresh one.

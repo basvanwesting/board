@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -12,7 +12,7 @@ use crate::doc::{EntryText, Text};
 use crate::error::Error;
 use crate::git::{Failure, Git, Oid};
 use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom, TalkId};
-use crate::item::{Body, Items, Row};
+use crate::item::{Body, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
 use crate::migrate;
@@ -32,6 +32,8 @@ use crate::talk::{TalkFile, TalkStatus};
 /// What `board review` was asked, and what it runs with.
 pub struct Reviewing<'a> {
     pub stage: ReviewStage<'a>,
+    /// Print the packet without launching a reviewer.
+    pub preview: bool,
     /// The caller wants another reviewer: the stage's session is not
     /// continued, and the reviewer that kept it is asked after the others.
     pub fresh: bool,
@@ -45,17 +47,20 @@ pub struct Reviewing<'a> {
 /// The two stages of a brief (SPEC.md, `board review`).
 #[derive(Debug, Clone, Copy)]
 pub enum ReviewStage<'a> {
-    /// A worker run's pending diff, with the builder's note if any;
-    /// `preview` prints the prompt and starts nobody.
-    Build {
-        note: Option<&'a str>,
-        preview: bool,
-    },
-    /// The draft's fresh read, on the planner's prompt.
+    Build(BuildReview<'a>),
+    /// A fresh read of a stored draft, its sources and the planner's note.
     Brief {
-        prompt: &'a str,
+        sources: &'a [ItemId],
+        note: Option<&'a str>,
         not_supplier: Option<&'a str>,
     },
+}
+
+/// Two inputs to the same worker-run review stage.
+#[derive(Debug, Clone, Copy)]
+pub enum BuildReview<'a> {
+    Diff(Option<&'a str>),
+    Report(&'a str),
 }
 
 /// Records the session of the reviewer that answered, or drops the record
@@ -256,42 +261,26 @@ impl Board {
     /// line and body of the list files, where an item had no header. The
     /// one-line form stays what a list shows (`ls`, the rows, `Y`).
     pub fn show(&self, id: ItemId) -> Result<Vec<u8>, Error> {
-        let project = self.load()?;
-        let refused = |why: String| Error::Refused(format!("show {id}: {why}"));
-        match id {
-            ItemId::Brief(number) => project
-                .find_brief(number)
-                .map(|file| file.brief.to_bytes())
-                .map_err(|why| refused(ops::no_brief(number, why))),
-            ItemId::Chore(chore) => {
-                item_file(project.list(ListKind::Chores), chore.get()).map_err(refused)
-            }
-            ItemId::Backlog(backlog) => {
-                item_file(project.list(ListKind::Backlog), backlog.get()).map_err(refused)
-            }
-            ItemId::Talk(talk) => project
-                .find_talk(talk)
-                .map(|file| file.talk.to_bytes())
-                .map_err(|why| refused(ops::no_talk(talk, why))),
-        }
+        record(&self.load()?, id)
+            .map_err(|why| Error::Refused(format!("show {id}: {}", no_record(id, why))))
     }
 
     /// `board review`: the review of a stage of brief `id`, by the roster.
     pub fn review(&self, id: BriefId, asked: &Reviewing<'_>) -> Result<String, Error> {
         match asked.stage {
-            ReviewStage::Build { note, preview } => self.review_build(id, note, preview, asked),
+            ReviewStage::Build(input) => self.review_build(id, input, asked),
             ReviewStage::Brief {
-                prompt,
+                sources,
+                note,
                 not_supplier,
-            } => self.review_brief(id, prompt, not_supplier, asked),
+            } => self.review_brief(id, sources, note, not_supplier, asked),
         }
     }
 
     fn review_build(
         &self,
         id: BriefId,
-        note: Option<&str>,
-        preview: bool,
+        input: BuildReview<'_>,
         asked: &Reviewing<'_>,
     ) -> Result<String, Error> {
         let command = OneOff::Review(id);
@@ -299,12 +288,12 @@ impl Board {
         let reviews = crate::session::review_dir(asked.state, &self.project);
         let checkout = review::Checkout::open(&self.cwd, id, reviews)?;
         let brief = self.brief(id, &command.to_string());
-        if preview {
-            return Ok(checkout.prompt(id, &brief?.brief, note, true)?.text);
+        if asked.preview {
+            return Ok(checkout.prompt(&self.project, &brief?, input, true)?.text);
         }
         let prepared = (|| {
-            let brief = brief?.brief;
-            let name = brief.agent().ok_or_else(|| {
+            let brief = brief?;
+            let name = brief.brief.agent().ok_or_else(|| {
                 refused(
                     "its header has no `agent:`; use `board agent` to choose a reviewer".to_owned(),
                 )
@@ -323,7 +312,7 @@ impl Board {
             // with a fresh context, and its review starts as fresh. Without
             // `run:` (a run id that never came) no session can be told from
             // an earlier run's, so none is kept or continued.
-            let scope = brief.run().map(|run| {
+            let scope = brief.brief.run().map(|run| {
                 Scope::new(
                     asked.state,
                     &self.project,
@@ -341,7 +330,7 @@ impl Board {
                 roster,
                 pick,
                 scope,
-                checkout.prompt(id, &brief, note, false)?,
+                checkout.prompt(&self.project, &brief, input, false)?,
             ))
         })();
         let (roster, pick, scope, mut prompt) = match prepared {
@@ -385,19 +374,30 @@ impl Board {
 
     /// The fresh read of a draft, which was `board agent --tier deep
     /// --not-supplier <supplier>` before a follow-up could continue it:
-    /// the same deep readers in the same order, on the caller's prompt, in
-    /// the calling directory. The brief only has to be on the board: the
+    /// the same deep readers in the same order, in the calling directory.
+    /// The brief only has to be on the board: the
     /// read is asked for a draft, and a later one of a parked brief is the
     /// planner's call.
     fn review_brief(
         &self,
         id: BriefId,
-        prompt: &str,
+        sources: &[ItemId],
+        note: Option<&str>,
         not_supplier: Option<&str>,
         asked: &Reviewing<'_>,
     ) -> Result<String, Error> {
         let command = OneOff::BriefReview(id);
-        self.brief(id, &command.to_string())?;
+        let project = self.load()?;
+        let refused = |why| Error::Refused(format!("{command}: {why}"));
+        let draft = project
+            .find_brief(id)
+            .map_err(|why| refused(ops::no_brief(id, why)))?;
+        let sources = source_records(&project, sources).map_err(refused)?;
+        let path = self.root.join(draft.path(&self.project).to_string());
+        let prompt = review::draft_prompt(draft, &path, &sources, note).map_err(refused)?;
+        if asked.preview {
+            return Ok(prompt);
+        }
         let roster = self.roster()?;
         let pick = Pick::Tier {
             tier: Tier::Deep,
@@ -408,7 +408,7 @@ impl Board {
         let answer = roster.ask_with(
             command,
             &pick,
-            Input::Plain(prompt),
+            Input::Plain(&prompt),
             &self.cwd,
             asked.path,
             asked.notes,
@@ -1019,13 +1019,71 @@ fn entry(text: &Text, what: &str) -> Result<EntryText, Error> {
     EntryText::new(text.clone()).map_err(|why| Error::Refused(format!("{what}: {why}")))
 }
 
-/// The file of the item with this id, as stored, else why the id names
-/// none.
-fn item_file(items: &Items, number: u32) -> Result<Vec<u8>, String> {
-    items
-        .get(number)
-        .map(crate::item::Item::to_bytes)
-        .ok_or_else(|| ops::not_one(items.kind(), number, FindError::Missing))
+/// Use the same stored bytes for `show` and as evidence in a draft read.
+fn record(project: &Project, id: ItemId) -> Result<Vec<u8>, FindError> {
+    let item = |kind, number| {
+        project
+            .list(kind)
+            .get(number)
+            .map(crate::item::Item::to_bytes)
+            .ok_or(FindError::Missing)
+    };
+    match id {
+        ItemId::Brief(id) => project.find_brief(id).map(|file| file.brief.to_bytes()),
+        ItemId::Talk(id) => project.find_talk(id).map(|file| file.talk.to_bytes()),
+        ItemId::Chore(id) => item(ListKind::Chores, id.get()),
+        ItemId::Backlog(id) => item(ListKind::Backlog, id.get()),
+    }
+}
+
+fn no_record(id: ItemId, why: FindError) -> String {
+    match id {
+        ItemId::Brief(id) => ops::no_brief(id, why),
+        ItemId::Talk(id) => ops::no_talk(id, why),
+        ItemId::Chore(id) => ops::not_one(ListKind::Chores, id.get(), why),
+        ItemId::Backlog(id) => ops::not_one(ListKind::Backlog, id.get(), why),
+    }
+}
+
+fn source_records(project: &Project, roots: &[ItemId]) -> Result<String, String> {
+    let mut text = String::new();
+    let mut included = BTreeSet::new();
+    for &root in roots {
+        let mut next = Some(root);
+        while let Some(id) = next {
+            if included.contains(&id) {
+                break;
+            }
+            let bytes = match record(project, id) {
+                Ok(bytes) => bytes,
+                // A deleted ancestor can still be cited by a surviving record.
+                Err(FindError::Missing) if id != root => {
+                    write!(text, "\nSource {id} is no longer on the board.\n\n")
+                        .expect("writing to a String");
+                    break;
+                }
+                Err(why) => return Err(format!("Source {id}: {}", no_record(id, why))),
+            };
+            included.insert(id);
+            writeln!(
+                text,
+                "## Source {id}\n\n{}\n",
+                String::from_utf8_lossy(&bytes)
+            )
+            .expect("writing to a String");
+            let (header, _) = crate::header::Header::split(&bytes);
+            next = header
+                .get("from")
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    String::from_utf8_lossy(value)
+                        .parse()
+                        .map_err(|why| format!("Source {id}, from: {why}"))
+                })
+                .transpose()?;
+        }
+    }
+    Ok(text)
 }
 
 /// What `next` did.

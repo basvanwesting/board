@@ -110,23 +110,17 @@ For simple changes whose design *is* the user's sentence (or a simple ready find
 
 ## Fresh read
 
-Before queueing or parking any non-light brief, a deep model checks the draft against committed code. In the repo, run `board review <id> --brief --not-supplier <supplier>` with your own supplier from `board agents` so other suppliers go first. Amendments skip the fresh read.
+Before queueing or parking any non-light brief, a deep model checks the draft against committed code. In the repo, run `board review <id> --brief --source <id> --not-supplier <supplier>` with your supplier from `board agents` so other suppliers go first. Amendments skip the fresh read.
 
 - **Board's review governs board work.** This section overrides the review rules of your global instructions for a brief: those describe a standalone session that spawns its own subagent and keeps one reviewer.
-- **Follow-ups:** another read of the same draft (after fixes, or to check a rebuttal) with the same command continues that reader's session when it can, for its warm context, and selects afresh when it cannot. Send the whole current Stdin each time, then the earlier findings with your fix or rebuttal of each: a reader that takes over sees only this. Whenever you want another reader, for any reason, run `board review <id> --brief --fresh --not-supplier <supplier>`: it asks the others first. Each brief starts with a fresh selection. A follow-up is your call, never a required round.
-- **Fallback:** if no agent answers or starts, use a fresh harness subagent with the same stdin and tell the user why. Name who answered from stderr's `answered by`. If it was your supplier, include the stderr lines explaining who failed or was skipped.
-- **Stdin:** only (but for a follow-up's findings and replies) verbatim Source, the draft text (outside cwd), the four definitions above and these instructions: edit nothing, run nothing writing worker state (no tests/builds/migrations/dev server), read `git show HEAD:<path>` if the tree is dirty, and report only concrete findings of 6 kinds:
-  1. Design adds beyond or contradicts Source without marking it as planner's choice.
-  2. A Premise fails at HEAD (verified in code).
-  3. Verification would pass with the change wrong.
-  4. `Task` contains anything other than Prompt/Finding + attribution lines, or omits a need stated in Source.
-  5. *(Finding-based parked brief with no design talk)* A choice marked as planner's is actually a user decision (outcomes differ for the user) — **never rebut this**: move the finding to `Spinoff`.
-  6. The brief asks for a worker tier too low for the work.
-- Fix or rebut findings and queue; pause and ask the user only if Design contradicts their words.
+- **Source:** repeat --source for each record the table calls for. Board follows each `from:` chain and includes the stored draft, definitions and rubric. Use --note for verbatim chat Source marked by speaker and for a worker tier other than standard before it is in the draft's header. For chat-only Source, use `board review <id> --brief --note --not-supplier <supplier>`.
+- **Follow-ups:** a read of the same draft continues that reader's session when it can and selects afresh when it cannot. Use the same Source flags and put chat context and each earlier finding with its fix or rebuttal in the note. Whenever you want another reader, add --fresh, as in `board review <id> --brief --source <id> --fresh --not-supplier <supplier>`. A follow-up is your call.
+- **Fallback:** if no agent answers or starts, add --prompt to print the same packet for a fresh harness subagent (remove --fresh if used) and tell the user why. Name who answered from stderr's `answered by`. If it was your supplier, include the stderr lines explaining who failed or was skipped.
+- Fix or rebut findings and queue. **Never rebut kind 5** (a user decision in a finding-based parked brief with no design talk). Move the finding to `Spinoff`. Pause and ask the user only if Design contradicts their words.
 
 ## Delegating
 
-Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). These one-offs keep no session and can read files across the filesystem, including run logs and board files. For a draft, use Fresh read above. Pass context on stdin. Write access depends on harness (SPEC.md).
+Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). These one-offs keep no session and can read files across the filesystem, including run logs and board files. Pass one-off context on stdin. Write access depends on harness (SPEC.md). For a draft, use Fresh read above.
 
 ## Talking to the user
 

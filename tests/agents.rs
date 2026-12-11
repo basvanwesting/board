@@ -580,12 +580,17 @@ codex-fast codex gpt-mini - fast openai work,review,agent
     );
     assert_eq!(args(&bin, "agy"), None);
     assert_eq!(args(&bin, "claude"), None);
-    assert_eq!(stdin(&bin, "codex"), stdin(&bin, "claude"));
+    assert_eq!(
+        stdin(&bin, "codex"),
+        stdin(&bin, "claude")
+            .replace("brief 1:", "brief 2:")
+            .replace("`board show 1`", "`board show 2`")
+    );
     assert!(!a.data().join(".git/board.lock").exists());
 }
 
 #[test]
-fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
+fn review_frames_the_task_amendments_scope_limits_requested_note_and_pending_diff() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -598,6 +603,7 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\n  task marker  \n\n\
          ## Design\nprivate design marker\n\n## Amendments\n  amendment marker  \n\n\
+         ## Out of scope\n  scope marker  \n\n## Not doable by the worker\n  limit marker  \n\n\
          ## Worker protocol\nprivate protocol marker\n\n## Report\nprivate report marker\n",
     );
     fake(&bin, "codex", &ANSWER);
@@ -615,6 +621,10 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let prompt = stdin(&bin, "codex");
     assert_eq!(preview.stdout, prompt.as_bytes());
+    assert_eq!(
+        prompt.lines().next().unwrap(),
+        "Project proj, brief 1: Build. `board show 1` prints the whole brief, including its Design."
+    );
     assert!(!prompt.contains("Edit nothing and run nothing that writes."));
     let ordered = [
         "Judge the diff against the Task and any Amendments.",
@@ -627,6 +637,9 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
         "## Task\n  task marker  \n",
         "These later answers and decisions also apply to the build.",
         "## Amendments\n  amendment marker  \n",
+        "A change left out for either of the following reasons is no finding.",
+        "## Out of scope\n  scope marker  \n",
+        "## Not doable by the worker\n  limit marker  \n",
         "Builder's note",
         PROMPT,
         "diff --git a/new b/new",
@@ -652,7 +665,21 @@ fn review_frames_only_the_task_amendments_requested_note_and_pending_diff() {
     assert_eq!(board(&a, &bin, &cwd, &["review", "1"], "").code, 0);
     let prompt = stdin(&bin, "codex");
     assert!(!prompt.contains("## Amendments"));
+    assert!(!prompt.contains("## Out of scope"));
+    assert!(!prompt.contains("## Not doable by the worker"));
     assert!(!prompt.contains("Builder's note"));
+
+    let path = a.data().join("proj/briefs/1-build.md");
+    let mut brief = fs::read_to_string(&path).unwrap();
+    brief.push_str("\n## Out of scope\n\n## Not doable by the worker\n  \n");
+    fs::write(path, brief.replace("# Build\n", "# \n")).unwrap();
+    let empty = board(&a, &bin, &cwd, &["review", "1", "--prompt"], "");
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    let empty = String::from_utf8(empty.stdout).unwrap();
+    assert!(empty.starts_with("Project proj, brief 1: build."));
+    assert!(!empty.contains("## Out of scope"));
+    assert!(!empty.contains("## Not doable by the worker"));
+    assert!(!empty.contains("A change left out"));
 }
 
 #[test]

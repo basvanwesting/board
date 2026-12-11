@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use board::board::{ReviewStage, Reviewing};
+use board::board::{BuildReview, ReviewStage, Reviewing};
 use board::roster::{OneOff, Pick, Roster, Tier};
 use board::run::{Asked, Setting, state_dir};
 use board::talk::TalkStatus;
@@ -253,28 +253,34 @@ enum Command {
         #[arg(long, requires = "tier", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
     },
-    /// Ask for a brief's review of this checkout's pending diff, at the
-    /// builder's tier or above, with other suppliers first; with --brief,
-    /// for the fresh read of its draft. A follow-up in the same stage (and,
+    /// Ask for a review of a pending diff or draft report at the builder's
+    /// tier or above, or with --brief a fresh read of the draft brief.
+    /// Other suppliers go first. A follow-up in the same stage (and,
     /// for a build, the same worker run) continues the reviewer's session
     /// when it can, and selects afresh when it cannot
+    #[command(group(ArgGroup::new("draft_source").multiple(true).args(["note", "source"])))]
     Review {
         /// The brief's number, like 128
         id: BriefId,
-        /// Read a builder's note from stdin
+        /// Read a builder's or planner's note from stdin
         #[arg(long)]
         note: bool,
-        /// Print the review prompt with the diff inline, without starting a reviewer
+        /// Print the review prompt with any diff inline, without starting a reviewer
         #[arg(long)]
         prompt: bool,
         /// Ask another reviewer: the stage's session is not continued, and
         /// the reviewer that answered before comes after the others
         #[arg(long, conflicts_with = "prompt")]
         fresh: bool,
-        /// The fresh read of the brief's draft by a deep reader: stdin is
-        /// the prompt, stdout the answer alone
-        #[arg(long, conflicts_with_all = ["note", "prompt"])]
+        /// Review the stored draft brief with a deep reader, using --source or --note
+        #[arg(long, requires = "draft_source")]
         brief: bool,
+        /// With --brief: include this Source record and its from: chain (repeatable)
+        #[arg(long, requires = "brief", value_name = "ID")]
+        source: Vec<ItemId>,
+        /// Review a draft report read from stdin, with any pending diff
+        #[arg(long, conflicts_with_all = ["brief", "note"])]
+        report: bool,
         /// With --brief: readers of this supplier last, after every other
         #[arg(long, requires = "brief", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
@@ -590,20 +596,29 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             prompt,
             fresh,
             brief,
+            source,
+            report,
             not_supplier,
         }) => {
             let stage = if brief {
                 Reviewed::Brief {
-                    prompt: stdin_prompt("review --brief")?,
+                    sources: source,
+                    note: note
+                        .then(|| stdin_prompt("review --brief --note"))
+                        .transpose()?,
                     not_supplier,
                 }
+            } else if report {
+                Reviewed::Report(stdin_prompt("review --report")?)
             } else {
-                Reviewed::Build {
-                    note: note.then(|| stdin_prompt("review --note")).transpose()?,
-                    preview: prompt,
-                }
+                Reviewed::Diff(note.then(|| stdin_prompt("review --note")).transpose()?)
             };
-            Run::Review(id, stage, fresh)
+            Run::Review {
+                id,
+                stage,
+                fresh,
+                preview: prompt,
+            }
         }
     };
     // A note is written as it comes, before the command goes on: `waiting
@@ -657,31 +672,31 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Run::Ls(selection) => Ok((ls(&board.snapshot()?, &selection), Exit::Ok)),
         Run::Show(id) => Ok((board.show(id)?, Exit::Ok)),
-        Run::Review(id, stage, fresh) => {
-            let (stage, preview) = match &stage {
-                Reviewed::Build { note, preview } => (
-                    ReviewStage::Build {
-                        note: note.as_deref(),
-                        preview: *preview,
-                    },
-                    *preview,
-                ),
+        Run::Review {
+            id,
+            stage,
+            fresh,
+            preview,
+        } => {
+            let stage = match &stage {
+                Reviewed::Diff(note) => ReviewStage::Build(BuildReview::Diff(note.as_deref())),
+                Reviewed::Report(report) => ReviewStage::Build(BuildReview::Report(report)),
                 Reviewed::Brief {
-                    prompt,
+                    sources,
+                    note,
                     not_supplier,
-                } => (
-                    ReviewStage::Brief {
-                        prompt,
-                        not_supplier: not_supplier.as_deref(),
-                    },
-                    false,
-                ),
+                } => ReviewStage::Brief {
+                    sources,
+                    note: note.as_deref(),
+                    not_supplier: not_supplier.as_deref(),
+                },
             };
             let result = board.review(
                 id,
                 &Reviewing {
                     stage,
                     fresh,
+                    preview,
                     state: &state,
                     path: path.as_deref(),
                     notes: &|note| complain(&note),
@@ -874,12 +889,11 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
 /// A command line that says what to do.
 /// The stage `board review` was asked for, with what stdin gave it.
 enum Reviewed {
-    Build {
-        note: Option<String>,
-        preview: bool,
-    },
+    Diff(Option<String>),
+    Report(String),
     Brief {
-        prompt: String,
+        sources: Vec<ItemId>,
+        note: Option<String>,
         not_supplier: Option<String>,
     },
 }
@@ -916,7 +930,12 @@ enum Run {
     Migrate,
     Agents,
     Agent(Pick, String),
-    Review(BriefId, Reviewed, bool),
+    Review {
+        id: BriefId,
+        stage: Reviewed,
+        fresh: bool,
+        preview: bool,
+    },
 }
 
 /// `retitle`: what the command line alone rules out is a usage error, before
@@ -1232,13 +1251,6 @@ mod docs {
         let roster = Roster::parse(example);
         assert!(!roster.agents().is_empty());
         assert_eq!(roster.problems(), []);
-    }
-
-    #[test]
-    fn a_fresh_read_checks_the_requested_worker_tier() {
-        let (_, read) = PLAN.split_once("## Fresh read\n").unwrap();
-        let (read, _) = read.split_once("\n## ").unwrap();
-        assert!(read.contains("The brief asks for a worker tier too low for the work."));
     }
 
     #[test]
@@ -1605,8 +1617,9 @@ mod docs {
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
-    const FRESH_READ: &str = "board review <id> --brief --not-supplier <supplier>";
-    const ANOTHER_READER: &str = "board review <id> --brief --fresh --not-supplier <supplier>";
+    const FRESH_READ: &str = "board review <id> --brief --source <id> --not-supplier <supplier>";
+    const ANOTHER_READER: &str =
+        "board review <id> --brief --source <id> --fresh --not-supplier <supplier>";
     /// The fresh read before a follow-up could continue it: a one-off,
     /// which keeps no session.
     const ONE_OFF_READ: &str = "board agent --tier deep --not-supplier <supplier>";
@@ -1697,6 +1710,15 @@ mod docs {
                     );
                     assert!(names(&prompt, REVIEW), "{prompt}");
                     assert!(names(&prompt, "board review 128 --note"), "{prompt}");
+                    assert!(names(&prompt, "board review 128 --report"), "{prompt}");
+                    assert!(
+                        names(&prompt, "board review 128 --report --prompt"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        names(&prompt, "board review 128 --report --fresh"),
+                        "{prompt}"
+                    );
                     assert!(names(&prompt, "board review 128 --prompt"), "{prompt}");
                     assert!(
                         names(&prompt, "board review 128 --prompt --note"),
@@ -1855,6 +1877,11 @@ mod docs {
                 "board amend 1 --resume",
             ),
             ("$ board drop b1", "$ board drp b1", "board drp b1"),
+            (
+                "`board review <id> --brief --source <id> --fresh`",
+                "`board review <id> --brief --fresh`",
+                "board review <id> --brief --fresh",
+            ),
         ] {
             let text = README.replacen(from, to, 1);
             assert!(text != README, "the README no longer has {from}");

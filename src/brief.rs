@@ -24,7 +24,7 @@ use crate::roster::Tier;
 
 /// The header keys of a brief's run: the tier it asks for, and the agent
 /// and the harness's run id `board run` writes.
-const WORKER: &str = "worker";
+pub(crate) const WORKER: &str = "worker";
 const AGENT: &str = "agent";
 const RUN: &str = "run";
 const PLANNER: &str = "planner";

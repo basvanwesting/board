@@ -147,7 +147,7 @@ Board coordinates the claim, agent selection, review prompt and diff. The harnes
 
 - **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft requires a planner name from the roster, with any role. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
 - **Worker** (`work`) is the unattended shell runner started by `board run`. It edits, tests and commits in the checkout, calls a reviewer, and reports or blocks on the board.
-- **Reviewer** (`review`) judges the supplied diff against the Task and amendments. It can consult other files, including run logs and board files, before reporting findings.
+- **Reviewer** (`review`) judges the supplied diff or draft report against the Task and amendments. It can consult other files, including run logs and board files, before reporting findings.
 - **Reader** (`agent`) answers a one-off prompt and can consult files outside the checkout. Planners use readers for fresh reads and exploration.
 
 | Backend | Planner | Worker | Reviewer | Reader |
@@ -188,9 +188,9 @@ Use the roster to admit backends with the permissions each role needs. Install t
 When choosing by tier, Board starts at the requested tier and works upward. At each tier it shuffles suppliers, then shuffles the entries within each supplier and tries them together. When a supplier goes last, Board tries other suppliers at every fitting tier before considering that supplier.
 
 - `board agent <name>` asks that entry regardless of its roles. `board agent --tier <tier>` tries entries with the reader role. Use `board agent --tier <tier> --not-supplier <supplier>` to put one supplier last. These commands read the prompt on stdin, run in the calling directory, keep no session and need no project.
-- `board review <id>` tries entries with the reviewer role at the builder's current roster tier or above, with the builder's supplier last. It uses the builder named in the brief's `agent:` header. If the brief has no `agent:`, choose a reviewer with `board agent <name>`.
-- `board review <id> --brief --not-supplier <supplier>` is a full brief's fresh read. It reads the planner's prompt on stdin and tries `deep` entries with the reader role in the calling directory, with the planner's supplier last.
-- A second `board review <id>` in the same worker run, or a second `board review <id> --brief` for the same brief, first asks the reviewer that answered before, in its session, and says so on stderr (`note: <name> continued its review session`). Board sends the whole current input again. If that session fails, or the reviewer is no longer eligible, Board notes it and selects as on a first call. `board review <id> --fresh` and `board review <id> --brief --fresh` ask for another reviewer: Board does not continue the session and tries the reviewer that answered before after the other eligible ones, with the writer's supplier still last. It answers again when no other supplier's reviewer does. A session belongs to one project, brief, stage, directory and, for a build, the run in the brief's `run:`; a build review of a brief without `run:` keeps none. The record is a file under `$XDG_STATE_HOME/board/reviews/` (default `~/.local/state`).
+- `board review <id>` tries entries with the reviewer role at the builder's current roster tier or above, with the builder's supplier last. It uses the builder named in the brief's `agent:` header. If the brief has no `agent:`, choose a reviewer with `board agent <name>`. `board review <id> --report` uses the same selection.
+- `board review <id> --brief --source <id> --not-supplier <supplier>` gives a full brief its fresh read. Readers come from the `deep` tier with the reader role, with the planner's supplier last.
+- A follow-up in the same worker run or another read of the same draft first asks the reviewer that answered before, in its session, and says so on stderr (`note: <name> continued its review session`). Board sends the whole current input again. If that session fails, or the reviewer is no longer eligible, Board notes it and selects as on a first call. `board review <id> --fresh` and `board review <id> --brief --source <id> --fresh` ask for another reviewer: Board starts a new session and tries the previous reviewer after the other eligible ones, with the writer's supplier still last. It answers again when no other supplier's reviewer does. A session belongs to one project, brief, stage, directory and, for a build, the run in the brief's `run:`. A build review of a brief without `run:` keeps no session. The record is a file under `$XDG_STATE_HOME/board/reviews/` (default `~/.local/state`).
 - `board run` tries entries with the worker role from the brief's requested tier upward and starts the first that passes the launch check. All suppliers are eligible, including the planner's. `board run --restart <id>` prefers another supplier, then another worker from the previous supplier, then the previous worker if still eligible. Each preference uses the same tier and shuffle rules.
 
 ```sh
@@ -204,7 +204,13 @@ Before launching a candidate for a one-off read, review or worker run, Board che
 
 ### What a reviewer is given
 
-Run `board review <id>` from the project's checkout. Board supplies the build-review instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
+Run reviews from the project's checkout.
+
+- `board review <id>` supplies the project's name, brief ID and title, with `board show <id>` for the whole brief. The packet includes the Task, later Amendments, any Out of scope and Not doable by the worker text, and the pending diff against `HEAD` covering staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin.
+- `board review <id> --report` checks an investigation's draft report against the Task, Amendments and cited evidence. Pass the report on stdin. Board includes a pending diff when present. For a follow-up, send the revised report with findings and resolutions below it.
+- `board review <id> --brief --source <id>` supplies the rubric, stored draft and Source records, following their `from:` chains. Repeat --source for additional records. Use `board review <id> --brief --note` for chat Source, an intended worker tier or findings and resolutions. A draft read requires at least one of --source and --note.
+
+Add --prompt to print any review packet without launching a reviewer, as in `board review <id> --prompt`. Any diff appears inline. Board reads stdin only with --note or --report.
 
 Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
 

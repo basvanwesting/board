@@ -142,17 +142,22 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          - Review: on a board brief this bullet replaces the review rules of your global \
          instructions, which are written for a standalone session (its own subagent, one \
          reviewer for diff and message). Run `board review {id}` here, even for trivial edits. \
-         It tries other suppliers at your tier or above first. For round two or a commit \
-         message claim check, run `board review {id} --note` with findings and resolutions or \
+         For a build that leaves no change to commit, run `board review {id} --report` with \
+         the draft report on stdin. For a follow-up, send the revised report with findings and \
+         resolutions below it, using `board review {id} --report` again. \
+         It tries other suppliers at your tier or above first. For a diff review's round two or \
+         a commit message claim check, run `board review {id} --note` with findings and resolutions or \
          the draft commit message on stdin. Within this run a follow-up continues the \
          reviewer's session when it can, for its warm context, and selects afresh when it \
          cannot. Whenever you want another reviewer, for any reason, ask for one with \
-         `board review {id} --fresh` or `board review {id} --fresh --note`. Each commit carries \
+         `board review {id} --fresh`, `board review {id} --fresh --note` or \
+         `board review {id} --report --fresh` as applicable. Each commit carries \
          one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, its message \
          check included, and no other review trailer. If your supplier answered, include \
          stderr for agents skipped or failed. If none answered or started, give a fresh harness \
          subagent the output of `board review {id} --prompt` or \
-         `board review {id} --prompt --note` and report why. A deep review can run past 10 \
+         `board review {id} --prompt --note` or `board review {id} --report --prompt` \
+         and report why. A deep review can run past 10 \
          minutes, and a harness that caps a command there kills the review with stderr still \
          empty. Keep every command under the cap: wait on a background review, or on short \
          waits that return a live handle, until it ends. A killed review is no answer.\n\
