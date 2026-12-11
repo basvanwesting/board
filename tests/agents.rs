@@ -322,7 +322,6 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
             code: 0,
         },
     );
-    let git_reads = ["git diff", "git log", "git show", "git status"];
     let cases: [(&str, &str, Vec<String>, String); 3] = [
         (
             "claude-fast",
@@ -343,9 +342,15 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
             ]
             .into_iter()
             .map(str::to_owned)
-            .chain(git_reads.map(|read| format!("Bash({read}:*)")))
             .chain(
                 [
+                    "Bash(git diff:*)",
+                    "Bash(git log:*)",
+                    "Bash(git show:*)",
+                    "Bash(git status:*)",
+                    "Bash(board show:*)",
+                    "Bash(board ls:*)",
+                    "Bash(board agents:*)",
                     "--disallowedTools",
                     "Bash(*--output*)",
                     "--add-dir",

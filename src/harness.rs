@@ -182,7 +182,7 @@ impl Harness {
                     ] {
                         arg(word);
                     }
-                    for command in GIT_READS {
+                    for command in CLAUDE_READER_COMMANDS {
                         arg(&format!("Bash({command}:*)"));
                     }
                     for word in ["--disallowedTools", "Bash(*--output*)"] {
@@ -1551,9 +1551,17 @@ kill "$watcher" 2>/dev/null
 exit "$status"
 "#;
 
-/// The git commands a one-off may run: what a review or an exploration of
-/// a change reads.
-const GIT_READS: [&str; 4] = ["git diff", "git log", "git show", "git status"];
+/// Readers inspect changes through Git and look up board records. Allow the
+/// Board subcommands individually because their options cannot write.
+const CLAUDE_READER_COMMANDS: [&str; 7] = [
+    "git diff",
+    "git log",
+    "git show",
+    "git status",
+    "board show",
+    "board ls",
+    "board agents",
+];
 
 const CLAUDE_WORK_MODE: &str = "auto";
 const AGY_WORK_SETTINGS: &str =
@@ -2543,6 +2551,14 @@ writable_roots = ["{}"]
                 );
                 for flag in ["--restricted", "--strict-mcp-config", "--allowedTools"] {
                     assert_eq!(claude.contains(&OsString::from(flag)), reader);
+                }
+                for rule in [
+                    "Bash(board show:*)",
+                    "Bash(board ls:*)",
+                    "Bash(board agents:*)",
+                    "Bash(*--output*)",
+                ] {
+                    assert_eq!(claude.contains(&OsString::from(rule)), reader);
                 }
                 let codex = call(Harness::Codex).args;
                 if reader {
