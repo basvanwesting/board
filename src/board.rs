@@ -296,7 +296,8 @@ impl Board {
     ) -> Result<String, Error> {
         let command = OneOff::Review(id);
         let refused = |why: String| Error::Refused(format!("{command}: {why}"));
-        let checkout = review::Checkout::open(&self.cwd, id)?;
+        let reviews = crate::session::review_dir(asked.state, &self.project);
+        let checkout = review::Checkout::open(&self.cwd, id, reviews)?;
         let brief = self.brief(id, &command.to_string());
         if preview {
             return Ok(checkout.prompt(id, &brief?.brief, note, true)?.text);

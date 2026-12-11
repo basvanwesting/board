@@ -460,20 +460,6 @@ impl Roster {
             if passed_over == Some(agent.name.as_str()) {
                 continue;
             }
-            let diff_file = input.diff_file();
-            // Claude's restricted Read refuses paths outside the launch
-            // directory. In a linked worktree the spill lives outside it.
-            if agent.harness == Harness::Claude
-                && diff_file.is_some_and(|file| !file.starts_with(cwd))
-            {
-                let why = "the diff file is outside the checkout and Claude's restricted Read cannot open it";
-                notes(format!("note: {} passed over: {why}", agent.name));
-                failures.push(format!("{}: {why}", agent.name));
-                if continued.is_some() {
-                    passed_over = Some(agent.name.as_str());
-                }
-                continue;
-            }
             let program = match agent.launchable(path, notes) {
                 Ok(program) => program,
                 Err(why) => {

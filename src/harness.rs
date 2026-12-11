@@ -149,6 +149,15 @@ impl Harness {
                 for word in ["--disallowedTools", "Bash(*--output*)"] {
                     arg(word);
                 }
+                if let Some(path) = diff_file {
+                    // Brief 120, Claude 2.1.340: Read needed this grant in
+                    // both checkouts. The adjacent record and an unrelated
+                    // file were still denied. --add-dir skips CLAUDE.md by
+                    // default, --restricted ignores local settings, and the
+                    // added directory contains only the patch.
+                    arg("--add-dir");
+                    arg(&path.parent().expect("patch directory").to_string_lossy());
+                }
                 match session {
                     Session::None => arg("--no-session-persistence"),
                     Session::Start { picked } => {
@@ -214,7 +223,8 @@ impl Harness {
             // given this file rule. File and shell writes to .git still
             // failed. A large review permits the exact spill path as well:
             // the headless Read trial denied an unlisted path, and the
-            // exact rule worked in both a clone and a linked worktree.
+            // exact rule read the state-directory patch in both a clone
+            // and a linked worktree on 1.5.27 (brief 120).
             // Keep the caller's prompt intact. The stream-json input
             // line needs stream-json output.
             Harness::Agy => {

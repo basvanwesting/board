@@ -202,7 +202,7 @@ Before launching a candidate for a one-off read, review or worker run, Board che
 
 Run `board review <id>` from the project's checkout. Board supplies read-only instructions, the Task, later Amendments and the pending diff against `HEAD`, including staged, unstaged and unignored untracked changes. Use `board review <id> --note` to add findings and resolutions or a draft commit message on stdin. Use `board review <id> --prompt` to print the same input with the diff inline without launching a reviewer. Redirect the preview output if your tool truncates it.
 
-Large live reviews use a temporary file in the checkout's Git directory and require the reviewer to return the token on the file's last line. In a linked worktree that file can be outside the worktree. Board passes over Claude for a patch outside its permitted read path and tries another reviewer.
+Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). Claude gets read access to that directory, which holds only the patch. A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
 
 ### The worker run
 

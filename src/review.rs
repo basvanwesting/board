@@ -1,9 +1,9 @@
 //! A build review's input and the lifetime of a spilled diff.
 
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::brief::Brief;
@@ -15,7 +15,7 @@ use crate::run::run_id;
 const INSTRUCTIONS: &str = concat!(
     "Judge the diff against the Task and any Amendments. ",
     "Edit nothing and run nothing that writes. ",
-    "Read only inside this checkout. The supplied diff file is also in scope if Git stores it outside the worktree. ",
+    "Read only inside this checkout and, when supplied, the diff file named below. ",
     "Report concrete failures or costs, no taste. ",
     "If the builder's note is a draft commit message, check each claim against the diff.\n\n"
 );
@@ -37,38 +37,59 @@ fn inline_limit() -> usize {
     INLINE_BYTES
 }
 
-const SPILL_PREFIX: &str = "board-review-";
-const SPILL_SUFFIX: &str = ".diff";
+const PATCH: &str = "patch.diff";
 
 pub(crate) struct Checkout {
     pub(crate) root: PathBuf,
-    git_dir: PathBuf,
+    reviews: PathBuf,
 }
 
 impl Checkout {
-    pub(crate) fn open(cwd: &Path, id: BriefId) -> Result<Self, Error> {
+    pub(crate) fn open(cwd: &Path, id: BriefId, reviews: PathBuf) -> Result<Self, Error> {
         let git = Git::at(cwd);
         let error = |why| Error::Git(format!("review {id}: {why}"));
         let root = git.toplevel().map_err(error)?;
-        let git_dir = git.git_dir().map_err(error)?;
-        Ok(Self { root, git_dir })
+        Ok(Self { root, reviews })
     }
 
     pub(crate) fn clear_stale(&self) -> Result<File, Error> {
-        let git_dir = &self.git_dir;
-        // Lock the directory itself, so no lock file is needed. A
-        // concurrent review must not clean up a live review's patch.
-        let lock = File::open(git_dir).map_err(|why| Error::io("open", git_dir, why))?;
-        lock.lock().map_err(|why| Error::io("lock", git_dir, why))?;
-        for entry in fs::read_dir(git_dir).map_err(|why| Error::io("list", git_dir, why))? {
-            let entry = entry.map_err(|why| Error::io("list", git_dir, why))?;
-            let name = entry.file_name();
-            if name
+        // Hold the project lock through mkdir and locking the new directory,
+        // so no cleaner can mistake a starting review for a killed one.
+        let lock = lock_dir(&self.reviews)?;
+        let entries =
+            fs::read_dir(&self.reviews).map_err(|why| Error::io("list", &self.reviews, why))?;
+        for entry in entries {
+            let entry = entry.map_err(|why| Error::io("list", &self.reviews, why))?;
+            let spill = entry
+                .file_name()
                 .to_str()
-                .and_then(|name| name.strip_prefix(SPILL_PREFIX)?.strip_suffix(SPILL_SUFFIX))
-                .is_some_and(|id| id.parse::<BriefId>().is_ok())
-            {
-                remove(&entry.path())?;
+                .and_then(|name| name.strip_prefix("patch-")?.split_once('-'))
+                .is_some_and(|(id, nonce)| {
+                    id.parse::<BriefId>().is_ok()
+                        && nonce.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+                        && nonce.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+                });
+            if !spill {
+                continue;
+            }
+            let dir = entry.path();
+            // Its reviewer can finish between the listing and the open.
+            let file = match entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    File::open(&dir).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(why) if why.kind() == ErrorKind::NotFound => continue,
+                Err(why) => return Err(Error::io("open", &dir, why)),
+            };
+            match file.try_lock() {
+                Ok(()) => remove_spill(&dir.join(PATCH))?,
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(why)) => return Err(Error::io("lock", &dir, why)),
             }
         }
         Ok(lock)
@@ -113,8 +134,9 @@ impl Checkout {
         text.push_str("\n\nPending diff against HEAD\n\n");
         let delivery = if !preview && diff.len() > inline_limit() {
             let path = self
-                .git_dir
-                .join(format!("{SPILL_PREFIX}{id}{SPILL_SUFFIX}"));
+                .reviews
+                .join(format!("patch-{id}-{}", run_id()?))
+                .join(PATCH);
             writeln!(
                 text,
                 "Read the entire diff file at {} before judging. Give the token \
@@ -158,13 +180,16 @@ impl Prompt<'_> {
     }
 
     pub(crate) fn prepare(&mut self) -> Result<(), Error> {
-        // Prepare only after a reviewer can launch. In a worker sandbox
-        // Git metadata can be read-only along with all harness state.
-        let lock = self.checkout.clear_stale()?;
+        // Defer writes until a reviewer can launch in the current sandbox.
         if let Delivery::Pending { path, diff } =
             std::mem::replace(&mut self.delivery, Delivery::Cleared)
         {
-            self.delivery = Delivery::Spilled(Spill::write(path, lock, &diff)?);
+            let reviews = &self.checkout.reviews;
+            fs::create_dir_all(reviews).map_err(|why| Error::io("create", reviews, why))?;
+            let project_lock = self.checkout.clear_stale()?;
+            self.delivery = Delivery::Spilled(Spill::write(path, project_lock, &diff)?);
+        } else {
+            let _ = self.checkout.clear_stale();
         }
         Ok(())
     }
@@ -179,8 +204,11 @@ impl Prompt<'_> {
 
     pub(crate) fn clean_up(self) -> Result<(), Error> {
         match self.delivery {
-            Delivery::Spilled(spill) => remove(&spill.path),
-            Delivery::Inline | Delivery::Pending { .. } => self.checkout.clear_stale().map(drop),
+            Delivery::Spilled(spill) => remove_spill(&spill.path),
+            Delivery::Inline | Delivery::Pending { .. } => {
+                let _ = self.checkout.clear_stale();
+                Ok(())
+            }
             Delivery::Cleared => Ok(()),
         }
     }
@@ -193,19 +221,28 @@ struct Spill {
 }
 
 impl Spill {
-    fn write(path: PathBuf, lock: File, diff: &[u8]) -> Result<Self, Error> {
+    fn write(path: PathBuf, project_lock: File, diff: &[u8]) -> Result<Self, Error> {
         let token = run_id()?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|why| Error::io("create", &path, why))?;
+        let dir = path.parent().expect("patch directory");
+        // Claude grants access to a directory. Create it exclusively so
+        // settings, instructions and other reviews can never accompany the patch.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|why| Error::io("create", dir, why))?;
+        let lock = lock_dir(dir)?;
+        drop(project_lock); // Only this spill stays locked through the review.
         let spill = Self {
             path,
             token,
             _lock: lock,
         };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&spill.path)
+            .map_err(|why| Error::io("create", &spill.path, why))?;
         file.write_all(diff)
             .and_then(|()| write!(file, "\n{}\n", spill.token))
             .map_err(|why| Error::io("write", &spill.path, why))?;
@@ -215,14 +252,34 @@ impl Spill {
 
 impl Drop for Spill {
     fn drop(&mut self) {
-        let _ = remove(&self.path);
+        let _ = remove_spill(&self.path);
     }
 }
 
-fn remove(path: &Path) -> Result<(), Error> {
+fn remove_spill(path: &Path) -> Result<(), Error> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(why) => Err(Error::io("remove", path, why)),
+        Ok(()) => (),
+        Err(why) if why.kind() == ErrorKind::NotFound => (),
+        Err(why) => return Err(Error::io("remove", path, why)),
     }
+    let dir = path.parent().expect("patch directory");
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        // A foreign file beside a stale patch is its owner's to remove.
+        Err(why)
+            if matches!(
+                why.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(why) => Err(Error::io("remove", dir, why)),
+    }
+}
+
+fn lock_dir(dir: &Path) -> Result<File, Error> {
+    let file = File::open(dir).map_err(|why| Error::io("open", dir, why))?;
+    file.lock().map_err(|why| Error::io("lock", dir, why))?;
+    Ok(file)
 }

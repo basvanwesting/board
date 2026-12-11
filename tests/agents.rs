@@ -34,6 +34,10 @@ const ANSWER: Fake = Fake {
     code: 0,
 };
 
+fn reviews(a: &Machine) -> PathBuf {
+    a.home().join(".local/state/board/reviews/proj")
+}
+
 #[test]
 fn one_offs_refuse_unwritable_harnesses_before_launch() {
     let world = World::new();
@@ -46,9 +50,9 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
     world.unwritable_dir(&claude);
     world.unwritable_dir(&codex);
     world.unwritable_dir(&gemini);
-    // An unremovable stale entry must not hide the harness-state exit code.
-    let stale = a.proj().join(".git/board-review-8.diff");
-    fs::create_dir(&stale).unwrap();
+    // A harness-state refusal defers cleanup until the retry.
+    let stale = reviews(&a).join("patch-8-18930db5-9d74-4fa2-a7f0-81d14591ab32");
+    fs::create_dir_all(&stale).unwrap();
     a.write(
         "agents.md",
         "claude-fast claude m - fast anthropic review,agent\n\
@@ -94,7 +98,6 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
         assert_eq!(args(&bin, "claude"), None);
     }
     assert!(stale.is_dir());
-    fs::remove_dir(&stale).unwrap();
 
     // Codex's first launch gets a writable parent while Claude stays blocked.
     fs::remove_file(&codex).unwrap();
@@ -770,68 +773,67 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
         ],
     );
     fs::copy(clone.join("pending"), linked.join("pending")).unwrap();
-    for (cwd, dir) in [
-        (&clone, clone.join(".git")),
-        (&linked, clone.join(".git/worktrees/linked")),
-    ] {
-        let spill = dir.join("board-review-1.diff");
-        let stale = dir.join("board-review-9.diff");
+    let reviews = reviews(&a);
+    let empty = || fs::read_dir(&reviews).unwrap().next().is_none();
+    for cwd in [&clone, &linked] {
+        let stale = reviews.join("patch-9-18930db5-9d74-4fa2-a7f0-81d14591ab32");
         let run = |args| {
             run_board(
                 board_command(&a, &bin, cwd, args).env("BOARD_TEST_REVIEW_INLINE_BYTES", "1"),
                 "",
             )
         };
-        fs::write(&stale, "stale diff").unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("patch.diff"), "stale diff").unwrap();
         let preview = run(&["review", "1", "--prompt"]);
         assert_eq!(preview.code, 0, "{}", preview.stderr);
         assert!(String::from_utf8_lossy(&preview.stdout).contains("+patch content"));
         assert!(stale.exists());
-        assert!(!spill.exists());
+        assert_eq!(fs::read_dir(&reviews).unwrap().count(), 1);
         assert_eq!(args(&bin, "codex"), None);
 
-        fake(&bin, "claude", &ANSWER);
+        // The clone's reviewer runs a second review before reading its own
+        // token. The linked reviewer inherits a known permissive umask.
+        // Both must still have only their own private patch in the grant.
         executable(
-            &bin.join("codex"),
+            &bin.join("claude"),
             &format!(
-                "#!/bin/sh\n\
-             /bin/cat > \"$0.stdin\"\n\
-             printf 'called' > \"$0.args\"\n\
-             /bin/grep -Fq -- {} \"$0.stdin\" || exit 91\n\
-             /bin/grep -Fq -- '+patch content' {} || exit 92\n\
-             printf '\\n  '; /bin/tail -n 1 {}\n\
-             printf 'Looks right.\\n'\n",
-                quoted(&format!("Read the entire diff file at {}", spill.display())),
-                quoted(spill.to_str().unwrap()),
-                quoted(spill.to_str().unwrap()),
+                r#"#!/bin/sh
+set -eu
+while [ "$1" != --add-dir ]; do shift; done
+grant=$2
+[ "${{grant%/*}}" = {reviews} ]
+/bin/grep -Fq "Read the entire diff file at $grant/patch.diff"
+set -- "$grant"/*
+[ "$#" -eq 1 ] && [ "$1" = "$grant/patch.diff" ] || exit 91
+[ -n "$(/usr/bin/find "$1" -perm 0600 -type f)" ] || exit 92
+if [ "$PWD" = {clone} ]; then
+    (cd {linked} && umask 000 && {board} review 1 >/dev/null)
+fi
+/bin/grep -Fq '+patch content' "$1"
+/bin/tail -n 1 "$1"
+printf 'Looks right.\n'
+"#,
+                clone = quoted(clone.to_str().unwrap()),
+                reviews = quoted(reviews.to_str().unwrap()),
+                linked = quoted(linked.to_str().unwrap()),
+                board = quoted(env!("CARGO_BIN_EXE_board")),
             ),
         );
         let ran = run(&["review", "1"]);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
-        if cwd == &clone {
-            assert!(
-                ran.stderr
-                    .contains("claude-fast failed: did not read the diff file")
-            );
-        } else {
-            assert!(
-                ran.stderr
-                    .contains("claude-fast passed over: the diff file is outside the checkout")
-            );
-            assert_eq!(args(&bin, "claude"), None);
-        }
-        assert!(ran.stderr.contains("answered by codex-fast"));
-        assert!(!spill.exists());
-        assert!(!stale.exists());
+        assert!(ran.stderr.contains("answered by claude-fast"));
+        assert!(empty());
 
+        fake(&bin, "claude", &ANSWER);
         fake(&bin, "codex", &ANSWER);
         assert!(
             run(&["review", "1"])
                 .failed(4)
                 .contains("codex-fast failed: did not read the diff file")
         );
-        assert!(!spill.exists());
+        assert!(empty());
 
         a.write(
             "agents.md",
@@ -851,17 +853,60 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
         let stderr = run(&["review", "1"]).failed(4);
         assert!(stderr.contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]"));
         assert!(stderr.contains("agy-fast failed: did not read the diff file"));
-        assert!(!spill.exists());
+        assert!(empty());
+        let prompt = stdin(&bin, "agy");
+        let (_, after) = prompt.split_once("Read the entire diff file at ").unwrap();
+        let (spill, _) = after.split_once(" before judging.").unwrap();
+        assert!(
+            args(&bin, "agy")
+                .unwrap()
+                .iter()
+                .any(|arg| arg.contains(&format!("read_file({spill})")))
+        );
         a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
 
-        fs::write(&spill, "stale diff").unwrap();
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("patch.diff"), "stale diff").unwrap();
         fs::remove_file(cwd.join("pending")).unwrap();
         assert!(run(&["review", "1"]).failed(1).contains("no pending diff"));
-        assert!(!spill.exists());
+        assert!(empty());
         for name in ["claude", "codex"] {
             let _ = fs::remove_file(bin.join(format!("{name}.args")));
         }
     }
+}
+
+#[test]
+fn inline_review_answers_with_an_unwritable_state_parent() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    review_fixture(&a, "codex-fast");
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai work,review\n",
+    );
+    fake(&bin, "codex", &ANSWER);
+    let state = world.dir().join("unwritable-state");
+    world.unwritable_dir(&state);
+    let ran = run_board(
+        board_command(&a, &bin, &a.proj(), &["review", "1"]).env("XDG_STATE_HOME", &state),
+        "",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
+    assert!(!state.join("board/reviews/proj").exists());
+
+    // On a writable retry a killed review's patch can be reclaimed,
+    // including when another file has since been put beside it.
+    let abandoned = reviews(&a).join("patch-8-18930db5-9d74-4fa2-a7f0-81d14591ab32");
+    fs::create_dir_all(&abandoned).unwrap();
+    fs::write(abandoned.join("patch.diff"), "abandoned").unwrap();
+    fs::write(abandoned.join("keep"), "someone else's file").unwrap();
+    let retry = board(&a, &bin, &a.proj(), &["review", "1"], "");
+    assert_eq!(retry.code, 0, "{}", retry.stderr);
+    assert!(!abandoned.join("patch.diff").exists());
+    assert!(abandoned.join("keep").exists());
 }
 
 #[test]

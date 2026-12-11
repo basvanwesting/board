@@ -47,6 +47,13 @@ pub(crate) struct Kept {
     pub(crate) session: String,
 }
 
+pub(crate) fn review_dir(state: &Path, project: &ProjectName) -> PathBuf {
+    state
+        .join("board")
+        .join("reviews")
+        .join(project.to_string())
+}
+
 impl Scope {
     /// `state` is `$XDG_STATE_HOME`, else `~/.local/state`; `checkout` the
     /// directory the reviewer runs in, which is where a harness looks a
@@ -63,11 +70,7 @@ impl Scope {
             Stage::Build { run } => ("build", Some(run.to_owned())),
         };
         Self {
-            file: state
-                .join("board")
-                .join("reviews")
-                .join(project.to_string())
-                .join(format!("{brief}-{name}")),
+            file: review_dir(state, project).join(format!("{brief}-{name}")),
             checkout: checkout.display().to_string(),
             run,
         }
