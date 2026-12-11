@@ -454,7 +454,9 @@ pub(crate) struct Assigned {
     pub(crate) run: Option<String>,
 }
 
-pub(crate) type Assign<'a> = dyn Fn(Tier, Option<&str>, &str) -> Result<Assigned, Error> + 'a;
+/// Picks the agent for a tier, given the agents tried before
+/// ([`crate::roster::Roster::worker`]).
+pub(crate) type Assign<'a> = dyn Fn(Tier, &[String], &str) -> Result<Assigned, Error> + 'a;
 
 pub(crate) enum RunClaim {
     Claimed(BriefId, Assigned, BriefKind),
@@ -482,7 +484,7 @@ pub(crate) fn claim_run(
     let file = project
         .brief_mut(*number)
         .map_err(|why| refused(no_brief(*number, why)))?;
-    let assigned = assign_run(file, None, &what, assign)?;
+    let assigned = assign_run(file, &[], &what, assign)?;
     Ok((
         RunClaim::Claimed(*number, assigned, file.brief.kind()),
         claim.to_string(),
@@ -499,14 +501,23 @@ pub(crate) fn restart_run(
     // An answer to a block moves the brief to Started before a new run
     // can take over. Liveness belongs to the planner that ran the worker.
     let file = started(project, number).map_err(refused)?;
-    let previous = file.brief.agent();
-    let assigned = assign_run(file, previous.as_deref(), &what, assign)?;
+    // The agent that ran before moves to the end of `tried:`, so the
+    // line stays least recently tried first (brief 129).
+    let mut tried = file.brief.tried();
+    if let Some(previous) = file.brief.agent() {
+        tried.retain(|name| *name != previous);
+        tried.push(previous);
+    }
+    let assigned = assign_run(file, &tried, &what, assign)?;
+    if !tried.is_empty() {
+        file.brief.set_tried(&tried);
+    }
     Ok(((assigned, file.brief.kind()), format!("restarted {number}")))
 }
 
 fn assign_run(
     file: &mut BriefFile,
-    previous: Option<&str>,
+    tried: &[String],
     what: &str,
     assign: &Assign<'_>,
 ) -> Result<Assigned, Error> {
@@ -514,7 +525,7 @@ fn assign_run(
         .brief
         .worker()
         .map_err(|why| Error::Refused(format!("{what}: {why}")))?;
-    let assigned = assign(tier, previous, what)?;
+    let assigned = assign(tier, tried, what)?;
     file.brief.set_agent(&assigned.agent.name);
     match assigned.run.as_deref() {
         Some(run) => file.brief.set_run(run),
@@ -639,6 +650,28 @@ pub(crate) fn block(
     file.transition(Transition::Block, now)
         .map_err(|error| refused(not_moved(&error, Status::Started)))?;
     Ok(format!("blocked {number}"))
+}
+
+/// Blocks a started brief whose run could not be started, as [`block`]
+/// does. With `clear_run`, the `run:` the claim or restart wrote for a
+/// harness whose id `board` picks goes too: that session was never made,
+/// so the brief is restarted after the answer, never continued (brief 129).
+pub(crate) fn block_unstarted(
+    project: &mut Project,
+    number: BriefId,
+    question: &EntryText,
+    now: Stamp,
+    clear_run: bool,
+) -> Result<String, Error> {
+    let blocked = block(project, number, question, now)?;
+    if clear_run {
+        project
+            .brief_mut(number)
+            .map_err(|why| Error::Refused(format!("block {number}: {}", no_brief(number, why))))?
+            .brief
+            .clear_run();
+    }
+    Ok(blocked)
 }
 
 /// Appends an amendment under `## Amendments` to a brief the worker has or

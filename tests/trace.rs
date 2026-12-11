@@ -3198,6 +3198,13 @@ impl<'w> Oracle<'w> {
                 .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
             {
                 // The run id `run` notes as it starts its worker.
+            } else if line
+                .strip_prefix("board: note: run ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
+            {
+                // `run`'s recovery of its stalled worker (brief 129), step
+                // by step, a refused restart included.
             } else if line.starts_with("board: not pushed: ")
                 || line.starts_with("board: not pushed yet: ")
             {
@@ -3717,13 +3724,16 @@ impl<'w> Oracle<'w> {
                     .and_then(|name| name.strip_suffix('\n'));
                 let number = run_number(run);
                 if *run_ {
-                    // The worker ended without a word: the brief stays
-                    // `started`, and the line says so with exit 1.
+                    // The worker ended without a word, on the start and
+                    // on `run`'s own continue (and its restart, when that
+                    // reached the remote): the brief stays `started`, and
+                    // the line says so with exit 1.
                     prop_assert!(
                         run.code == Some(1)
-                            && run
-                                .stdout
-                                .contains(" started: the run ended without a report (exit 0)  "),
+                            && run.stdout.contains(
+                                " started: the run ended without a report (exit 0); tried start, \
+                                 continue"
+                            ),
                         "{:?}",
                         run
                     );

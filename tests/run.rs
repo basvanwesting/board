@@ -58,16 +58,18 @@ fn bin(world: &World) -> PathBuf {
     bin
 }
 
-/// Installs a fake `name`: it records its arguments, its directory and its
-/// pid, prints `$0.first`, waits on the FIFO `$0.go` while there is one,
-/// runs `$0.act` and exits with `$0.code` (else 0). Absolute paths and
-/// builtins only.
+/// Installs a fake `name`: it records its arguments (in `$0.args`, and per
+/// launch in `$0.args.<n>`), its directory and its pid, prints `$0.first`,
+/// waits on the FIFO `$0.go` while there is one, runs `$0.act` and exits
+/// with `$0.code` (else 0). Absolute paths and builtins only.
 fn fake(bin: &Path, name: &str) {
     let file = bin.join(name);
     fs::write(
         &file,
         "#!/bin/sh\n\
          printf '%s\\0' \"$@\" > \"$0.args\"\n\
+         n=1; while [ -e \"$0.args.$n\" ]; do n=$((n + 1)); done\n\
+         printf '%s\\0' \"$@\" > \"$0.args.$n\"\n\
          pwd > \"$0.cwd\"\n\
          echo $$ > \"$0.pid\"\n\
          if [ -e \"$0.first\" ]; then /bin/cat \"$0.first\"; fi\n\
@@ -141,6 +143,27 @@ fn args(bin: &Path, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The arguments of every launch of the fake since the last call, in
+/// launch order.
+fn launches(bin: &Path, name: &str) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    for n in 1.. {
+        let file = bin.join(format!("{name}.args.{n}"));
+        let Ok(text) = fs::read_to_string(&file) else {
+            break;
+        };
+        fs::remove_file(file).unwrap();
+        all.push(
+            text.strip_suffix('\0')
+                .unwrap()
+                .split('\0')
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    all
+}
+
 fn words(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
 }
@@ -212,11 +235,12 @@ fn agent_attribution_survives_the_full_brief_lifecycle() {
         "first",
         "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n",
     );
+    // Stalls on the start, the continue and the restart on the same agent.
     assert_eq!(board_run(&a, &bin, &[]).code, 1);
     let started = brief(&world, 1);
     assert_eq!(header(&started, "status").as_deref(), Some("started"));
     assert!(started.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
-    assert!(started.contains("\nagent: codex-std\nrun: th-1\n"));
+    assert!(started.contains("\nagent: codex-std\ntried: codex-std\nrun: th-1\n"));
     a.board_with_input(
         &["report", "1", "--reviewer", "agy-fast,claude-fast,agy-fast"],
         b"Done.\n",
@@ -228,7 +252,7 @@ fn agent_attribution_survives_the_full_brief_lifecycle() {
     assert!(filed.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
     assert!(
         filed
-            .contains("\nagent: codex-std\nrun: th-1\nreviewer: agy-fast, claude-fast\nreported: ")
+            .contains("\nagent: codex-std\ntried: codex-std\nrun: th-1\nreviewer: agy-fast, claude-fast\nreported: ")
     );
     assert_eq!(header(&filed, "status").as_deref(), Some("filed"));
     assert!(header(&filed, "filed").unwrap().ends_with('Z'));
@@ -603,7 +627,10 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
     );
     let expected_settings =
         r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
-    for tail in [&[][..], &["--continue", "1", "resume"]] {
+    for (tail, tried) in [
+        (&[][..], "start, continue, restart"),
+        (&["--continue", "1", "resume"], "continue, restart"),
+    ] {
         let ran = run(a
             .command()
             .current_dir(&linked)
@@ -615,20 +642,24 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
         said(
             &ran.stdout,
             1,
-            "started: the run ended without a report (exit 0)",
+            &format!("started: the run ended without a report (exit 0); tried {tried}"),
         );
-        let agy_args = args(&bin, "agy");
-        assert!(
-            agy_args
-                .windows(2)
-                .any(|pair| pair == ["--add-dir", custom.to_str().unwrap()])
-        );
-        assert!(
-            agy_args
-                .windows(2)
-                .any(|pair| pair == ["--settings", expected_settings]),
-            "{agy_args:?}"
-        );
+        // Every launch of the call, its own continue and restart too.
+        let all = launches(&bin, "agy");
+        assert_eq!(all.len(), tried.split(", ").count(), "{all:?}");
+        for agy_args in all {
+            assert!(
+                agy_args
+                    .windows(2)
+                    .any(|pair| pair == ["--add-dir", custom.to_str().unwrap()])
+            );
+            assert!(
+                agy_args
+                    .windows(2)
+                    .any(|pair| pair == ["--settings", expected_settings]),
+                "{agy_args:?}"
+            );
+        }
     }
 }
 
@@ -665,9 +696,25 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         said(
             &ran.stdout,
             1,
-            &format!("started: the run ended without a report (exit 0; {denial})"),
+            &format!(
+                "started: the run ended without a report (exit 0; {denial}); tried start, restart"
+            ),
         );
-        assert!(!ran.stderr.contains("denied:"), "{ran:?}");
+        // The same session would meet the same denial: no continue.
+        assert!(
+            ran.stderr.contains(&format!(
+                "ended without a report (exit 0; {denial}), output "
+            )) && ran
+                .stderr
+                .contains("; restarting it once, as a continue would meet the same denial\n"),
+            "{ran:?}"
+        );
+        let all = launches(&bin, "agy");
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(
+            !all.iter()
+                .any(|args| args.contains(&"--conversation".to_owned()))
+        );
 
         for stream in [
             "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"\"}}\n",
@@ -681,7 +728,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
             said(
                 &ran.stdout,
                 1,
-                "started: the run ended without a report (exit 0)",
+                "started: the run ended without a report (exit 0); tried restart, continue",
             );
             assert!(!ran.stderr.contains("denied:"), "{ran:?}");
         }
@@ -740,10 +787,16 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         queued(&a, 1, &["--light"], &["--worker", tier]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{harness}: {ran:?}");
+        // Codex found no run id in the Agy line, so it is not continued.
+        let tried = if harness == "claude" {
+            "start, continue, restart"
+        } else {
+            "start, restart"
+        };
         said(
             &ran.stdout,
             1,
-            "started: the run ended without a report (exit 0)",
+            &format!("started: the run ended without a report (exit 0); tried {tried}"),
         );
         assert!(!ran.stderr.contains("denied:"), "{harness}: {ran:?}");
     }
@@ -765,7 +818,7 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
     said(
         &ran.stdout,
         1,
-        "started: the run ended without a report (exit 3)",
+        "started: the run ended without a report (exit 3); tried start, restart",
     );
     // No first line with an id: noted, so the session knows.
     assert!(
@@ -774,12 +827,31 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
         "{ran:?}"
     );
     assert_eq!(header(&brief(&world, 1), "run"), None);
-    // So it cannot be continued.
-    assert_eq!(
-        board_run(&a, &bin, &["--continue", "1", "go on"]).failed(1),
-        "board: run --continue 1: its header has no `agent:` or no `run:`, so `board run` did \
-         not start it, or its run id never came\n"
+    // So it is not continued but restarted, by the call and by `--continue`.
+    assert!(
+        ran.stderr.contains(
+            "; restarting it once, as it cannot be continued: its header has no `agent:` or no \
+             `run:`"
+        ),
+        "{ran:?}"
     );
+    assert_eq!(launches(&bin, "codex").len(), 2);
+    let ran = board_run(&a, &bin, &["--continue", "1", "go on"]);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    said(
+        &ran.stdout,
+        1,
+        "started: the run ended without a report (exit 3); tried restart",
+    );
+    assert!(
+        ran.stderr.contains(
+            "board: note: run --continue 1: its header has no `agent:` or no `run:`, so `board \
+             run` did not start it, or its run id never came; starting a new run as --restart does, \
+             without the given line"
+        ),
+        "{ran:?}"
+    );
+    assert_eq!(launches(&bin, "codex").len(), 1);
 }
 
 /// The tier: `--worker`, else fast for a light brief and standard for any
@@ -935,10 +1007,12 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
     }));
 }
 
-/// `--continue` takes a started brief whose header names an installed agent
-/// of the roster and a run; refused otherwise, nothing started.
+/// `--continue` refuses what is not started, nothing started. A started
+/// brief whose run cannot be continued gets a new run with the worker
+/// prompt, and a note says why: no `run:`, its agent gone from the roster,
+/// its harness not on the `PATH`.
 #[test]
-fn continue_refuses_what_it_cannot_continue() {
+fn continue_refuses_what_is_not_started_and_restarts_what_it_cannot_continue() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -954,30 +1028,444 @@ fn continue_refuses_what_it_cannot_continue() {
         refused(&["--continue", "2", "go on"]),
         "board: run --continue 2: no such brief\n"
     );
-    // Claimed by `next`: no `agent:`, no `run:`.
-    a.board(&["next"]).ok();
-    assert!(
-        refused(&["--continue", "1", "go on"]).contains("its header has no `agent:` or no `run:`")
-    );
-    let file = "proj/briefs/1-fix-it.md";
-    let text = String::from_utf8(a.file(file).unwrap()).unwrap();
-    let with = |agent: &str| text.replacen("\n\n", &format!("\nagent: {agent}\nrun: th-1\n\n"), 1);
-    a.write(file, with("nobody"));
-    assert_eq!(
-        refused(&["--continue", "1", "go on"]),
-        "board: run --continue 1: agent nobody is no longer in the roster\n"
-    );
-    a.write(file, with("agy-deep"));
-    assert_eq!(
-        refused(&["--continue", "1", "go on"]),
-        "board: run --continue 1: agent agy-deep: agy is not installed\n"
-    );
     assert_eq!(
         board_run(&a, &bin, &["--continue", "1", " "]).failed(2),
         "board: run --continue 1: the line is empty; it is what the run is continued with\n"
     );
-    assert_eq!(board_run(&a, &bin, &["--continue", "1"]).code, 2);
+    assert!(launches(&bin, "codex").is_empty());
+    // Claimed by `next`: no `agent:`, no `run:`.
+    a.board(&["next"]).ok();
+    let file = "proj/briefs/1-fix-it.md";
+    let text = String::from_utf8(a.file(file).unwrap()).unwrap();
+    let with = |agent: &str| text.replacen("\n\n", &format!("\nagent: {agent}\nrun: th-1\n\n"), 1);
+    for (agent, why) in [
+        (
+            None,
+            "its header has no `agent:` or no `run:`, so `board run` did not start it, or its \
+             run id never came",
+        ),
+        (Some("nobody"), "agent nobody is no longer in the roster"),
+        (Some("agy-deep"), "agent agy-deep: agy is not installed"),
+    ] {
+        a.write(
+            file,
+            match agent {
+                Some(agent) => with(agent),
+                None => text.clone(),
+            },
+        );
+        let ran = board_run(&a, &bin, &["--continue", "1", "go on"]);
+        assert_eq!(ran.code, 1, "{why}: {ran:?}");
+        // A `--continue` call adds no continue of the new run.
+        said(
+            &ran.stdout,
+            1,
+            "started: the run ended without a report (exit 0); tried restart",
+        );
+        assert!(
+            ran.stderr.contains(&format!(
+                "board: note: run --continue 1: {why}; starting a new run as --restart does, \
+                 without the given line\n"
+            )),
+            "{ran:?}"
+        );
+        let all = launches(&bin, "codex");
+        assert_eq!(all.len(), 1, "{why}");
+        assert_eq!(
+            all[0].last(),
+            Some(&worker_prompt(
+                BriefId::new(1),
+                BriefKind::Full,
+                true,
+                Harness::Codex
+            ))
+        );
+        let now = brief(&world, 1);
+        assert_eq!(header(&now, "agent").as_deref(), Some("codex-std"));
+        assert_eq!(header(&now, "tried").as_deref(), agent);
+    }
+}
+
+/// Without a line `--continue` sends board's own; with one, that one.
+#[test]
+fn continue_sends_boards_line_without_one_of_its_own() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", ROSTER);
+    fake(&bin, "codex");
+    act(&bin, "codex", 1, Some("block"));
+    set(
+        &bin,
+        "codex",
+        "first",
+        "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n",
+    );
+    queued(&a, 1, &[], &[]);
+    said(&board_run(&a, &bin, &[]).stdout, 1, "blocked");
+    for (line, sent) in [
+        (None, board::run::continuation(BriefId::new(1))),
+        (Some("mine"), "mine".to_owned()),
+    ] {
+        a.board_with_input(&["amend", "1"], b"the answer\n").ok();
+        let mut command = vec!["--continue", "1"];
+        command.extend(line);
+        let ran = board_run(&a, &bin, &command);
+        assert_eq!(ran.code, 0, "{ran:?}");
+        said(&ran.stdout, 1, "blocked");
+        assert_eq!(args(&bin, "codex").last(), Some(&sent));
+    }
+    assert_eq!(
+        board::run::continuation(BriefId::new(1)),
+        "Brief 1 is still started or has a new amendment: read it with `board show 1`, then \
+         continue it by its Worker protocol, or block with your question."
+    );
+}
+
+/// A read-only state directory of the run's agent stays the exit 5
+/// refusal, though another harness could start: the warm session is not
+/// given up for a sandbox.
+#[test]
+fn continue_refuses_a_read_only_state_directory_though_another_harness_could_start() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    let blocked = world.dir().join("blocked");
+    world.unwritable_dir(&blocked);
+    a.write(
+        "agents.md",
+        "claude-std claude m - standard anthropic work\ncodex-std codex m - standard openai work\n",
+    );
+    fake(&bin, "claude");
+    fake(&bin, "codex");
+    queued(&a, 1, &[], &[]);
+    a.board(&["next"]).ok();
+    started_with_agent(&a, "claude-std", Some("session-1"));
+    a.board(&["sync"]).ok();
+    let before = brief(&world, 1);
+    let stderr = run(a
+        .command()
+        .env("PATH", &bin)
+        .env("CLAUDE_CONFIG_DIR", blocked.join("claude"))
+        .args(["run", "--continue", "1"]))
+    .failed(5);
+    assert!(
+        stderr.contains("run --continue 1: this shell cannot start an agent"),
+        "{stderr}"
+    );
+    assert_eq!(brief(&world, 1), before);
+    assert!(launches(&bin, "claude").is_empty());
+    assert!(launches(&bin, "codex").is_empty());
+}
+
+/// A standard brief starts on `claude-std`, the lowest tier; a restart
+/// prefers `codex-deep`, the other supplier.
+const RECOVERY_ROSTER: &str = "\
+claude-std claude m - standard anthropic work
+codex-deep codex m - deep openai work
+";
+
+/// The fake reports from its `n`th launch on.
+fn report_from(bin: &Path, name: &str, n: u32) {
+    let board = quote(env!("CARGO_BIN_EXE_board"));
+    set(
+        bin,
+        name,
+        "act",
+        &format!(
+            "if [ \"$n\" -ge {n} ]; then printf 'built\\n' | {board} report 1 >/dev/null; fi\n"
+        ),
+    );
+}
+
+/// A stall is continued once, with board's line, in the same call.
+#[test]
+fn a_stall_is_continued_once_in_the_same_call() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", RECOVERY_ROSTER);
+    fake(&bin, "claude");
+    report_from(&bin, "claude", 2);
+    queued(&a, 1, &[], &[]);
+    let ran = board_run(&a, &bin, &[]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let out = said(&ran.stdout, 1, "reported");
+    let run = header(&brief(&world, 1), "run").unwrap();
+    let all = launches(&bin, "claude");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1][..3], words(&["-p", "--resume", &run]));
+    assert_eq!(
+        all[1].last(),
+        Some(&board::run::continuation(BriefId::new(1)))
+    );
+    assert!(
+        ran.stderr
+            .contains("board: note: run 1: ended without a report (exit 0), output ")
+            && ran.stderr.contains("; continuing it once\n")
+            && ran.stderr.contains(&format!(
+                "board: note: run 1: continued on claude-std, output {}\n",
+                out.display()
+            )),
+        "{ran:?}"
+    );
     assert!(!bin.join("codex.args").exists());
+    assert_eq!(header(&brief(&world, 1), "tried"), None);
+}
+
+/// Still started after the continue: restarted once, on another agent, which
+/// reports; three stalls end in the `started` line after three launches.
+#[test]
+fn a_second_stall_is_restarted_once_on_another_agent() {
+    for codex_reports in [true, false] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", RECOVERY_ROSTER);
+        fake(&bin, "claude");
+        fake(&bin, "codex");
+        if codex_reports {
+            report_from(&bin, "codex", 1);
+        }
+        queued(&a, 1, &[], &[]);
+        let ran = board_run(&a, &bin, &[]);
+        let text = brief(&world, 1);
+        assert_eq!(header(&text, "agent").as_deref(), Some("codex-deep"));
+        assert_eq!(header(&text, "tried").as_deref(), Some("claude-std"));
+        assert_eq!(launches(&bin, "claude").len(), 2);
+        let restart = launches(&bin, "codex");
+        assert_eq!(restart.len(), 1);
+        assert_eq!(
+            restart[0].last(),
+            Some(&worker_prompt(
+                BriefId::new(1),
+                BriefKind::Full,
+                true,
+                Harness::Codex
+            ))
+        );
+        for note in [
+            "; continuing it once\n",
+            "board: note: run 1: continued on claude-std, output ",
+            "; restarting it once\n",
+            "board: note: run 1: restarted on codex-deep, output ",
+        ] {
+            assert!(ran.stderr.contains(note), "{note}: {ran:?}");
+        }
+        if codex_reports {
+            assert_eq!(ran.code, 0, "{ran:?}");
+            said(&ran.stdout, 1, "reported");
+            continue;
+        }
+        assert_eq!(ran.code, 1, "{ran:?}");
+        said(
+            &ran.stdout,
+            1,
+            "started: the run ended without a report (exit 0); tried start, continue, restart",
+        );
+
+        // A call that was itself `--restart` adds no second restart, and
+        // one that was `--continue` no second continue. The restart goes
+        // back to claude-std, tried least recently, and is continued; the
+        // continue's restart to codex-deep.
+        for (command, tried, claude, codex) in [
+            (&["--restart", "1"][..], "restart, continue", 2, 0),
+            (&["--continue", "1"][..], "continue, restart", 1, 1),
+        ] {
+            let ran = board_run(&a, &bin, command);
+            assert_eq!(ran.code, 1, "{ran:?}");
+            said(
+                &ran.stdout,
+                1,
+                &format!("started: the run ended without a report (exit 0); tried {tried}"),
+            );
+            assert_eq!(launches(&bin, "claude").len(), claude, "{command:?}");
+            assert_eq!(launches(&bin, "codex").len(), codex, "{command:?}");
+        }
+    }
+}
+
+/// A refused automatic restart is a note, and the call ends on the stall's
+/// line: here the continued worker takes the work role off the roster.
+#[test]
+fn a_refused_automatic_restart_ends_on_the_stall() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", RECOVERY_ROSTER);
+    fake(&bin, "claude");
+    let roster = a.data().join("agents.md");
+    set(
+        &bin,
+        "claude",
+        "act",
+        &format!(
+            "if [ \"$n\" -ge 2 ]; then printf 'claude-std claude m - standard anthropic review\\n' > {}; fi\n",
+            quote(roster.to_str().unwrap())
+        ),
+    );
+    queued(&a, 1, &[], &[]);
+    let ran = board_run(&a, &bin, &[]);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    said(
+        &ran.stdout,
+        1,
+        "started: the run ended without a report (exit 0); tried start, continue",
+    );
+    assert!(
+        ran.stderr.contains("; restarting it once\n")
+            && ran
+                .stderr
+                .contains("board: note: run 1: the restart was refused: run --restart 1: "),
+        "{ran:?}"
+    );
+    assert_eq!(launches(&bin, "claude").len(), 2);
+    assert_eq!(
+        header(&brief(&world, 1), "agent").as_deref(),
+        Some("claude-std")
+    );
+}
+
+/// A report that reaches the remote from elsewhere during the stall is
+/// what the restart's fetch brings in: the call says `reported`, not the
+/// stale `started` it held before the refused restart.
+#[test]
+fn a_report_the_restart_fetches_is_the_outcome() {
+    let world = World::new();
+    let a = world.a();
+    let b = world.b();
+    let bin = bin(&world);
+    a.write("agents.md", RECOVERY_ROSTER);
+    fake(&bin, "claude");
+    queued(&a, 1, &[], &[]);
+    let board = quote(env!("CARGO_BIN_EXE_board"));
+    set(
+        &bin,
+        "claude",
+        "act",
+        &format!(
+            "if [ \"$n\" -ge 2 ]; then (cd {} && HOME={} && export HOME && printf 'built\\n' | {board} report 1 >/dev/null); fi\n",
+            quote(b.proj().to_str().unwrap()),
+            quote(b.home().to_str().unwrap()),
+        ),
+    );
+    let ran = board_run(&a, &bin, &[]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    said(&ran.stdout, 1, "reported");
+    assert!(
+        ran.stderr.contains(
+            "board: note: run 1: the restart was refused: run --restart 1: it is reported"
+        ),
+        "{ran:?}"
+    );
+    assert_eq!(launches(&bin, "claude").len(), 2);
+    assert_eq!(
+        header(&brief(&world, 1), "status").as_deref(),
+        Some("reported")
+    );
+}
+
+/// A start that failed leaves no `run:` behind: after the answer the brief
+/// is restarted, never resumed into a session that was never made.
+#[test]
+fn a_brief_blocked_on_a_start_failure_is_restarted_after_the_answer() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    a.write("agents.md", RECOVERY_ROSTER);
+    fake(&bin, "claude");
+    report_from(&bin, "claude", 1);
+    queued(&a, 1, &[], &[]);
+    let state = world.dir().join("state");
+    fs::write(&state, "").unwrap();
+    let ran = run(a
+        .command()
+        .env("PATH", &bin)
+        .env("XDG_STATE_HOME", &state)
+        .arg("run"));
+    assert_eq!(ran.code, 0, "{ran:?}");
+    said(&ran.stdout, 1, "blocked");
+    let text = brief(&world, 1);
+    assert!(
+        text.contains("board run: could not start claude-std"),
+        "{text}"
+    );
+    assert_eq!(header(&text, "run"), None);
+    let log = world.remote_log();
+    let at = log.iter().position(|s| s == "proj: started 1").unwrap();
+    let claimed = String::from_utf8(
+        world
+            .remote_file_at(&format!("main~{at}"), "proj/briefs/1-fix-it.md")
+            .unwrap(),
+    )
+    .unwrap();
+    let never = header(&claimed, "run").expect("claude's id in the claim");
+
+    a.board_with_input(&["amend", "1"], b"fixed\n").ok();
+    let ran = board_run(&a, &bin, &["--continue", "1"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    said(&ran.stdout, 1, "reported");
+    assert!(
+        // No line given, so none went unsent.
+        ran.stderr
+            .contains("starting a new run as --restart does\n"),
+        "{ran:?}"
+    );
+    let all = launches(&bin, "claude");
+    assert_eq!(all.len(), 1);
+    assert!(!all[0].contains(&"--resume".to_owned()), "{all:?}");
+    assert!(!all[0].contains(&never), "{all:?}");
+}
+
+/// Each restart adds the agent that ran to `tried:`; agents not tried come
+/// first, then the tried ones, least recently tried first.
+#[test]
+fn restarts_go_round_the_agents_least_recently_tried_first() {
+    for (roster, installed) in [
+        (
+            "a claude m - standard anthropic work\nb codex m - standard openai work\nc agy m - standard google work\n",
+            &["claude", "codex", "agy"][..],
+        ),
+        (
+            "a claude m - standard anthropic work\nb codex m - standard openai work\n",
+            &["claude", "codex"][..],
+        ),
+    ] {
+        let world = World::new();
+        let a = world.a();
+        let bin = bin(&world);
+        a.write("agents.md", roster);
+        for harness in installed {
+            fake(&bin, harness);
+        }
+        queued(&a, 1, &[], &[]);
+        a.board(&["next"]).ok();
+        started_with_agent(&a, "a", None);
+        let mut ran_on = vec!["a".to_owned()];
+        for _ in 0..4 {
+            assert_eq!(board_run(&a, &bin, &["--restart", "1"]).code, 1);
+            let text = brief(&world, 1);
+            ran_on.push(header(&text, "agent").unwrap());
+            // The line holds every agent before this one, each once, the
+            // one that just ran last.
+            let mut tried: Vec<String> = Vec::new();
+            for name in &ran_on[..ran_on.len() - 1] {
+                tried.retain(|old| old != name);
+                tried.push(name.clone());
+            }
+            assert_eq!(header(&text, "tried"), Some(tried.join(", ")), "{ran_on:?}");
+        }
+        if installed.len() == 3 {
+            // a, then b and c in either order, then a, then not a again.
+            let mut fresh = [ran_on[1].as_str(), ran_on[2].as_str()];
+            fresh.sort_unstable();
+            assert_eq!(fresh, ["b", "c"], "{ran_on:?}");
+            assert_eq!(ran_on[3], "a", "{ran_on:?}");
+            assert_eq!(ran_on[4], ran_on[1], "{ran_on:?}");
+        } else {
+            assert_eq!(ran_on, ["a", "b", "a", "b", "a"]);
+        }
+    }
 }
 
 const RESTART_ROSTER: &str = "\
@@ -1174,15 +1662,16 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
         said(
             &started.stdout,
             number,
-            "started: the run ended without a report (exit 0)",
+            "started: the run ended without a report (exit 0); tried start, continue, restart",
         );
-        let start = args(&bin, "claude").pop().unwrap();
+        let start = launches(&bin, "claude")[0].last().unwrap().clone();
 
         act(&bin, "claude", number, Some("report"));
         let restarted = board_run(&a, &bin, &["--restart", &id]);
         assert_eq!(restarted.code, 0, "{restarted:?}");
         said(&restarted.stdout, number, "reported");
         let restart = args(&bin, "claude").pop().unwrap();
+        launches(&bin, "claude");
 
         for (is_restart, prompt) in [(false, start), (true, restart)] {
             assert_eq!(
@@ -1236,6 +1725,8 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         set(&bin, "codex", "code", "7");
         let gate = bin.join("codex.first");
         fifo(&gate);
+        // The gate is the first launch's only: a continue prints nothing.
+        set(&bin, "codex", "act", "/bin/rm -f \"$0.first\"\n");
         let (mut child, mut stderr) = spawn_run(&a, &bin, &["--restart", "1"]);
         // The fake is running but cannot print a first line until we release its FIFO.
         let first_line = gate.clone();
@@ -1257,15 +1748,23 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         drop(input);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // A restart call adds a continue when it can, and no second restart.
         said(
             &output.stdout,
             1,
-            "started: the run ended without a report (exit 7)",
+            if first.is_some() {
+                "started: the run ended without a report (exit 7); tried restart, continue"
+            } else {
+                "started: the run ended without a report (exit 7); tried restart"
+            },
         );
         assert_eq!(header(&text, "agent").as_deref(), Some("other"));
         assert_eq!(header(&text, "run"), None);
-        fs::remove_file(gate).unwrap();
-        let started = args(&bin, "codex");
+        assert_eq!(header(&text, "tried").as_deref(), Some("old"));
+        assert!(!gate.exists());
+        let all = launches(&bin, "codex");
+        assert_eq!(all.len(), 1 + usize::from(first.is_some()), "{all:?}");
+        let started = &all[0];
         let expected = worker_prompt(BriefId::new(1), BriefKind::Full, true, Harness::Codex);
         assert_eq!(started.last(), Some(&expected));
         let (opening, _) = expected.split_once("\n\n## Worker protocol\n").unwrap();
@@ -1284,10 +1783,16 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
             assert_eq!(resumed[resumed.len() - 2], "th-new");
         } else {
             assert_eq!(header(&brief(&world, 1), "run"), None);
+            let ran = board_run(&a, &bin, &["--continue", "1", "finish"]);
+            assert_eq!(ran.code, 1, "{ran:?}");
             assert!(
-                board_run(&a, &bin, &["--continue", "1", "finish"])
-                    .failed(1)
+                ran.stderr
                     .contains("its header has no `agent:` or no `run:`")
+            );
+            said(
+                &ran.stdout,
+                1,
+                "started: the run ended without a report (exit 7); tried restart",
             );
         }
     }
@@ -1455,7 +1960,7 @@ fn a_process_the_harness_leaves_does_not_hold_up_the_run() {
     said(
         &ran.stdout,
         1,
-        "started: the run ended without a report (exit 0)",
+        "started: the run ended without a report (exit 0); tried start, restart",
     );
     assert!(
         ran.stderr.contains("its output not copied whole to ")

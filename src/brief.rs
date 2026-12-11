@@ -22,10 +22,11 @@ use crate::id::{BriefId, ItemId};
 use crate::list::Line;
 use crate::roster::Tier;
 
-/// The header keys of a brief's run: the tier it asks for, and the agent
-/// and the harness's run id `board run` writes.
+/// The header keys of a brief's run: the tier it asks for, and the agent,
+/// the agents tried before it and the harness's run id `board run` writes.
 pub(crate) const WORKER: &str = "worker";
 const AGENT: &str = "agent";
+const TRIED: &str = "tried";
 const RUN: &str = "run";
 const PLANNER: &str = "planner";
 const PLAN_REVIEWER: &str = "plan-reviewer";
@@ -407,6 +408,28 @@ impl Brief {
 
     pub(crate) fn set_agent(&mut self, name: &str) {
         self.set(AGENT, name);
+    }
+
+    /// The agents earlier runs of it ran on (`tried:`), least recently
+    /// tried first, written by `board run` at each restart.
+    pub fn tried(&self) -> Vec<String> {
+        self.text(TRIED)
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Writes `tried:` right after `agent:`, which it goes with.
+    pub(crate) fn set_tried(&mut self, names: &[String]) {
+        self.doc
+            .header
+            .set_after(TRIED, &names.join(", "), &[AGENT]);
     }
 
     pub(crate) fn set_run(&mut self, id: &str) {

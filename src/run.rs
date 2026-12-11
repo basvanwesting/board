@@ -1,7 +1,14 @@
 //! `board run`: a worker run on an agent of the roster, from the claim to
-//! what became of the brief (owner, 2026-12-07, talk t17). One run per
+//! what became of the brief (owner, 2026-12-07, talk t17). One brief per
 //! call: what a harness loops over inside its run is its own, and what
 //! comes between two briefs is the planner's turn.
+//!
+//! A run that ends with its brief still `started` (a stall) is recovered
+//! in the same call, bounded: one continue, then one restart, in that
+//! order (owner, 2026-12-11, talk t51, brief 129). The choice has no
+//! judgment in it, so a runner turn per step was cost without gain; the
+//! runner reads one outcome. Rejected: naming the next command in the
+//! status line, which still costs a turn per step.
 //!
 //! The board is the test of what happened, not the harness's exit status:
 //! a run reports or blocks through `board`, and only the brief says which.
@@ -21,7 +28,7 @@ use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster, Tier};
 
 pub(crate) type AssignWorker<'a> =
-    dyn Fn(&Roster, Tier, Option<&str>, &str) -> Result<Assigned, Error> + 'a;
+    dyn Fn(&Roster, Tier, &[String], &str) -> Result<Assigned, Error> + 'a;
 
 /// What `board run` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +37,9 @@ pub enum Asked {
     Next,
     /// Start a new run of a started brief.
     Restart(BriefId),
-    /// Continue the run of a started brief with one more line.
-    Continue { id: BriefId, line: String },
+    /// Continue the run of a started brief with one more line, the
+    /// caller's or else board's own ([`continuation`]).
+    Continue { id: BriefId, line: Option<String> },
 }
 
 /// The `PATH` that finds the worker, the directory its output goes under,
@@ -43,13 +51,227 @@ pub struct Setting<'a> {
     pub notes: &'a dyn Fn(String),
 }
 
-/// Runs what was asked; gives the line `board run` prints and its exit.
-pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String, Exit), Error> {
-    match asked {
-        Asked::Next => start(board, setting, None),
-        Asked::Restart(id) => start(board, setting, Some(id)),
-        Asked::Continue { id, line } => resume(board, setting, id, &line),
+/// The line a continue sends when the caller gives none, and the one an
+/// automatic continue sends: true after a stall and after an amendment.
+pub fn continuation(id: BriefId) -> String {
+    format!(
+        "Brief {id} is still started or has a new amendment: read it with `board show {id}`, \
+         then continue it by its Worker protocol, or block with your question."
+    )
+}
+
+/// One worker run of a call, as the status line names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Start,
+    Continue,
+    Restart,
+}
+
+impl Step {
+    fn word(self) -> &'static str {
+        match self {
+            Step::Start => "start",
+            Step::Continue => "continue",
+            Step::Restart => "restart",
+        }
     }
+}
+
+/// What one worker run left: what became of the brief, and the file its
+/// output went to.
+struct Ended {
+    id: BriefId,
+    became: Became,
+    out: Option<PathBuf>,
+}
+
+enum Became {
+    Reported,
+    Blocked,
+    /// Neither reported nor blocked: `status` is what the brief is now
+    /// (`started` for a stall), `exit` the harness's exit, `denied` the
+    /// actions Agy denied in it.
+    Unreported {
+        status: Option<Status>,
+        exit: String,
+        denied: Option<String>,
+    },
+}
+
+/// Runs what was asked, then recovers a stall; gives the line `board run`
+/// prints and its exit.
+///
+/// The recovery is at most one continue and one restart per call, in that
+/// order: a call that was itself `--continue` adds no second continue,
+/// one that was itself `--restart` (or a `--continue` that had to
+/// restart) no second restart. A continue is skipped when the ended run
+/// named a denied action: the same session would meet the same denial.
+pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String, Exit), Error> {
+    let (mut ended, mut steps, mut may_continue, mut may_restart) = match asked {
+        Asked::Next => match start(board, setting, None, false)? {
+            Claim::Ran(ended) => (ended, vec![Step::Start], true, true),
+            Claim::Nothing(said) => return Ok((said, Exit::Ok)),
+        },
+        Asked::Restart(id) => (
+            restart(board, setting, id, false)?,
+            vec![Step::Restart],
+            true,
+            false,
+        ),
+        Asked::Continue { id, line } => {
+            let given = line.is_some();
+            let line = line.unwrap_or_else(|| continuation(id));
+            match continuable(board, setting, id)? {
+                Continuable::Yes {
+                    agent,
+                    program,
+                    run,
+                } => {
+                    let work = Work::Continue {
+                        run: &run,
+                        line: &line,
+                    };
+                    let ended = go(board, setting, id, &agent, &program, work, false)?;
+                    (ended, vec![Step::Continue], false, true)
+                }
+                Continuable::No(why) => {
+                    // The new run gets the worker prompt, as `--restart`'s
+                    // does (Design); the note says the line went unsent.
+                    let unsent = if given {
+                        ", without the given line"
+                    } else {
+                        ""
+                    };
+                    (setting.notes)(format!(
+                        "note: run --continue {id}: {why}; starting a new run as --restart \
+                         does{unsent}"
+                    ));
+                    (
+                        restart(board, setting, id, false)?,
+                        vec![Step::Restart],
+                        false,
+                        false,
+                    )
+                }
+            }
+        }
+    };
+    while let Became::Unreported {
+        status: Some(Status::Started),
+        exit,
+        denied,
+    } = &ended.became
+    {
+        let id = ended.id;
+        let how = format!(
+            "ended without a report ({}), output {}",
+            detail(exit, denied.as_deref()),
+            shown(ended.out.as_deref())
+        );
+        let note = |next: &str| (setting.notes)(format!("note: run {id}: {how}; {next}"));
+        let mut why_not = None;
+        if std::mem::take(&mut may_continue) {
+            match denied {
+                Some(_) => why_not = Some("a continue would meet the same denial".to_owned()),
+                None => match continuable(board, setting, id) {
+                    Ok(Continuable::Yes {
+                        agent,
+                        program,
+                        run,
+                    }) => {
+                        note("continuing it once");
+                        let line = continuation(id);
+                        let work = Work::Continue {
+                            run: &run,
+                            line: &line,
+                        };
+                        ended = go(board, setting, id, &agent, &program, work, true)?;
+                        steps.push(Step::Continue);
+                        continue;
+                    }
+                    Ok(Continuable::No(why)) => {
+                        why_not = Some(format!("it cannot be continued: {why}"))
+                    }
+                    Err(error) => why_not = Some(format!("it cannot be continued: {error}")),
+                },
+            }
+        }
+        if !std::mem::take(&mut may_restart) {
+            if let Some(why) = why_not {
+                note(&format!("no restart left in this call, and {why}"));
+            }
+            break;
+        }
+        note(&match why_not {
+            Some(why) => format!("restarting it once, as {why}"),
+            None => "restarting it once".to_owned(),
+        });
+        match restart(board, setting, id, true) {
+            Ok(restarted) => {
+                ended = restarted;
+                steps.push(Step::Restart);
+            }
+            Err(error) => {
+                (setting.notes)(format!("note: run {id}: the restart was refused: {error}"));
+                // The restart's fetch may have brought in the worker's
+                // report or block, which is then the outcome to say.
+                if let Ok(file) = board.brief(id, "run") {
+                    match file.status() {
+                        Ok(Status::Reported) => ended.became = Became::Reported,
+                        Ok(Status::Blocked) => ended.became = Became::Blocked,
+                        _ => {}
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(say(&ended, &steps))
+}
+
+/// The status line and exit of the last run of a call; a stall's line
+/// names every run the call made.
+fn say(ended: &Ended, steps: &[Step]) -> (String, Exit) {
+    let out = ended.out.as_deref();
+    match &ended.became {
+        Became::Reported => (said(ended.id, "reported", out), Exit::Ok),
+        Became::Blocked => (said(ended.id, "blocked", out), Exit::Ok),
+        Became::Unreported {
+            status,
+            exit,
+            denied,
+        } => {
+            let word = status.map_or("unreadable", Status::as_str);
+            let tried: Vec<&str> = steps.iter().map(|step| step.word()).collect();
+            (
+                said(
+                    ended.id,
+                    &format!(
+                        "{word}: the run ended without a report ({}); tried {}",
+                        detail(exit, denied.as_deref()),
+                        tried.join(", ")
+                    ),
+                    out,
+                ),
+                Exit::Refused,
+            )
+        }
+    }
+}
+
+fn detail(exit: &str, denied: Option<&str>) -> String {
+    match denied {
+        Some(denied) => format!("{exit}; {denied}"),
+        None => exit.to_owned(),
+    }
+}
+
+fn shown(out: Option<&Path>) -> String {
+    out.map_or_else(
+        || "(no output file)".to_owned(),
+        |out| out.display().to_string(),
+    )
 }
 
 /// The launch prompt is the source of the protocol so queued briefs pick
@@ -181,16 +403,22 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
     )
 }
 
+enum Claim {
+    Ran(Ended),
+    Nothing(String),
+}
+
 fn start(
     board: &Board,
     setting: &Setting<'_>,
     restart: Option<BriefId>,
-) -> Result<(String, Exit), Error> {
+    announce: bool,
+) -> Result<Claim, Error> {
     // Made before the assignment, so claude's run id is in its commit;
     // unused for a harness that makes its own.
     let picked = run_id()?;
-    let assign = |roster: &Roster, tier, previous: Option<&str>, what: &str| {
-        let (agent, program) = roster.worker(tier, setting.path, previous, setting.notes, what)?;
+    let assign = |roster: &Roster, tier, tried: &[String], what: &str| {
+        let (agent, program) = roster.worker(tier, setting.path, tried, setting.notes, what)?;
         Ok(Assigned {
             agent: agent.clone(),
             program,
@@ -206,33 +434,49 @@ fn start(
         }
         None => match board.claim_run(&assign)? {
             RunClaim::Claimed(id, assigned, kind) => (id, assigned, kind),
-            RunClaim::Nothing(said) => return Ok((said, Exit::Ok)),
+            RunClaim::Nothing(said) => return Ok(Claim::Nothing(said)),
         },
     };
     let agent = &assigned.agent;
     let prompt = worker_prompt(id, kind, restart.is_some(), agent.harness);
-    go(
-        board,
-        setting,
-        id,
-        agent,
-        &assigned.program,
-        Work::Start {
-            prompt: &prompt,
-            run: assigned.run.as_deref(),
-        },
-    )
+    let work = Work::Start {
+        prompt: &prompt,
+        run: assigned.run.as_deref(),
+    };
+    go(board, setting, id, agent, &assigned.program, work, announce).map(Claim::Ran)
 }
 
-/// `--continue`: refused, nothing started, unless the brief is `started`
-/// and its header names an agent of the roster that can start and the
-/// run to continue. A brief claimed by `next` has neither line.
-fn resume(
+/// A new run of a started brief, as `--restart` starts it.
+fn restart(
     board: &Board,
     setting: &Setting<'_>,
     id: BriefId,
-    line: &str,
-) -> Result<(String, Exit), Error> {
+    announce: bool,
+) -> Result<Ended, Error> {
+    match start(board, setting, Some(id), announce)? {
+        Claim::Ran(ended) => Ok(ended),
+        Claim::Nothing(_) => unreachable!("a restart claims nothing"),
+    }
+}
+
+/// Whether the run of a started brief can be continued.
+enum Continuable {
+    Yes {
+        agent: Agent,
+        program: PathBuf,
+        run: String,
+    },
+    /// It cannot, for this reason; a new run can take over.
+    No(String),
+}
+
+/// Refused, nothing started, unless the brief is `started`. A brief
+/// claimed by `next`, one whose run never gave an id, one whose agent left
+/// the roster or whose harness is not on the `PATH` cannot be continued:
+/// a new run takes over. A harness state directory that is read-only here
+/// stays the exit 5 refusal, as outside the sandbox the warm session can
+/// still be continued.
+fn continuable(board: &Board, setting: &Setting<'_>, id: BriefId) -> Result<Continuable, Error> {
     let refused = |why: String| Error::Refused(format!("run --continue {id}: {why}"));
     let roster = board.roster()?;
     let file = board.brief(id, &format!("run --continue {id}"))?;
@@ -242,35 +486,35 @@ fn resume(
         Err(bad) => return Err(refused(crate::ops::bad_status(&bad))),
     }
     let (Some(name), Some(run)) = (file.brief.agent(), file.brief.run()) else {
-        return Err(refused(
+        return Ok(Continuable::No(
             "its header has no `agent:` or no `run:`, so `board run` did not start it, or its \
              run id never came"
                 .to_owned(),
         ));
     };
-    let agent = roster
-        .named(&name)
-        .ok_or_else(|| refused(format!("agent {name} is no longer in the roster")))?;
-    let program = match agent.launchable(setting.path, setting.notes) {
-        Ok(program) => program,
-        Err(why @ Unavailable::Missing(_)) => return Err(refused(format!("agent {name}: {why}"))),
-        Err(Unavailable::State(_)) => {
-            return Err(Error::harness_state(format_args!("run --continue {id}")));
-        }
+    let Some(agent) = roster.named(&name) else {
+        return Ok(Continuable::No(format!(
+            "agent {name} is no longer in the roster"
+        )));
     };
-    go(
-        board,
-        setting,
-        id,
-        agent,
-        &program,
-        Work::Continue { run: &run, line },
-    )
+    match agent.launchable(setting.path, setting.notes) {
+        Ok(program) => Ok(Continuable::Yes {
+            agent: agent.clone(),
+            program,
+            run,
+        }),
+        Err(why @ Unavailable::Missing(_)) => Ok(Continuable::No(format!("agent {name}: {why}"))),
+        Err(Unavailable::State(_)) => {
+            Err(Error::harness_state(format_args!("run --continue {id}")))
+        }
+    }
 }
 
 /// Starts `work` on `agent` in the project's checkout, waits for it to end,
 /// and says what became of the brief. A run that cannot be started blocks
-/// the brief so the planner can address the start failure before trying again.
+/// the brief so the planner can address the start failure before trying
+/// again. With `announce` (a run the call adds on its own) its output file
+/// is a note as it starts.
 fn go(
     board: &Board,
     setting: &Setting<'_>,
@@ -278,7 +522,8 @@ fn go(
     agent: &Agent,
     program: &Path,
     work: Work<'_>,
-) -> Result<(String, Exit), Error> {
+    announce: bool,
+) -> Result<Ended, Error> {
     let known = match work {
         Work::Start { run, .. } => run,
         Work::Continue { run, .. } => Some(run),
@@ -299,7 +544,16 @@ fn go(
         Ok((out, stdout, stderr)) => (Some(out), Ok((stdout, stderr))),
         Err(error) => (None, Err(error)),
     };
+    let started = matches!(work, Work::Start { .. });
     let ended = files.and_then(|(stdout, stderr)| {
+        if announce && let Some(out) = &out {
+            (setting.notes)(format!(
+                "note: run {id}: {} on {}, output {}",
+                if started { "restarted" } else { "continued" },
+                agent.name,
+                out.display()
+            ));
+        }
         if let Some(run) = known {
             (setting.notes)(format!("run {id}: {run}"));
         }
@@ -340,45 +594,41 @@ fn go(
         Err(why) => {
             let question = format!("board run: could not start {}: {why}", agent.name);
             let question = Text::new(question.as_bytes()).expect("a question with text");
-            board.block(id, &question)?;
-            return Ok((said(id, "blocked", out.as_deref()), Exit::Ok));
+            // A start's `run:` here is the one board picked for a session
+            // that was never made (brief 129).
+            board.block_unstarted(id, &question, started && known.is_some())?;
+            return Ok(Ended {
+                id,
+                became: Became::Blocked,
+                out,
+            });
         }
     };
     let denied = agent.harness.run_denial(out.as_deref());
     let file = board.brief(id, "run")?;
-    Ok(match file.status() {
-        Ok(Status::Reported) => {
-            if let Some(denied) = &denied {
-                (setting.notes)(format!("note: run {id}: {denied}"));
-            }
-            (said(id, "reported", out.as_deref()), Exit::Ok)
-        }
-        Ok(Status::Blocked) => {
-            if let Some(denied) = &denied {
-                (setting.notes)(format!("note: run {id}: {denied}"));
-            }
-            (said(id, "blocked", out.as_deref()), Exit::Ok)
-        }
+    let became = match file.status() {
+        Ok(Status::Reported) => Became::Reported,
+        Ok(Status::Blocked) => Became::Blocked,
         other => {
             let exit = match status.code() {
                 Some(code) => format!("exit {code}"),
                 None => "killed".to_owned(),
             };
-            let detail = match &denied {
-                Some(denied) => format!("{exit}; {denied}"),
-                None => exit,
-            };
-            let word = other.map_or_else(|_| "unreadable".to_owned(), |s| s.as_str().to_owned());
-            (
-                said(
-                    id,
-                    &format!("{word}: the run ended without a report ({detail})"),
-                    out.as_deref(),
-                ),
-                Exit::Refused,
-            )
+            return Ok(Ended {
+                id,
+                became: Became::Unreported {
+                    status: other.ok(),
+                    exit,
+                    denied,
+                },
+                out,
+            });
         }
-    })
+    };
+    if let Some(denied) = &denied {
+        (setting.notes)(format!("note: run {id}: {denied}"));
+    }
+    Ok(Ended { id, became, out })
 }
 
 /// Reserves a unique output pair. The timestamp is readable in the name;

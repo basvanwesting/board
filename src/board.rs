@@ -683,8 +683,8 @@ impl Board {
         self.refereed("run", &|tx| {
             tx.require_remote()?;
             let roster = tx.roster_loader(&self.root)()?;
-            ops::claim_run(&mut tx.project, now, &|tier, previous, what| {
-                assign(&roster, tier, previous, what)
+            ops::claim_run(&mut tx.project, now, &|tier, tried, what| {
+                assign(&roster, tier, tried, what)
             })
         })
     }
@@ -698,8 +698,8 @@ impl Board {
         self.refereed("run --restart", &|tx| {
             tx.require_remote()?;
             let roster = tx.roster_loader(&self.root)()?;
-            ops::restart_run(&mut tx.project, id, &|tier, previous, what| {
-                assign(&roster, tier, previous, what)
+            ops::restart_run(&mut tx.project, id, &|tier, tried, what| {
+                assign(&roster, tier, tried, what)
             })
         })
     }
@@ -739,6 +739,21 @@ impl Board {
         let now = now()?;
         self.local_first("block", &|tx| {
             let blocked = ops::block(&mut tx.project, id, &question, now)?;
+            Ok(((), blocked))
+        })
+    }
+
+    /// Blocks a brief `board run` could not start ([`ops::block_unstarted`]).
+    pub(crate) fn block_unstarted(
+        &self,
+        id: BriefId,
+        question: &Text,
+        clear_run: bool,
+    ) -> Result<(), Error> {
+        let question = entry(question, &format!("block {id}"))?;
+        let now = now()?;
+        self.local_first("block", &|tx| {
+            let blocked = ops::block_unstarted(&mut tx.project, id, &question, now, clear_run)?;
             Ok(((), blocked))
         })
     }

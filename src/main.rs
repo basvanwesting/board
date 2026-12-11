@@ -103,19 +103,23 @@ enum Command {
     Next,
     /// Claim as `next` does and start the brief's worker on the first
     /// installed agent of the roster of the tier it asks for, or above; wait
-    /// for the run to end, then print `<id> reported`, `<id> blocked` or
-    /// `<id> started: the run ended without a report (exit <n>)`, and the
-    /// file the run's output went to. The run ends with this command
+    /// for the run to end. A run that ends with the brief still started is
+    /// continued once, then restarted once, in this call. Then print
+    /// `<id> reported`, `<id> blocked` or `<id> started: the run ended
+    /// without a report (exit <n>); tried <runs>`, and the file the last
+    /// run's output went to. The run ends with this command
     Run {
         /// Continue the run of this started brief (its `agent:` and `run:`)
-        /// with LINE, in place of a claim
-        #[arg(long = "continue", value_name = "ID", requires = "line")]
+        /// with LINE, in place of a claim; a brief whose run cannot be
+        /// continued gets a new run, as with --restart
+        #[arg(long = "continue", value_name = "ID")]
         resume: Option<BriefId>,
         /// Start a new run of this started brief after its previous run ended
         #[arg(long, value_name = "ID", conflicts_with = "resume")]
         restart: Option<BriefId>,
-        /// With --continue: the line the run is continued with; use `--` before
-        /// it when it starts with a dash or matches a board option, such as `--help`
+        /// With --continue: the line the run is continued with, else board's
+        /// own (read the brief, continue or block); use `--` before it when it
+        /// starts with a dash or matches a board option, such as `--help`
         #[arg(requires = "resume", allow_hyphen_values = true)]
         line: Option<String>,
     },
@@ -505,8 +509,12 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }) => Run::Worker(match (resume, restart, line) {
             (None, None, _) => Asked::Next,
             (None, Some(id), _) => Asked::Restart(id),
-            (Some(id), _, Some(line)) if !line.trim().is_empty() => Asked::Continue { id, line },
-            (Some(id), _, _) => {
+            (Some(id), _, None) => Asked::Continue { id, line: None },
+            (Some(id), _, Some(line)) if !line.trim().is_empty() => Asked::Continue {
+                id,
+                line: Some(line),
+            },
+            (Some(id), _, Some(_)) => {
                 return Err(Error::Usage(format!(
                     "run --continue {id}: the line is empty; it is what the run is continued with"
                 )));
@@ -1418,10 +1426,11 @@ mod docs {
 
     #[test]
     fn every_board_command_the_skills_name_parses() {
-        // Brief 99 counted 91 my-plan invocations after moving the protocol.
-        // A floor catches a broken Markdown reader. If a rewrite takes a skill below it, compare the
+        // Brief 99 counted 91 my-plan invocations after moving the protocol;
+        // brief 129 took my-run to 42, as its recovery ladder moved into
+        // `board run`. A floor catches a broken Markdown reader. If a rewrite takes a skill below it, compare the
         // commands that disappeared before setting a new floor.
-        for (name, skill, floor) in [("my-plan", PLAN, 89), ("my-run", RUN, 44)] {
+        for (name, skill, floor) in [("my-plan", PLAN, 89), ("my-run", RUN, 42)] {
             let found = invocations(skill);
             assert!(
                 found.len() >= floor,
@@ -1558,15 +1567,12 @@ mod docs {
     /// strings a session would act on, not every way to say it: prose
     /// such as "continue the run" is left to review. `board run` alone is
     /// no mark: `my-plan` names it as the source of the Worker protocol.
-    const ONLY_RUN: [&str; 8] = [
+    const ONLY_RUN: [&str; 5] = [
         "--status reported",
         "--no-commits",
         "board file <id> --not-built",
         "board run --continue",
         "board run --restart",
-        "under Amendments: continue it by its Worker protocol.",
-        "is still started: continue it by its Worker protocol, or block with your question.",
-        "has a new amendment: read it and continue by its Worker protocol.",
     ];
 
     #[test]
@@ -1655,18 +1661,12 @@ mod docs {
         }
         // In `my-run`'s Loop, where a run is started and continued: the
         // start, said as such (step 1 names `board run` in passing too), and
-        // a continue with its line written out.
+        // the continue after an amendment, with board's own line (brief 129).
         let run_loop = section(run, "Loop");
         if !run_loop.contains(START) {
             missing.push("my-run: board run");
         }
-        let continues = invocations(run_loop)
-            .into_iter()
-            .filter(|code| {
-                code.starts_with("board run --continue <id> \"") && !code.ends_with("\"<line>\"")
-            })
-            .count();
-        if continues == 0 {
+        if !names(run_loop, "board run --continue <id>") {
             missing.push("my-run: board run --continue");
         }
         missing
@@ -1823,16 +1823,25 @@ mod docs {
         );
     }
 
+    /// `board run` recovers a stall and picks continue or restart after an
+    /// amendment (brief 129): the skill writes out no continuation line
+    /// and no recovery ladder of its own.
     #[test]
-    fn my_run_restarts_in_both_recovery_branches() {
+    fn my_run_leaves_the_recovery_to_board_run() {
+        let continues: Vec<String> = invocations(RUN)
+            .into_iter()
+            .filter(|code| code.starts_with("board run --continue"))
+            .collect();
+        assert!(!continues.is_empty());
+        assert!(
+            continues
+                .iter()
+                .all(|code| code == "board run --continue <id>"),
+            "{continues:?}"
+        );
         let run_loop = section(RUN, "Loop");
-        for branch in ["   - Without `run:`", "   - `<id> started: …`"] {
-            let line = run_loop
-                .lines()
-                .find(|line| line.starts_with(branch))
-                .unwrap_or_else(|| panic!("missing recovery branch {branch}"));
-            assert!(names(line, "board run --restart <id>"), "{line}");
-        }
+        assert!(!names(run_loop, "board run --restart <id>"), "{run_loop}");
+        assert!(!names(run_loop, "board ls briefs"), "{run_loop}");
     }
 
     #[test]

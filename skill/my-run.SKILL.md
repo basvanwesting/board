@@ -12,17 +12,17 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
 
 ## The worker run
 
-- Each run is one `board run` call (claim/start, continue, or restart) that waits for the worker to exit and prints what became of the brief.
-- Model/harness/effort come solely from the roster (`board agents`) and brief tier — never hardcode harness commands or read legacy worker-command sections in project docs. Restart only a run that ended. Restarts prefer a different supplier, then another agent of the same supplier, then the previous agent (at the brief's tier or above).
+- Each `board run` call (claim/start, continue, or restart) waits for the worker to exit and prints what became of the brief. A run that ends with the brief still `started` is a stall: the same call continues it once, then restarts it once, and its last status line says what it tried. Recovering a stall is board's, not yours.
+- Model/harness/effort come solely from the roster (`board agents`) and brief tier — never hardcode harness commands or read legacy worker-command sections in project docs. Restarts prefer agents not tried yet (header `tried:`), another supplier first. `board run --restart <id>` starts a fresh run of a started brief by hand, when the user asks for one.
 - **How to run it:** Keep your turn active until the live run exits and you handle its exit (Loop step 4). If the shell yields a handle, wait on it and resume waiting whenever it yields again. This applies to every start, continue and restart. Use the maximum allowed timeout when waiting in the foreground (a timeout kills the worker and leaves a stall).
 - **Verified wakeup:** You may end the turn with a live run only if your harness documents that exit starts a new runner turn for this launch method, or a trial with that harness and launch method showed a new runner turn after exit and before any user input. A terminal completion indicator or a result available to poll is insufficient. Handle the exit in the turn it starts.
-- Ending `board run` kills its worker: the user restarts this session only when no brief is `started`. A blocked worker has exited. Step 3 uses its header to choose continue or restart.
+- Ending `board run` kills its worker: the user restarts this session only when no brief is `started`. A blocked worker has exited.
 
 ## Loop
 
-1. **Start a run** when `board ls briefs` shows no `started` or `blocked` brief, at least one queued brief not ending with `  after <id>`, and no `board run` of this session is still running.
-   - Start it: `board run` from the project directory. It selects the brief and records `agent:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB. A second call would only produce a refusal for step 4.
-   - Re-check after queueing, `board done <id>`, `board after <id> <target>`, `board after <id> --none`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session. Read the current line suffix each time, including after the user acts with `d`/`Q` in the TUI.
+1. **Start a run** when no `board run` of this session is still running.
+   - Start it: `board run` from the project directory, and act on its line (step 4). It claims the next brief that waits on nothing, or says why not (`queue empty…`, a brief already `started` or `blocked`), and records `agent:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB.
+   - Try again after queueing, `board done <id>`, `board after <id> <target>`, `board after <id> --none`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session.
    - If a new session starts with a brief already `started`, start nothing and tell the user (you cannot tell if another process still owns it).
 
 2. **File reported briefs.** Check `board ls briefs --status reported` together with `board ls talks --status asked` (record user answers via `board amend <id>` before replying) on run end (step 4), at the start of every turn, before replying or writing the next brief, and whenever the user asks for the board. This catches reports left by another session too. For each reported brief, read `board show <id>`:
@@ -44,15 +44,14 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
    - **Otherwise answer yourself** if the approved Design covers it or the question has one defensible answer. For example, the worker can prove a failure predates the brief and fix it under its protocol in a separate commit. Sending the user a question with one answer delays the queue. To record who decided, prefix your amendment with `planner's answer, <date>:` and mention it in the filing line.
    - **Ask the user at once** (see Talking to the user) for real choices or anything the approved design and code cannot answer, including an unfound cause, failed premise or broken design.
    - **Startup failure (“board run: could not start…”):** fix the cause before amending; if it needs the user or repeats on recovery, leave blocked and tell the user once.
-   - Record the answer with `board amend <id>` (moves brief to `started`), inspect header via `board show <id>`, then resume:
-   - With `run:` from a started run: `board run --continue <id> "The answer is in brief <id> under Amendments: continue it by its Worker protocol."`
-   - Without `run:`, or after answering a startup failure: `board run --restart <id>`
+   - Record the answer with `board amend <id>` (moves brief to `started`), then resume with `board run --continue <id>`. Board sends its own line (read the brief, continue or block) and starts a new run instead when the old one cannot be continued (no `run:`, as after a startup failure; agent gone; harness missing).
 
 4. **Handle `board run` exit.** Act on the status line `board run` prints (ignore an exit you caused for an amendment, since its own continuation would race a second one):
    - `<id> reported`: follow step 2 to file it, finish drafts and start the next eligible run in the stated order.
    - `<id> blocked`: handle block (step 3).
-   - `<id> started: …` (a stall, since a worker with a question would have blocked): check `board show <id>`. If `run:` is set, continue once: `board run --continue <id> "Brief <id> is still started: continue it by its Worker protocol, or block with your question."`. If still `started` (verify with `board show <id>` if refused) or no `run:`, restart once: `board run --restart <id>`. If still `started`, stop and tell the user once (no second recovery cycle).
-   - `queue empty…` or stderr refusal (concurrent active brief, missing agent, unreachable remote): tell the user once and end the cycle so a refusal cannot retrigger it.
+   - `<id> started: …; tried …`: every run `tried` names ended without a report (stderr notes say why a step was skipped). Tell the user once with the line and what the logs show; start no recovery of your own.
+   - `queue empty…`: nothing to start; say so only if the user is waiting on it.
+   - Stderr refusal (a brief already `started` or `blocked`, missing agent, unreachable remote): tell the user once and end the cycle so a refusal cannot retrigger it. A `blocked` brief is step 3's.
    - **Read the run log** (`board run` prints its path) whenever the outcome isn't `reported` or the report is unclear; keep the status line and give the user what the log shows alongside it. Even a clean exit may hide a denied action or harness-only explanation.
 
 ## Talking to the user
@@ -62,4 +61,4 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
 - **At a pause (`Since last time`):** at the next pause after step 2, even after a filing line, give one line per filed brief with its ID, chores, backlog items and parked briefs by ID; for each parked brief, include or point to its filing-line choices and fresh-read details. Include the `asked` talks.
 - **"Show me the board":** run step 2 before checking chores.
 - **Blocked brief needing the user:** its run has ended. Interrupt the design conversation immediately with a separate block headed `Worker blocked on <id>` containing the question, options, and recommendation.
-- **User decision on a `started` brief:** `board amend <id>` **first** (it refuses a reported brief, and `board report <id>` requires a started one) -> kill the live `board run` (check the port after stopping the worker; stop its orphaned `bin/dev` once no brief is `started`) -> resume from the worker's context and tree with `board run --continue <id> "Brief <id> has a new amendment: read it and continue by its Worker protocol."`. Follow How to run it for the continuation's handle.
+- **User decision on a `started` brief:** `board amend <id>` **first** (it refuses a reported brief, and `board report <id>` requires a started one) -> kill the live `board run` (check the port after stopping the worker; stop its orphaned `bin/dev` once no brief is `started`) -> resume from the worker's context and tree with `board run --continue <id>`. Follow How to run it for the continuation's handle.

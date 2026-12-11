@@ -314,43 +314,48 @@ impl Roster {
         }
     }
 
-    /// A run starts one worker. On restart, try the old supplier's other
-    /// workers ahead of the old worker, since a failure can be entry-specific.
+    /// A run starts one worker. On restart, `tried` names the agents of
+    /// earlier runs, least recently tried first and the one that just ran
+    /// last: agents not tried yet come first, the old supplier's after the
+    /// others, since a failure can be supplier- or entry-specific; then the
+    /// tried ones in that order, so the one that just failed is never the
+    /// next pick while another fits (brief 129).
     pub(crate) fn worker(
         &self,
         tier: Tier,
         path: Option<&OsStr>,
-        previous: Option<&str>,
+        tried: &[String],
         notes: &dyn Fn(String),
         what: &str,
     ) -> Result<(&Agent, PathBuf), Error> {
-        let previous = previous.and_then(|name| self.named(name));
-        let fit = self
+        let previous = tried.last().and_then(|name| self.named(name));
+        let fits = |agent: &&Agent| agent.tier >= tier && agent.roles.contains(&Role::Work);
+        let fresh = self
             .agents
             .iter()
-            .filter(|agent| agent.tier >= tier && agent.roles.contains(&Role::Work));
+            .filter(fits)
+            .filter(|agent| !tried.contains(&agent.name));
         let same_supplier =
             |agent: &Agent| previous.is_some_and(|old| old.supplier == agent.supplier);
         let mut random = random_words();
         let others = by_tier(
-            fit.clone().filter(|agent| !same_supplier(agent)),
+            fresh.clone().filter(|agent| !same_supplier(agent)),
             tier,
             &mut random,
         );
         let siblings = by_tier(
-            fit.clone()
-                .filter(|agent| same_supplier(agent) && Some(*agent) != previous),
+            fresh.filter(|agent| same_supplier(agent)),
             tier,
             &mut random,
         );
+        let again = tried
+            .iter()
+            .filter_map(|name| self.named(name))
+            .filter(fits);
         let mut blocked = false;
         // Check in launch order, inside the claim transaction. An
         // unavailable worker never becomes the published assignment.
-        for agent in others
-            .into_iter()
-            .chain(siblings)
-            .chain(fit.filter(|agent| Some(*agent) == previous))
-        {
+        for agent in others.into_iter().chain(siblings).chain(again) {
             match agent.launchable(path, notes) {
                 Ok(program) => return Ok((agent, program)),
                 Err(Unavailable::State(_)) => blocked = true,
