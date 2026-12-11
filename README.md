@@ -143,6 +143,8 @@ Board's review replaces the review rules of the user's global instructions for b
 
 Board coordinates the claim, agent selection, review prompt and diff. The harness supplies the judgment and enforces its own permissions. The owner sets which roles each roster entry may take, and Board checks whether the harness can start in the calling shell.
 
+Board relies on each harness's own automatic review for workers and build reviewers, adds the allows each role needs, and never passes a danger flag. See [Principles](SPEC.md#principles) in `SPEC.md` for the ground principles behind how roles and harnesses are set up.
+
 ### Roles
 
 - **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft requires a planner name from the roster, with any role. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
