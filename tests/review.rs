@@ -4,9 +4,10 @@
 //!
 //! The harnesses are fakes, as in `tests/agents.rs`, that keep a session
 //! the way the real ones do (trials of brief 115): claude takes the id it
-//! is given and prints text, codex prints events that name its thread, agy
-//! a result line that names its conversation. Each call's arguments and
-//! stdin are kept by number, and a session can be lost between calls.
+//! is given and prints a result line, codex prints events that name its
+//! thread, agy a result line that names its conversation. Each call's
+//! arguments and stdin are kept by number, and a session can be lost
+//! between calls.
 
 mod common;
 
@@ -77,7 +78,7 @@ fn fakes(bin: &Path) {
              \x20   printf 'No conversation found with session ID: x\\n'\n\
              \x20   exit 1\n\
              fi\n\
-             printf '%s by claude\\n' \"$answer\"\n",
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"%s by claude\\\\n\"}}\\n' \"$answer\"\n",
             recording("--resume")
         ),
     );
@@ -434,7 +435,7 @@ fn expected(
                     flag,
                     session,
                     "--output-format",
-                    "text",
+                    "json",
                 ])
             };
             (call("--session-id"), call("--resume"))

@@ -34,6 +34,17 @@ const ANSWER: Fake = Fake {
     code: 0,
 };
 
+/// [`ANSWER`] as claude gives it: one `--output-format json` result line
+/// (Claude Code 2.1.340, brief 133).
+const CLAUDE_ANSWER: Fake = Fake {
+    stdout: concat!(
+        r#"{"type":"result","subtype":"success","is_error":false,"#,
+        r#""result":"Looks right.\n","permission_denials":[]}"#,
+        "\n"
+    ),
+    code: 0,
+};
+
 fn reviews(a: &Machine) -> PathBuf {
     a.home().join(".local/state/board/reviews/proj")
 }
@@ -63,7 +74,7 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_ANSWER);
     fake(&bin, "codex", &ANSWER);
     fake(&bin, "agy", &ANSWER);
 
@@ -301,7 +312,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
     let a = world.a();
     let bin = bin(&world);
     a.write("agents.md", ROSTER);
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_ANSWER);
     fake(&bin, "codex", &ANSWER);
     fake(
         &bin,
@@ -341,7 +352,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                     "/",
                     "--no-session-persistence",
                     "--output-format",
-                    "text",
+                    "json",
                 ]
                 .map(str::to_owned),
             )
@@ -479,7 +490,7 @@ claude-fast claude haiku - fast anthropic work,review,agent
             code: 0,
         },
     );
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_ANSWER);
     let ran = ask(
         &a,
         &bin,
@@ -532,7 +543,7 @@ codex-fast codex gpt-mini - fast openai work,review,agent
         },
     );
     fake(&bin, "codex", &ANSWER);
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_ANSWER);
     a.write(
         "proj/briefs/1-build.md",
         "id: 1\nstatus: started\nworker: fast\nplanner: claude-std\nagent: codex-std\n\n# Build\n\n## Task\nBuild it.\n",
@@ -848,8 +859,8 @@ if [ "$PWD" = {clone} ]; then
     (cd {linked} && umask 000 && {board} review 1 >/dev/null)
 fi
 /bin/grep -Fq '+patch content' "$1"
-/bin/tail -n 1 "$1"
-printf 'Looks right.\n'
+token=$(/bin/tail -n 1 "$1")
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s\\nLooks right.\\n"}}\n' "$token"
 "#,
                 clone = quoted(clone.to_str().unwrap()),
                 reviews = quoted(reviews.to_str().unwrap()),
@@ -863,7 +874,7 @@ printf 'Looks right.\n'
         assert!(ran.stderr.contains("answered by claude-fast"));
         assert!(spills_gone());
 
-        fake(&bin, "claude", &ANSWER);
+        fake(&bin, "claude", &CLAUDE_ANSWER);
         fake(&bin, "codex", &ANSWER);
         assert!(
             run(&["review", "1"])
@@ -953,8 +964,11 @@ fn inline_review_answers_with_an_unwritable_state_parent() {
     assert!(abandoned.join("keep").exists());
 }
 
+/// A Claude turn that ended on denied calls is credited with its text and
+/// a note naming them, as Agy's is; without text it is no answer, and
+/// the next reviewer answers (brief 133).
 #[test]
-fn claude_review_is_credited_even_when_a_tool_permission_was_denied() {
+fn claude_review_with_denied_calls_returns_its_text_with_a_note() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -963,25 +977,115 @@ fn claude_review_is_credited_even_when_a_tool_permission_was_denied() {
         "agents.md",
         "claude-fast claude m - fast anthropic review\ncodex-fast codex m - fast openai work\n",
     );
-    // A Claude turn with denials still emits the answer in text mode.
-    executable(
-        &bin.join("claude"),
-        r##"#!/bin/sh
-for arg; do
-    if [ "$arg" = stream-json ]; then
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Looks right.","permission_denials":[{}]}'
-        exit 0
-    fi
-done
-printf 'Looks right.\n'
-"##,
+    let denied = |text: &str| {
+        format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{text}\",\"permission_denials\":[{{\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\",\"tool_input\":{{\"command\":\"touch x.txt\"}}}}]}}\n"
+        )
+    };
+    fake(
+        &bin,
+        "claude",
+        &Fake {
+            stdout: &denied("Looks right.\\n"),
+            code: 0,
+        },
     );
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
     assert_eq!(
         ran.stderr,
-        format!("{NO_RUN}board: answered by claude-fast\n")
+        format!(
+            "{NO_RUN}board: note: claude-fast: denied calls: Bash(touch x.txt)\n\
+             board: answered by claude-fast\n"
+        )
     );
     assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
+    fake(
+        &bin,
+        "claude",
+        &Fake {
+            stdout: &denied(""),
+            code: 0,
+        },
+    );
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_answer(),
+            code: 0,
+        },
+    );
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic review\nagy-std agy m - standard google review\ncodex-fast codex m - fast openai work\n",
+    );
+    let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            0,
+            ANSWER.stdout.as_bytes(),
+            format!(
+                "{NO_RUN}board: note: claude-fast failed: denied calls: Bash(touch x.txt), so no \
+                 answer\nboard: answered by agy-std\n"
+            )
+            .as_str()
+        )
+    );
+}
+
+/// An error result is no answer whatever the exit status: its text is an
+/// error message (brief 133).
+#[test]
+fn a_claude_error_result_with_exit_0_fails_over_to_the_next_reviewer() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    review_fixture(&a, "codex-fast");
+    a.write(
+        "agents.md",
+        "claude-fast claude m - fast anthropic review\nagy-std agy m - standard google review\ncodex-fast codex m - fast openai work\n",
+    );
+    fake(
+        &bin,
+        "agy",
+        &Fake {
+            stdout: &agy_answer(),
+            code: 0,
+        },
+    );
+    for (fields, why) in [
+        (
+            r#""subtype":"success","is_error":true,"result":"Prompt is too long""#,
+            "exit 0: Prompt is too long",
+        ),
+        (
+            r#""subtype":"error_max_turns","is_error":false,"result":"Half a review""#,
+            "exit 0: error_max_turns: Half a review",
+        ),
+    ] {
+        fake(
+            &bin,
+            "claude",
+            &Fake {
+                stdout: &format!("{{\"type\":\"result\",{fields}}}\n"),
+                code: 0,
+            },
+        );
+        let ran = board(&a, &bin, &a.proj(), &["review", "1"], "");
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+            (
+                0,
+                ANSWER.stdout.as_bytes(),
+                format!(
+                    "{NO_RUN}board: note: claude-fast failed: {why}\n\
+                     board: answered by agy-std\n"
+                )
+                .as_str()
+            )
+        );
+    }
 }
 
 #[test]
@@ -1100,7 +1204,7 @@ fn an_empty_answer_is_a_failure() {
         &bin,
         "claude",
         &Fake {
-            stdout: "\n",
+            stdout: r#"{"type":"result","subtype":"success","is_error":false,"result":"\n"}"#,
             code: 0,
         },
     );
@@ -1346,7 +1450,7 @@ fn review_skips_entries_without_the_review_role_even_as_fallback() {
     fs::write(a.proj().join("pending"), "patch content\n").unwrap();
     let bin = bin(&world);
     fake(&bin, "codex", &ANSWER);
-    fake(&bin, "claude", &ANSWER);
+    fake(&bin, "claude", &CLAUDE_ANSWER);
     a.write(
         "agents.md",
         "builder codex m - fast openai work\nother claude m - fast anthropic agent\n",

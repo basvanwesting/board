@@ -203,7 +203,9 @@ impl Harness {
                         arg(id);
                     }
                 }
-                for word in ["--output-format", "text"] {
+                // A structured result tells an error turn and denied calls
+                // from an answer, which text output cannot (brief 133).
+                for word in ["--output-format", "json"] {
                     arg(word);
                 }
             }
@@ -347,20 +349,21 @@ impl Harness {
     /// An empty answer is a failure, including when agy reports a denial
     /// without having produced anything useful.
     fn answer(self, output: &Output, session: Session<'_>) -> Result<Answer, Failed> {
-        let plain = |session: Option<&str>| {
+        let plain = || {
             if !output.status.success() {
                 return Err(Failed::Exit(exited(output)));
             }
             Ok(Answer {
                 text: String::from_utf8_lossy(&output.stdout).into_owned(),
                 note: None,
-                session: session.map(str::to_owned),
+                session: None,
             })
         };
         let mut answer = match (self, session) {
-            (Harness::Claude, Session::None) | (Harness::Codex, Session::None) => plain(None)?,
+            (Harness::Codex, Session::None) => plain()?,
+            (Harness::Claude, Session::None) => claude_answer(output, None)?,
             (Harness::Claude, Session::Start { picked: id } | Session::Continue(id)) => {
-                plain(Some(id))?
+                claude_answer(output, Some(id))?
             }
             (Harness::Codex, Session::Start { .. } | Session::Continue(_)) => codex_answer(output)?,
             (Harness::Agy, _) => agy_answer(output)?,
@@ -1569,10 +1572,7 @@ fn codex_answer(output: &Output) -> Result<Answer, Failed> {
     if !output.status.success() {
         // The events are the output, so its last line is no reason: the
         // error event is, else what the harness said on stderr.
-        let status = match output.status.code() {
-            Some(code) => format!("exit {code}"),
-            None => "killed".to_owned(),
-        };
+        let status = status_word(output);
         let why = error.or_else(|| {
             String::from_utf8_lossy(&output.stderr)
                 .lines()
@@ -1589,6 +1589,88 @@ fn codex_answer(output: &Output) -> Result<Answer, Failed> {
         text: text.unwrap_or_default(),
         note: None,
         session: session.filter(|id| !id.is_empty()),
+    })
+}
+
+/// The `result` object of claude's output: the one line of `json`, or the
+/// last line of `stream-json`, which is the same object.
+fn claude_result(stdout: &str) -> Option<Value> {
+    let last = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
+    serde_json::from_str::<Value>(last)
+        .ok()
+        .filter(|line| line["type"] == "result")
+}
+
+/// The calls a claude turn was denied, on one line: each tool with the
+/// command or path it was called on, from the result's
+/// `permission_denials` (Claude Code 2.1.340: `tool_name` and
+/// `tool_input`).
+fn claude_denied_calls(result: &Value) -> Option<String> {
+    let denials = result["permission_denials"]
+        .as_array()
+        .filter(|denials| !denials.is_empty())?;
+    let mut line = String::new();
+    for (index, denial) in denials.iter().enumerate() {
+        if index > 0 {
+            line.push_str(", ");
+        }
+        append_one_line(&mut line, denial["tool_name"].as_str().unwrap_or("?"));
+        let input = &denial["tool_input"];
+        if let Some(target) = ["command", "file_path", "path", "pattern"]
+            .into_iter()
+            .find_map(|key| input[key].as_str())
+            .filter(|target| !target.is_empty())
+        {
+            line.push('(');
+            append_bounded_one_line(&mut line, target, MAX_DENIED_TARGET_CHARS);
+            line.push(')');
+        }
+    }
+    Some(line)
+}
+
+/// claude's answer from its `--output-format json` result.
+///
+/// A result that says it is an error is a failure whatever the exit
+/// status, and is checked before the denials: its text is an error
+/// message, not an answer. An unknown model gives `is_error` with subtype
+/// `success`; a turn cut off gives `error_max_turns` (Claude Code
+/// 2.1.340). A turn that ended on denied calls returns its text with a
+/// note naming them, as agy's does; without text it is a denial.
+fn claude_answer(output: &Output, session: Option<&str>) -> Result<Answer, Failed> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(result) = claude_result(&stdout) else {
+        return Err(Failed::Exit(if output.status.success() {
+            "no result line in its output".to_owned()
+        } else {
+            exited(output)
+        }));
+    };
+    let text = result["result"].as_str().unwrap_or_default();
+    if result["is_error"] != false || result["subtype"] != "success" || !output.status.success() {
+        // The subtype says why a turn was cut off; `success` says nothing.
+        let mut why = format!("{}: ", status_word(output));
+        let subtype = result["subtype"]
+            .as_str()
+            .filter(|subtype| *subtype != "success");
+        match (subtype, text.trim()) {
+            (Some(subtype), "") => append_one_line(&mut why, subtype),
+            (Some(subtype), text) => append_one_line(&mut why, &format!("{subtype}: {text}")),
+            (None, "") => why.push_str("an error result"),
+            (None, text) => append_one_line(&mut why, text),
+        }
+        return Err(Failed::Exit(why));
+    }
+    let note = claude_denied_calls(&result).map(|calls| format!("denied calls: {calls}"));
+    if text.trim().is_empty()
+        && let Some(note) = note
+    {
+        return Err(Failed::Denied(note));
+    }
+    Ok(Answer {
+        text: text.to_owned(),
+        note,
+        session: session.map(str::to_owned),
     })
 }
 
@@ -1836,13 +1918,18 @@ fn exited(output: &Output) -> String {
             .find(|line| !line.trim().is_empty())
             .map(|line| line.trim().to_owned())
     };
-    let status = match output.status.code() {
-        Some(code) => format!("exit {code}"),
-        None => "killed".to_owned(),
-    };
+    let status = status_word(output);
     match last(&output.stdout).or_else(|| last(&output.stderr)) {
         Some(line) => format!("{status}: {line}"),
         None => status,
+    }
+}
+
+/// How the harness ended: `exit <n>`, or `killed` by a signal.
+fn status_word(output: &Output) -> String {
+    match output.status.code() {
+        Some(code) => format!("exit {code}"),
+        None => "killed".to_owned(),
     }
 }
 
@@ -2627,6 +2714,91 @@ writable_roots = ["{}"]
         assert_eq!(
             codex_answer(&output(1, "", "banner\nno rollout found\n")),
             Err(Failed::Exit("exit 1: no rollout found".to_owned()))
+        );
+    }
+
+    /// Shapes from Claude Code 2.1.340's `--output-format json` (brief 133).
+    #[test]
+    fn claude_s_result_gives_the_text_the_denials_and_errors_whatever_the_exit() {
+        let denial = r#"[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"touch x.txt","description":"Create"}},{"tool_name":"Edit","tool_input":{"file_path":"/p/f"}}]"#;
+        let result = |fields: &str| format!(r#"{{"type":"result",{fields}}}"#);
+        let ok = |text: &str, denials: &str| {
+            result(&format!(
+                r#""subtype":"success","is_error":false,"result":{},"permission_denials":{denials}"#,
+                serde_json::to_string(text).unwrap()
+            ))
+        };
+        let start = Session::Start { picked: "s-1" };
+        let answer = Harness::Claude
+            .answer(&output(0, &ok("No findings.", "[]"), "noise"), start)
+            .unwrap();
+        assert_eq!(
+            (answer.text.as_str(), answer.note, answer.session.as_deref()),
+            ("No findings.", None, Some("s-1"))
+        );
+        let denied = Harness::Claude
+            .answer(&output(0, &ok("Partial.", denial), ""), Session::None)
+            .unwrap();
+        assert_eq!(
+            (denied.text.as_str(), denied.note.as_deref(), denied.session),
+            (
+                "Partial.",
+                Some("denied calls: Bash(touch x.txt), Edit(/p/f)"),
+                None
+            )
+        );
+        assert_eq!(
+            Harness::Claude.answer(&output(0, &ok("", denial), ""), Session::None),
+            Err(Failed::Denied(
+                "denied calls: Bash(touch x.txt), Edit(/p/f)".to_owned()
+            ))
+        );
+        assert_eq!(
+            Harness::Claude.answer(&output(0, &ok(" ", "[]"), ""), Session::None),
+            Err(Failed::Empty)
+        );
+        // An error result is a failure before its denials, at exit 0 too.
+        for (fields, code, why) in [
+            (
+                r#""subtype":"success","is_error":true,"result":"There's an issue with the selected model (x).""#,
+                1,
+                "exit 1: There's an issue with the selected model (x).",
+            ),
+            (
+                r#""subtype":"success","is_error":true,"result":"Failed to authenticate.","permission_denials":[{"tool_name":"Bash"}]"#,
+                0,
+                "exit 0: Failed to authenticate.",
+            ),
+            (
+                r#""subtype":"error_max_turns","is_error":false,"result":"Half a review""#,
+                0,
+                "exit 0: error_max_turns: Half a review",
+            ),
+            (
+                r#""subtype":"error_during_execution","is_error":true"#,
+                0,
+                "exit 0: error_during_execution",
+            ),
+            (
+                r#""subtype":"success","is_error":false,"result":"Looks right.""#,
+                1,
+                "exit 1: Looks right.",
+            ),
+        ] {
+            assert_eq!(
+                Harness::Claude.answer(&output(code, &result(fields), ""), Session::None),
+                Err(Failed::Exit(why.to_owned())),
+                "{fields}"
+            );
+        }
+        // No result line: the last line it said, as text output gave.
+        assert_eq!(
+            Harness::Claude.answer(&output(1, "", "banner\nexpired\n"), Session::None),
+            Err(Failed::Exit("exit 1: expired".to_owned()))
+        );
+        assert_eq!(
+            Harness::Claude.answer(&output(0, "Looks right.\n", ""), Session::None),
+            Err(Failed::Exit("no result line in its output".to_owned()))
         );
     }
 
