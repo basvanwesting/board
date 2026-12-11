@@ -232,7 +232,7 @@ $ board run --continue 1
 
 The start time is in each filename; a numeric suffix distinguishes runs started in the same second.
 
-`board run` supplies the current Worker protocol on start and restart using the brief's header. A Codex worker's prompt tells it to request approval and retry a refused command through automatic approval review. Older briefs with an embedded protocol still queue and park.
+`board run` supplies the current Worker protocol on start and restart using the brief's header. A Codex worker's prompt tells it to request approval and retry a refused command through automatic approval review. A sentence about a harness's limit goes only to that harness's workers: Claude's 10-minute command cap to Claude, the wait for subagents and background commands to Codex. Project tooling stays with the project; every worker is told to stop what it starts. Older briefs with an embedded protocol still queue and park.
 
 A run that ends with the brief still `started` is a stall, and the same call recovers it: it continues the run once with Board's own line, then starts a new run once as `board run --restart <id>` does. A run that cannot be continued (no `run:`, its agent gone from the roster, its harness not on the `PATH`) or that ended with a denied action goes straight to the restart. A call of `board run --continue <id>` adds no second continue, and one of `board run --restart <id>` no second restart. Each step is a `note:` on stderr with the ended run's exit and output file and the new run's output file.
 

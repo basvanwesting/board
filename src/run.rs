@@ -308,6 +308,27 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
         }
         Harness::Claude => "",
     };
+    // A sentence about a harness's limit goes only to the harness where it
+    // was shown (brief 132, SPEC.md "Worker prompt"): Claude Code's Bash tool
+    // caps a command at 10 minutes, which killed a review in brief 115; a
+    // headless codex run aborts its subagents and background commands at its
+    // exit (brief 63); agy waits for both (brief 64), claude -p for a
+    // background subagent (brief 132).
+    let (cap, subagents) = match harness {
+        Harness::Claude => (
+            " A deep review can run past 10 minutes, and your harness caps a command there, \
+             killing the review with stderr still empty. Keep every command under the cap: wait \
+             on a background review, or on short waits that return a live handle, until it ends. \
+             A killed review is no answer.",
+            "",
+        ),
+        Harness::Codex => (
+            "",
+            "\n- Wait for your own subagents and background commands before you report: your \
+             harness aborts them when you end your turn.",
+        ),
+        Harness::Agy => ("", ""),
+    };
     let opening = format!(
         "Build brief {id} by the Worker protocol below. `board show {id}` prints the brief. Ignore any \
          ## Worker protocol section in older briefs. {claim} Your run id is in the brief's header, \
@@ -384,17 +405,12 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          stderr for agents skipped or failed. If none answered or started, give a fresh harness \
          subagent the output of `board review {id} --prompt` or \
          `board review {id} --prompt --note` or `board review {id} --report --prompt` \
-         and report why. A deep review can run past 10 \
-         minutes, and a harness that caps a command there kills the review with stderr still \
-         empty. Keep every command under the cap: wait on a background review, or on short \
-         waits that return a live handle, until it ends. A killed review is no answer.\n\
-         - Wait for your own subagents before you report (some harnesses kill them on exit).\n\
+         and report why.{cap}{subagents}\n\
          - Commit when green without asking; every commit carries trailer `Brief: {id}`. Never \
          commit red. If a test also fails at `base:`, you found its cause and the fix is small \
          and touches neither the Design nor the brief's Out of scope, fix it in its own \
          reviewed `Brief: {id}` commit. Report the proof.{when_to_block}\n\
-         - Dev server checks (Playwright with installed Chrome/Chromium, Tidewave, probes): \
-         check port first, else start `bin/dev` in background and stop it before exiting.\n\
+         - Stop what you start (a server, a watcher) before you exit.\n\
          - Out-of-scope findings: don't fix (except pre-existing failure above); list in the \
          report.\n\
          - Done: `board report {id}` (stdin: commands/results, not doable, \

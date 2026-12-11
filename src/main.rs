@@ -1630,8 +1630,10 @@ mod docs {
     /// The fresh read before a follow-up could continue it: a one-off,
     /// which keeps no session.
     const ONE_OFF_READ: &str = "board agent --tier deep --not-supplier <supplier>";
-    /// A codex run ends its subagents at its exit (brief 63).
-    const WAIT: &str = "Wait for your own subagents before you report";
+    /// A codex run aborts its subagents and background commands at its
+    /// exit (brief 63); agy waits for both (brief 64), claude -p for a
+    /// background subagent (brief 132).
+    const WAIT: &str = "Wait for your own subagents and background commands before you report";
     /// How `my-run` starts a run.
     const START: &str = "Start it: `board run`";
 
@@ -1729,7 +1731,7 @@ mod docs {
                         "{prompt}"
                     );
                     assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
-                    assert!(prompt.contains(WAIT), "{prompt}");
+                    assert_eq!(prompt.contains(WAIT), harness == Harness::Codex, "{prompt}");
                     assert!(
                         prompt.contains(
                             "A key can be rotated; an unreported leak is the real damage."
@@ -1770,14 +1772,30 @@ mod docs {
                         !prompt.contains("Take names after stderr's `answered by`"),
                         "{prompt}"
                     );
-                    // A deep review outlasts a harness's 10-minute command cap
-                    // (brief 115), which kills it with no output.
+                    // A deep review outlasts claude's 10-minute command cap
+                    // (brief 115), which kills it with no output; no other
+                    // harness has shown a cap (brief 132).
+                    for part in [
+                        "A deep review can run past 10 minutes",
+                        "wait on a background review, or on short waits",
+                    ] {
+                        assert_eq!(
+                            prompt.contains(part),
+                            harness == Harness::Claude,
+                            "{part:?} in {prompt}"
+                        );
+                    }
+                    // The prompt carries no harness's limit but the worker's
+                    // own, and no project's tooling: that is each project's
+                    // (brief 132).
+                    for other in ["some harnesses", "a harness that"] {
+                        assert!(!prompt.contains(other), "{other:?} in {prompt}");
+                    }
+                    for tooling in ["bin/dev", "Playwright", "Chrome", "Tidewave"] {
+                        assert!(!prompt.contains(tooling), "{tooling:?} in {prompt}");
+                    }
                     assert!(
-                        prompt.contains("A deep review can run past 10 minutes"),
-                        "{prompt}"
-                    );
-                    assert!(
-                        prompt.contains("wait on a background review, or on short waits"),
+                        prompt.contains("Stop what you start (a server, a watcher)"),
                         "{prompt}"
                     );
                     assert!(names(&prompt, "board report 128"), "{prompt}");

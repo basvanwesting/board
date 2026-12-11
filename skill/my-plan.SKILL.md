@@ -12,7 +12,7 @@ Design with the user. A headless worker builds one approved brief, commits witho
 
 - Write project records through `board`; leave checkout/git alone. Run nothing writing worker shared state (specs, migrations, asset builds). This is the user's rule. The worker checks for a clean tree.
 - On the user's word, edit chezmoi source (e.g. install both `my-plan` and `my-run` from `skill/` and apply). Follow dotfiles' review and commit rules (`Reviewed-by: fresh-eyes`). User pushes.
-- For app appearance/state decisions, inspect read-only. Check port; start `bin/dev` in background if needed. Asset watchers compile working tree; screen may look unfinished. Read committed code via `git show HEAD:<path>`; never seed/write shared test data.
+- For app appearance/state decisions, inspect read-only. Check port; start the project's dev server in background if needed. Asset watchers compile working tree; screen may look unfinished. Read committed code via `git show HEAD:<path>`; never seed/write shared test data.
 - Keep the server up while workers may use it; stop it when `board ls briefs` shows no started brief. The runner stops a worker's server after that worker exits; the harness may still look busy until its session notices the exit.
 
 ## With `my-plan` alone
