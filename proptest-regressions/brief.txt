@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc be31515510fa36a613cbb178df14929bbe2ad65e4df2b39a6033bc28a35a545e # shrinks to body = []
+cc 223748a58b04a97ff0f20d0c446bdf0583dd218c5c8a3ce55111efa6aee68d3c # shrinks to bytes = [98, 97, 115, 101, 58, 10, 115, 116, 97, 116, 117, 115, 58, 32, 100, 114, 97, 102, 116], allowed = true, pick = Index(0), now = Stamp(1700000000)
+cc 42af0fe3b3b3edcb836f6981c83200959208c3e58ac4739827ce10b827b46605 # shrinks to bytes = [115, 116, 97, 116, 117, 115, 58, 32, 100, 114, 97, 102, 116, 10, 105, 100, 58, 13, 10], allowed = true, pick = Index(0), now = Stamp(1700000000)

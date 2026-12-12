@@ -209,6 +209,189 @@ fn header(text: &str, key: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&format!("{key}: ")).map(str::to_owned))
 }
 
+/// The header's keys in file order.
+fn keys(text: &str) -> Vec<String> {
+    text.lines()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_once(':').unwrap().0.to_owned())
+        .collect()
+}
+
+/// Talk t58: whatever command writes a brief, its header is in the one
+/// order (marks, stamps in lifecycle order, people, `run`), each step's
+/// keys checked whole so a dropped or a misplaced key fails.
+#[test]
+fn every_write_keeps_the_brief_header_in_its_one_order() {
+    let world = World::new();
+    let a = world.a();
+    a.write("agents.md", ROSTER);
+    a.board(&["add", "chore", "Prepare"]).ok();
+    write_draft(&a, 1, &[], SECTIONS);
+    let at = |place: &str| {
+        String::from_utf8(
+            world
+                .remote_file(&format!("proj/briefs/{place}1-fix-it.md"))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let expect = |place: &str, expected: &[&str]| assert_eq!(keys(&at(place)), expected);
+    let mut want = vec!["id", "status", "base", "created", "planner"];
+
+    a.board(&[
+        "park",
+        "1",
+        "--after",
+        "c1",
+        "--tier",
+        "standard",
+        "--plan-reviewer",
+        "reader",
+    ])
+    .ok();
+    want = vec![
+        "id",
+        "status",
+        "base",
+        "after",
+        "tier",
+        "created",
+        "parked",
+        "planner",
+        "plan-reviewer",
+    ];
+    expect("parked/", &want);
+
+    a.board(&["queue", "1", "--first"]).ok();
+    want.insert(4, "first");
+    want.insert(8, "queued");
+    expect("", &want);
+
+    // The predecessor goes; the brief's header is not written.
+    a.board(&["done", "c1"]).ok();
+    expect("", &want);
+
+    // Stalls on the start, the continue and the restart: `tried:`.
+    let bin = bin(&world);
+    fake(&bin, "codex");
+    set(
+        &bin,
+        "codex",
+        "first",
+        "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n",
+    );
+    assert_eq!(board_run(&a, &bin, &[]).code, 1);
+    want.insert(9, "started");
+    want.extend(["builder", "tried", "run"]);
+    expect("", &want);
+
+    a.board(&["block", "1", "which?"]).ok();
+    want.insert(10, "blocked");
+    expect("", &want);
+    a.board_with_input(&["amend", "1"], b"This.\n").ok();
+    expect("", &want);
+    a.board(&["block", "1", "and?"]).ok();
+    expect("", &want);
+    a.board_with_input(&["amend", "1"], b"That.\n").ok();
+    expect("", &want);
+
+    a.board_with_input(&["report", "1", "--build-reviewer", "rev"], b"Done.\n")
+        .ok();
+    want.insert(11, "reported");
+    want.insert(want.len() - 1, "build-reviewer");
+    expect("", &want);
+
+    a.board(&["file", "1", "--no-commits"]).ok();
+    want.insert(12, "filed");
+    assert_eq!(
+        want,
+        [
+            "id",
+            "status",
+            "base",
+            "after",
+            "first",
+            "tier",
+            "created",
+            "parked",
+            "queued",
+            "started",
+            "blocked",
+            "reported",
+            "filed",
+            "planner",
+            "plan-reviewer",
+            "builder",
+            "tried",
+            "build-reviewer",
+            "run",
+        ]
+    );
+    expect("done/", &want);
+}
+
+/// After `migrate-briefs`, `run --continue` on a brief an older binary
+/// started (its `agent:`) continues that run.
+#[test]
+fn continue_after_migrate_briefs_resumes_the_run_an_older_binary_started() {
+    let world = World::new();
+    let a = world.a();
+    a.write("agents.md", ROSTER);
+    a.write(
+        "proj/briefs/1-fix-it.md",
+        format!(
+            "id: 1\nstatus: started\nbase: abc\ncreated: 2026-12-12T08:42:05Z\n\
+             queued: 2026-12-12T08:43:00Z\nstarted: 2026-12-12T08:43:08Z\n\
+             agent: codex-std\nrun: th-old\n\n{SECTIONS}"
+        ),
+    );
+    a.commit_and_push("an older binary's run");
+    assert_eq!(a.board(&["migrate-briefs"]).ok(), "rewrote 1 brief\n");
+    let bin = bin(&world);
+    fake(&bin, "codex");
+    act(&bin, "codex", 1, Some("report"));
+    let ran = board_run(&a, &bin, &["--continue", "1", "finish"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let all = launches(&bin, "codex");
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].iter().any(|arg| arg == "resume"), "{all:?}");
+    assert_eq!(all[0][all[0].len() - 2], "th-old");
+    let text = brief(&world, 1);
+    assert_eq!(header(&text, "builder").as_deref(), Some("codex-std"));
+    assert_eq!(header(&text, "agent"), None);
+}
+
+/// After `migrate-briefs`, a brief an older binary queued with `worker:
+/// deep` asks for `tier: deep` and is claimed at that tier.
+#[test]
+fn a_migrated_worker_key_is_the_tier_run_claims_at() {
+    let world = World::new();
+    let a = world.a();
+    a.write("agents.md", ROSTER);
+    a.write(
+        "proj/briefs/1-fix-it.md",
+        format!(
+            "id: 1\nstatus: queued\nbase: abc\nworker: deep\n\
+             created: 2026-12-12T08:42:05Z\nqueued: 2026-12-12T08:43:00Z\n\n{SECTIONS}"
+        ),
+    );
+    a.commit_and_push("an older binary's queue");
+    assert_eq!(a.board(&["migrate-briefs"]).ok(), "rewrote 1 brief\n");
+    assert_eq!(header(&brief(&world, 1), "tier").as_deref(), Some("deep"));
+    assert_eq!(header(&brief(&world, 1), "worker"), None);
+    let bin = bin(&world);
+    for harness in ["claude", "codex", "agy"] {
+        fake(&bin, harness);
+    }
+    act(&bin, "agy", 1, Some("report"));
+    let ran = board_run(&a, &bin, &[]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(
+        header(&brief(&world, 1), "builder").as_deref(),
+        Some("agy-deep")
+    );
+}
+
 #[test]
 fn agent_attribution_survives_the_full_brief_lifecycle() {
     let world = World::new();
@@ -240,21 +423,28 @@ fn agent_attribution_survives_the_full_brief_lifecycle() {
     assert_eq!(board_run(&a, &bin, &[]).code, 1);
     let started = brief(&world, 1);
     assert_eq!(header(&started, "status").as_deref(), Some("started"));
-    assert!(started.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
-    assert!(started.contains("\nagent: codex-std\ntried: codex-std\nrun: th-1\n"));
+    // People after the stamps, then the run id: the header's one order.
+    assert!(started.contains(
+        "\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nbuilder: codex-std\n\
+         tried: codex-std\nrun: th-1\n\n"
+    ));
     a.board_with_input(
-        &["report", "1", "--reviewer", "agy-fast,claude-fast,agy-fast"],
+        &[
+            "report",
+            "1",
+            "--build-reviewer",
+            "agy-fast,claude-fast,agy-fast",
+        ],
         b"Done.\n",
     )
     .ok();
     a.board(&["file", "1", "--no-commits"]).ok();
     let filed =
         String::from_utf8(world.remote_file("proj/briefs/done/1-fix-it.md").unwrap()).unwrap();
-    assert!(filed.contains("\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nqueued: "));
-    assert!(
-        filed
-            .contains("\nagent: codex-std\ntried: codex-std\nrun: th-1\nreviewer: agy-fast, claude-fast\nreported: ")
-    );
+    assert!(filed.contains(
+        "\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nbuilder: codex-std\n\
+         tried: codex-std\nbuild-reviewer: agy-fast, claude-fast\nrun: th-1\n\n"
+    ));
     assert_eq!(header(&filed, "status").as_deref(), Some("filed"));
     assert!(header(&filed, "filed").unwrap().ends_with('Z'));
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
@@ -311,7 +501,7 @@ fn run_checks_workers_before_publishing_an_assignment() {
     fs::remove_file(bin.join("claude.args")).unwrap();
     let started_tip = world.remote_main();
     let before = brief(&world, 1);
-    assert_eq!(header(&before, "agent").as_deref(), Some("claude-std"));
+    assert_eq!(header(&before, "builder").as_deref(), Some("claude-std"));
     assert!(header(&before, "run").is_some());
 
     for command in [&["--restart", "1"][..], &["--continue", "1", "go on"][..]] {
@@ -437,7 +627,7 @@ fn said(out: &[u8], id: u32, what: &str) -> PathBuf {
     PathBuf::from(rest.strip_suffix('\n').unwrap())
 }
 
-/// Per harness: the claim with `agent:` in its commit, the start's exact
+/// Per harness: the claim with `builder:` in its commit, the start's exact
 /// arguments in the project's checkout, `run:` in the header while the
 /// harness still runs, `blocked` when it blocks, and the continue's exact
 /// arguments, model and effort repeated, ending in `reported`.
@@ -469,7 +659,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         }
         hold(&bin, harness);
         act(&bin, harness, 1, Some("block"));
-        queued(&a, 1, &[], &["--worker", tier]);
+        queued(&a, 1, &[], &["--tier", tier]);
 
         let (child, mut stderr) = spawn_run(&a, &bin, &[]);
         let run = noted(&mut stderr, 1);
@@ -510,7 +700,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             format!("{}\n", a.proj().display())
         );
 
-        // `agent:` in the claim's commit, with claude's `run:`.
+        // `builder:` in the claim's commit, with claude's `run:`.
         let log = world.remote_log();
         let at = log.iter().position(|s| s == "proj: started 1").unwrap();
         let claimed = String::from_utf8(
@@ -523,7 +713,7 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
             "{harness}-{}",
             if tier == "standard" { "std" } else { tier }
         );
-        assert_eq!(header(&claimed, "agent"), Some(agent), "{harness}");
+        assert_eq!(header(&claimed, "builder"), Some(agent), "{harness}");
         assert_eq!(
             header(&claimed, "run").is_some(),
             harness == "claude",
@@ -681,7 +871,7 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
         "first",
         "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n",
     );
-    queued(&a, 1, &[], &["--worker", "deep"]);
+    queued(&a, 1, &[], &["--tier", "deep"]);
     let custom = a.home().join("custom board");
     fs::rename(a.data(), &custom).unwrap();
     let linked = world.dir().join("linked-wt");
@@ -759,7 +949,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         a.write("agents.md", ROSTER);
         fake(&bin, "agy");
         set(&bin, "agy", "first", denied_stream);
-        queued(&a, 1, &[], &["--worker", "deep"]);
+        queued(&a, 1, &[], &["--tier", "deep"]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{ran:?}");
         assert_eq!(String::from_utf8_lossy(&ran.stdout).lines().count(), 1);
@@ -832,7 +1022,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
             "act",
             &format!("{cmd}printf '%s' '{}'\n", tail.replace('\'', r"'\''")),
         );
-        queued(&a, 1, &[], &["--worker", "deep"]);
+        queued(&a, 1, &[], &["--tier", "deep"]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 0, "{action}: {ran:?}");
         said(&ran.stdout, 1, outcome);
@@ -866,7 +1056,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
                 "\n",
             ),
         );
-        queued(&a, 1, &["--light"], &["--worker", "fast"]);
+        queued(&a, 1, &["--light"], &["--tier", "fast"]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{ran:?}");
         said(
@@ -894,7 +1084,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         );
         fake(&bin, harness);
         set(&bin, harness, "first", denied_stream);
-        queued(&a, 1, &["--light"], &["--worker", tier]);
+        queued(&a, 1, &["--light"], &["--tier", tier]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{harness}: {ran:?}");
         // Codex found no run id in the Agy line, so it is not continued.
@@ -940,7 +1130,7 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
     // So it is not continued but restarted, by the call and by `--continue`.
     assert!(
         ran.stderr.contains(
-            "; restarting it once, as it cannot be continued: its header has no `agent:` or no \
+            "; restarting it once, as it cannot be continued: its header has no `builder:` or no \
              `run:`"
         ),
         "{ran:?}"
@@ -955,7 +1145,7 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
     );
     assert!(
         ran.stderr.contains(
-            "board: note: run --continue 1: its header has no `agent:` or no `run:`, so `board \
+            "board: note: run --continue 1: its header has no `builder:` or no `run:`, so `board \
              run` did not start it, or its run id never came; starting a new run as --restart does, \
              without the given line"
         ),
@@ -964,7 +1154,7 @@ fn a_run_that_ends_without_a_report_says_so_with_its_exit() {
     assert_eq!(launches(&bin, "codex").len(), 1);
 }
 
-/// The tier: `--worker`, else fast for a light brief and standard for any
+/// The tier: `--tier`, else fast for a light brief and standard for any
 /// other. Consider installed workers at the lowest eligible tier first.
 #[test]
 fn work_uses_the_lowest_tier_with_an_installed_worker() {
@@ -979,13 +1169,7 @@ fn work_uses_the_lowest_tier_with_an_installed_worker() {
     let cases: [Case; 6] = [
         (&[], &[], ROSTER, None, "codex-std"),
         (&["--light"], &[], ROSTER, None, "claude-fast"),
-        (
-            &["--light"],
-            &["--worker", "deep"],
-            ROSTER,
-            None,
-            "agy-deep",
-        ),
+        (&["--light"], &["--tier", "deep"], ROSTER, None, "agy-deep"),
         // The only installed entry with work at this tier.
         (
             &["--light"],
@@ -1026,7 +1210,7 @@ fn work_uses_the_lowest_tier_with_an_installed_worker() {
         assert_eq!(ran.code, 0, "{agent}: {ran:?}");
         assert!(!ran.stderr.contains("is not installed"), "{ran:?}");
         assert_eq!(
-            header(&brief(&world, 1), "agent").as_deref(),
+            header(&brief(&world, 1), "builder").as_deref(),
             Some(agent),
             "{roster}"
         );
@@ -1047,7 +1231,7 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
     act(&bin, "claude", 1, Some("report"));
     // A prior queue stays queued when the roster goes away.
     a.write("agents.md", ROSTER);
-    queued(&a, 1, &["--light"], &["--worker", "standard"]);
+    queued(&a, 1, &["--light"], &["--tier", "standard"]);
     fs::remove_file(a.data().join("agents.md")).unwrap();
     let said = board_run(&a, &bin, &[]).failed(1);
     assert!(said.starts_with("board: no roster at "), "{said}");
@@ -1061,28 +1245,28 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
         "board: run: brief 1: it asks for a standard agent, and the roster has none installed \
          with work at that tier or above\n"
     );
-    // A `worker:` that is no tier, by hand.
+    // A `tier:` that is no tier, by hand.
     let file = "proj/briefs/1-fix-it.md";
     let text = String::from_utf8(a.file(file).unwrap()).unwrap();
-    a.write(file, text.replace("worker: standard", "worker: quick"));
+    a.write(file, text.replace("tier: standard", "tier: quick"));
     assert_eq!(
         board_run(&a, &bin, &[]).failed(1),
-        "board: lint: proj/briefs/1-fix-it.md: worker: `quick` is no tier: fast, standard or \
-         deep; a queued brief with this worker value cannot be claimed by `board run`\n\
-         board: run: brief 1: worker: `quick` is no tier: fast, standard or deep\n"
+        "board: lint: proj/briefs/1-fix-it.md: tier: `quick` is no tier: fast, standard or \
+         deep; a queued brief with this tier value cannot be claimed by `board run`\n\
+         board: run: brief 1: tier: `quick` is no tier: fast, standard or deep\n"
     );
     // Said by lint, at every write, before a run meets it.
     assert_eq!(
         a.board(&["lint"]).out(1),
-        "proj/briefs/1-fix-it.md: worker: `quick` is no tier: fast, standard or deep; \
-         a queued brief with this worker value cannot be claimed by `board run`\n"
+        "proj/briefs/1-fix-it.md: tier: `quick` is no tier: fast, standard or deep; \
+         a queued brief with this tier value cannot be claimed by `board run`\n"
     );
     // Nothing claimed: the hand edits above are committed, the claim not.
     let text = brief(&world, 1);
     assert_eq!(header(&text, "status").as_deref(), Some("queued"));
-    assert_eq!(header(&text, "agent"), None);
+    assert_eq!(header(&text, "builder"), None);
     assert!(!world.remote_log().iter().any(|s| s == "proj: started 1"));
-    a.write(file, text.replace("worker: quick", "worker: fast"));
+    a.write(file, text.replace("tier: quick", "tier: fast"));
     a.write("agents.md", ROSTER);
 
     // Claimed and reported: the queue is empty.
@@ -1143,15 +1327,16 @@ fn continue_refuses_what_is_not_started_and_restarts_what_it_cannot_continue() {
         "board: run --continue 1: the line is empty; it is what the run is continued with\n"
     );
     assert!(launches(&bin, "codex").is_empty());
-    // Claimed by `next`: no `agent:`, no `run:`.
+    // Claimed by `next`: no `builder:`, no `run:`.
     a.board(&["next"]).ok();
     let file = "proj/briefs/1-fix-it.md";
     let text = String::from_utf8(a.file(file).unwrap()).unwrap();
-    let with = |agent: &str| text.replacen("\n\n", &format!("\nagent: {agent}\nrun: th-1\n\n"), 1);
+    let with =
+        |agent: &str| text.replacen("\n\n", &format!("\nbuilder: {agent}\nrun: th-1\n\n"), 1);
     for (agent, why) in [
         (
             None,
-            "its header has no `agent:` or no `run:`, so `board run` did not start it, or its \
+            "its header has no `builder:` or no `run:`, so `board run` did not start it, or its \
              run id never came",
         ),
         (Some("nobody"), "agent nobody is no longer in the roster"),
@@ -1191,7 +1376,7 @@ fn continue_refuses_what_is_not_started_and_restarts_what_it_cannot_continue() {
             ))
         );
         let now = brief(&world, 1);
-        assert_eq!(header(&now, "agent").as_deref(), Some("codex-std"));
+        assert_eq!(header(&now, "builder").as_deref(), Some("codex-std"));
         assert_eq!(header(&now, "tried").as_deref(), agent);
     }
 }
@@ -1340,7 +1525,7 @@ fn a_second_stall_is_restarted_once_on_another_agent() {
         queued(&a, 1, &[], &[]);
         let ran = board_run(&a, &bin, &[]);
         let text = brief(&world, 1);
-        assert_eq!(header(&text, "agent").as_deref(), Some("codex-deep"));
+        assert_eq!(header(&text, "builder").as_deref(), Some("codex-deep"));
         assert_eq!(header(&text, "tried").as_deref(), Some("claude-std"));
         assert_eq!(launches(&bin, "claude").len(), 2);
         let restart = launches(&bin, "codex");
@@ -1431,7 +1616,7 @@ fn a_refused_automatic_restart_ends_on_the_stall() {
     );
     assert_eq!(launches(&bin, "claude").len(), 2);
     assert_eq!(
-        header(&brief(&world, 1), "agent").as_deref(),
+        header(&brief(&world, 1), "builder").as_deref(),
         Some("claude-std")
     );
 }
@@ -1555,7 +1740,7 @@ fn restarts_go_round_the_agents_least_recently_tried_first() {
         for _ in 0..4 {
             assert_eq!(board_run(&a, &bin, &["--restart", "1"]).code, 1);
             let text = brief(&world, 1);
-            ran_on.push(header(&text, "agent").unwrap());
+            ran_on.push(header(&text, "builder").unwrap());
             // The line holds every agent before this one, each once, the
             // one that just ran last.
             let mut tried: Vec<String> = Vec::new();
@@ -1589,7 +1774,7 @@ below codex gpt-6-luna low fast openai work,review,agent
 fn started_with_agent(machine: &Machine, agent: &str, run: Option<&str>) {
     let path = "proj/briefs/1-fix-it.md";
     let text = String::from_utf8(machine.file(path).unwrap()).unwrap();
-    let mut assignment = format!("\nagent: {agent}\n");
+    let mut assignment = format!("\nbuilder: {agent}\n");
     if let Some(run) = run {
         assignment.push_str(&format!("run: {run}\n"));
     }
@@ -1626,7 +1811,10 @@ fn restart_prefers_a_different_supplier_then_a_sibling_then_the_previous_agent()
         let ran = board_run(&a, &bin, &["--restart", "1"]);
         assert_eq!(ran.code, 0, "{ran:?}");
         said(&ran.stdout, 1, "reported");
-        assert_eq!(header(&brief(&world, 1), "agent").as_deref(), Some(winner));
+        assert_eq!(
+            header(&brief(&world, 1), "builder").as_deref(),
+            Some(winner)
+        );
     }
 }
 
@@ -1680,7 +1868,7 @@ fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
     act(&bin, "claude", 1, Some("block"));
     queued(&a, 1, &[], &[]);
     a.board(&["next"]).ok();
-    assert_eq!(header(&brief(&world, 1), "agent"), None);
+    assert_eq!(header(&brief(&world, 1), "builder"), None);
 
     let ran = board_run(&a, &bin, &["--restart", "1"]);
     assert_eq!(ran.code, 0, "{ran:?}");
@@ -1693,7 +1881,7 @@ fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(header(&text, "agent").as_deref(), Some("old"));
+    assert_eq!(header(&text, "builder").as_deref(), Some("old"));
     let run = header(&text, "run").expect("Claude's run id in the restart commit");
     let started = args(&bin, "claude");
     assert!(
@@ -1761,19 +1949,12 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
         );
         let id = number.to_string();
         if parked {
-            a.board(&["park", &id, "--worker", "fast", "--plan-reviewer", "reader"])
+            a.board(&["park", &id, "--tier", "fast", "--plan-reviewer", "reader"])
                 .ok();
             a.board(&["queue", &id]).ok();
         } else {
-            a.board(&[
-                "queue",
-                &id,
-                "--worker",
-                "fast",
-                "--plan-reviewer",
-                "reader",
-            ])
-            .ok();
+            a.board(&["queue", &id, "--tier", "fast", "--plan-reviewer", "reader"])
+                .ok();
         }
 
         act(&bin, "claude", number, None);
@@ -1810,9 +1991,9 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
                 kind != BriefKind::Full,
                 "{prompt}"
             );
-            assert!(!prompt.contains("--reviewer <name>"), "{prompt}");
+            assert!(!prompt.contains("--build-reviewer <name>"), "{prompt}");
             assert!(
-                prompt.contains(&format!("`board report {id} --reviewer subagent`")),
+                prompt.contains(&format!("`board report {id} --build-reviewer subagent`")),
                 "{prompt}"
             );
             assert_eq!(
@@ -1876,7 +2057,7 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
                 "started: the run ended without a report (exit 7); tried restart"
             },
         );
-        assert_eq!(header(&text, "agent").as_deref(), Some("other"));
+        assert_eq!(header(&text, "builder").as_deref(), Some("other"));
         assert_eq!(header(&text, "run"), None);
         assert_eq!(header(&text, "tried").as_deref(), Some("old"));
         assert!(!gate.exists());
@@ -1905,7 +2086,7 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
             assert_eq!(ran.code, 1, "{ran:?}");
             assert!(
                 ran.stderr
-                    .contains("its header has no `agent:` or no `run:`")
+                    .contains("its header has no `builder:` or no `run:`")
             );
             said(
                 &ran.stdout,
@@ -1977,32 +2158,32 @@ fn a_run_that_cannot_start_blocks_its_brief() {
     assert!(!bin.join("codex.args").exists());
 }
 
-/// `--worker` on `queue` and `park`; refused on a parked brief's release,
+/// `--tier` on `queue` and `park`; refused on a parked brief's release,
 /// as `--after` is, and a usage error for what is no tier.
 #[test]
 fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     let world = World::with_planner();
     let a = world.a();
-    queued(&a, 1, &[], &["--worker", "deep"]);
-    assert_eq!(header(&brief(&world, 1), "worker").as_deref(), Some("deep"));
+    queued(&a, 1, &[], &["--tier", "deep"]);
+    assert_eq!(header(&brief(&world, 1), "tier").as_deref(), Some("deep"));
     a.board(&["new", "brief", "fix-it"]).ok();
     let file = "proj/briefs/2-fix-it.md";
     a.write_body(file, "", SECTIONS);
     assert_eq!(
-        a.board(&["park", "2", "--worker", "fast", "--plan-reviewer", "reader"])
+        a.board(&["park", "2", "--tier", "fast", "--plan-reviewer", "reader"])
             .ok(),
         "parked 2\n"
     );
     let parked =
         String::from_utf8(world.remote_file("proj/briefs/parked/2-fix-it.md").unwrap()).unwrap();
-    assert_eq!(header(&parked, "worker").as_deref(), Some("fast"));
+    assert_eq!(header(&parked, "tier").as_deref(), Some("fast"));
     assert_eq!(
-        a.board(&["queue", "2", "--worker", "deep"]).failed(1),
-        "board: queue 2: it is parked: --after, --worker, --planner and --plan-reviewer belong \
+        a.board(&["queue", "2", "--tier", "deep"]).failed(1),
+        "board: queue 2: it is parked: --after, --tier, --planner and --plan-reviewer belong \
          on `park`, and `board after` changes what it waits on\n"
     );
-    assert_eq!(a.board(&["queue", "--parked", "--worker", "deep"]).code, 2);
-    assert_eq!(a.board(&["queue", "2", "--worker", "quick"]).code, 2);
+    assert_eq!(a.board(&["queue", "--parked", "--tier", "deep"]).code, 2);
+    assert_eq!(a.board(&["queue", "2", "--tier", "quick"]).code, 2);
     assert_eq!(a.board(&["queue", "2"]).ok(), "queued 2\n");
 }
 

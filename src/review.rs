@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::board::BuildReview;
-use crate::brief::WORKER;
+use crate::brief::TIER;
 use crate::error::Error;
 use crate::git::Git;
 use crate::id::BriefId;
@@ -147,8 +147,8 @@ pub(crate) fn draft_prompt(
 ) -> Result<(String, Resend), String> {
     // The rubric is for full drafts. Before queue or park records a tier,
     // use standard and let the planner supply a different intended tier.
-    let tier = if draft.brief.get(WORKER).is_some() {
-        draft.brief.worker()?.word().to_owned()
+    let tier = if draft.brief.get(TIER).is_some() {
+        draft.brief.tier()?.word().to_owned()
     } else if note.is_some() {
         format!(
             "{} unless the planner's note names another tier",

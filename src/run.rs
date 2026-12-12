@@ -420,7 +420,7 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          report.\n\
          - Done: `board report {id}` (stdin: commands/results, not doable, \
          {report_details}, fixes outside Design, out-of-scope findings). Board includes recorded \
-         reviewers. Use `board report {id} --reviewer subagent` if you used a harness fallback, \
+         reviewers. Use `board report {id} --build-reviewer subagent` if you used a harness fallback, \
          keeping the not-built flag when applicable. Stop.\n\
          - Blocked: {block_reason}`board block {id} \"<question>\"` (no `## ` outside code \
          fences, use `###`), then stop."
@@ -509,9 +509,9 @@ fn continuable(board: &Board, setting: &Setting<'_>, id: BriefId) -> Result<Cont
         Ok(status) => return Err(refused(format!("it is {status}, not started"))),
         Err(bad) => return Err(refused(crate::ops::bad_status(&bad))),
     }
-    let (Some(name), Some(run)) = (file.brief.agent(), file.brief.run()) else {
+    let (Some(name), Some(run)) = (file.brief.builder(), file.brief.run()) else {
         return Ok(Continuable::No(
-            "its header has no `agent:` or no `run:`, so `board run` did not start it, or its \
+            "its header has no `builder:` or no `run:`, so `board run` did not start it, or its \
              run id never came"
                 .to_owned(),
         ));

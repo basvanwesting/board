@@ -35,6 +35,7 @@
 //! and merge the same hand edit a second time.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -108,7 +109,26 @@ pub(crate) enum Run<'a, T> {
         local: bool,
         apply: Apply<'a, T>,
     },
+    /// A command on every project of the clone at once, in one commit
+    /// (`migrate-briefs`). [`ROUNDS`] rounds, and it needs the remote as a
+    /// sync does: offline it applies nothing and is refused.
+    Clone { apply: CloneApply<'a, T> },
 }
+
+/// What a write applies: a command on one project, or on the whole clone.
+enum Target<'a, T> {
+    Project(&'a ProjectName, Apply<'a, T>),
+    Clone(CloneApply<'a, T>),
+}
+
+// Not derived: that would ask `T: Clone`.
+impl<T> Clone for Target<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Target<'_, T> {}
 
 /// Merges of a file saved during the write before the fast-forward is given
 /// up on. A save is a person's or an agent's, so a few are plenty; a loop
@@ -224,6 +244,11 @@ impl Offline {
 /// A command: its edit of the project, its value and the subject of its
 /// commit, or a refusal. It may run more than once, once per round.
 pub(crate) type Apply<'a, T> = &'a dyn Fn(&mut Tx) -> Result<(T, String), Error>;
+
+/// A command on every project of the clone ([`Run::Clone`]): the projects
+/// with a brief, as the commit the round builds on has them. Its value, and
+/// the subject of its commit.
+pub(crate) type CloneApply<'a, T> = &'a dyn Fn(&mut [Project]) -> Result<(T, String), Error>;
 
 /// One run of a command, on the project as the commit `base` has it.
 pub(crate) struct Tx<'a> {
@@ -654,7 +679,13 @@ fn write_waiting<T>(
             kind,
             local,
             apply,
-        } => (kind, local, Some((project, apply)), Some(project)),
+        } => (
+            kind,
+            local,
+            Some(Target::Project(project, apply)),
+            Some(project),
+        ),
+        Run::Clone { apply } => (Kind::Refereed, false, Some(Target::Clone(apply)), None),
     };
     // `--local` runs no round, so it takes the offline path below as a
     // write whose fetch failed does, without trying the fetch. Refereed
@@ -686,7 +717,8 @@ fn write_waiting<T>(
         kind,
     };
 
-    let is_sync = apply.is_none();
+    // A sync, and a command on the whole clone, need the remote.
+    let is_sync = !matches!(apply, Some(Target::Project(..)));
     let mut apply = apply;
     // Every round whose push failed: each may have reached the remote all
     // the same.
@@ -776,6 +808,11 @@ fn write_waiting<T>(
                 .commit("refs/remotes/origin/main")
                 .map_err(git_error)?
                 .unwrap_or_else(|| main.clone());
+            // A command on the whole clone is refused offline: nothing of
+            // it stays on the clone.
+            if matches!(apply, Some(Target::Clone(_))) {
+                apply = None;
+            }
             build(&ctx, &main, &upstream, Some(offline), apply)?
         }
     };
@@ -1031,12 +1068,32 @@ fn build<T>(
     main: &Oid,
     upstream: &Oid,
     offline: Option<&Offline>,
-    apply: Option<(&ProjectName, Apply<'_, T>)>,
+    apply: Option<Target<'_, T>>,
 ) -> Result<Built<T>, Error> {
     let base = integrate(ctx, main, upstream)?;
     let (tip, outcome) = match apply {
         None => (base, None),
-        Some((project, apply)) => {
+        Some(Target::Clone(apply)) => {
+            let mut projects = projects_at(ctx, &base)?;
+            match apply(&mut projects) {
+                Ok((value, _)) if !projects.iter().any(Project::has_changes) => {
+                    (base, Some(Ok(value)))
+                }
+                Ok((value, subject)) => (
+                    commit(
+                        ctx.root,
+                        ctx.git,
+                        &base,
+                        &projects.iter().collect::<Vec<_>>(),
+                        &format!("board: {subject}\n\nBoard-Run: {}", ctx.run),
+                    )?,
+                    Some(Ok(value)),
+                ),
+                Err(refusal @ Error::Refused(_)) => (base, Some(Err(refusal))),
+                Err(error) => return Err(error),
+            }
+        }
+        Some(Target::Project(project, apply)) => {
             let mut tx = Tx {
                 project: Project::load_commit(ctx.root, project, &base)?,
                 git: ctx.git,
@@ -1055,7 +1112,7 @@ fn build<T>(
                         ctx.root,
                         ctx.git,
                         &base,
-                        &tx.project,
+                        &[&tx.project],
                         &format!("{project}: {subject}\n\nBoard-Run: {}", ctx.run),
                     )?,
                     Some(Ok(value)),
@@ -1068,6 +1125,47 @@ fn build<T>(
         }
     };
     Ok(Built { tip, outcome })
+}
+
+/// Every project that has a brief at `base`, loaded at it: what a command
+/// on the whole clone works on.
+fn projects_at(ctx: &Ctx<'_>, base: &Oid) -> Result<Vec<Project>, Error> {
+    projects_in(ctx.root, ctx.git, base)
+}
+
+fn projects_in(root: &Path, git: &Git, base: &Oid) -> Result<Vec<Project>, Error> {
+    let names: BTreeSet<ProjectName> = git
+        .tree(base)
+        .map_err(git_error)?
+        .keys()
+        .filter_map(|path| match BoardPath::parse(path)? {
+            BoardPath::Brief { project, .. } => Some(project),
+            _ => None,
+        })
+        .collect();
+    names
+        .iter()
+        .map(|name| Project::load_commit(root, name, base))
+        .collect()
+}
+
+/// The projects with a brief as the remote has them now, fetched under the
+/// clone's lock: what `migrate-briefs` checks before its write, as a write
+/// publishes the clone's hand edits even when its command refuses.
+pub(crate) fn fetched_projects(
+    root: &Path,
+    what: &str,
+    notes: &dyn Fn(Note),
+) -> Result<Vec<Project>, Error> {
+    let git = Git::at(root);
+    let _lock = lock(root, notes)?;
+    check(root, &git)?;
+    git.fetch()
+        .map_err(|failure| Error::NeedsRemote(format!("{what}: {failure}")))?;
+    match git.commit("refs/remotes/origin/main").map_err(git_error)? {
+        Some(upstream) => projects_in(root, &git, &upstream),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The commit that has both `main` and `upstream`: one of the two when it
@@ -1117,7 +1215,7 @@ fn integrate(ctx: &Ctx<'_>, main: &Oid, upstream: &Oid) -> Result<Oid, Error> {
     Ok(commit)
 }
 
-/// A command's commit: `base` with the project's changed files, built in
+/// A command's commit: `base` with the projects' changed files, built in
 /// an index of the tool's own. The clone's index and files are not
 /// touched, so a file saved by hand meanwhile stays as it is, and a commit
 /// that is never pushed leaves nothing but an unreferenced object.
@@ -1125,29 +1223,28 @@ fn commit(
     root: &Path,
     git: &Git,
     base: &Oid,
-    project: &Project,
+    projects: &[&Project],
     message: &str,
 ) -> Result<Oid, Error> {
-    let files = project
-        .changed_paths()
-        .iter()
-        .map(|path| {
-            let entry = match project.bytes(path) {
+    let mut files = Vec::new();
+    for project in projects {
+        for path in project.changed_paths() {
+            let entry = match project.bytes(&path) {
                 Some(bytes) => Some(TreeEntry::file(git.hash_object(&bytes).map_err(git_error)?)),
                 None => None,
             };
-            Ok((path.to_string(), entry))
-        })
-        .chain(
-            // The list files `migrate` converted: deleted in the same commit
-            // that adds their items.
+            files.push((path.to_string(), entry));
+        }
+        // The list files `migrate` converted: deleted in the same commit
+        // that adds their items.
+        files.extend(
             project
                 .old_lists
                 .iter()
                 .filter(|list| list.converted)
-                .map(|list| Ok((list.path.clone(), None))),
-        )
-        .collect::<Result<Vec<_>, Error>>()?;
+                .map(|list| (list.path.clone(), None)),
+        );
+    }
     let tree = write_tree(root, git, base, &files)?;
     git.commit_tree(&tree, &[base], message).map_err(git_error)
 }

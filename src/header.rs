@@ -130,6 +130,42 @@ impl Header {
         self.lines
             .retain(|line| key_of(raw::content(line)) != Some(key.as_bytes()));
     }
+
+    /// Gives every line with key `old` the key `new`; the rest of the line,
+    /// value and terminator, keeps its bytes.
+    pub(crate) fn rename(&mut self, old: &str, new: &str) {
+        for line in &mut self.lines {
+            if key_of(raw::content(line)) == Some(old.as_bytes()) {
+                line.splice(..old.len(), new.bytes());
+            }
+        }
+    }
+
+    /// Puts the lines in the order of `table`: each known key at its place
+    /// in it, then the keys it does not know, in the order found. Stable,
+    /// so a key written twice keeps its two lines in their order. A header
+    /// already in that order keeps its bytes.
+    pub(crate) fn order(&mut self, table: &[&str]) {
+        let rank = |line: &Vec<u8>| {
+            let key = key_of(raw::content(line));
+            table
+                .iter()
+                .position(|known| Some(known.as_bytes()) == key)
+                .unwrap_or(table.len())
+        };
+        if self.lines.is_sorted_by_key(rank) {
+            return;
+        }
+        // The last line may end the file without a terminator; once moved
+        // up it needs one.
+        let terminator = raw::terminator_of(self.first_line());
+        if let Some(last) = self.lines.last_mut()
+            && !last.ends_with(b"\n")
+        {
+            last.extend_from_slice(terminator);
+        }
+        self.lines.sort_by_key(rank);
+    }
 }
 
 #[cfg(test)]

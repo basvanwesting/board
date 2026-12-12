@@ -55,8 +55,8 @@ pub struct Queueing<'a> {
     pub after: Option<ItemId>,
     /// Put it first in the queue (`--first`).
     pub first: bool,
-    /// The tier of agent it asks for (`--worker`).
-    pub worker: Option<Tier>,
+    /// The tier of agent it asks for (`--tier`).
+    pub tier: Option<Tier>,
     pub planning: Planning<'a>,
 }
 
@@ -135,7 +135,7 @@ pub(crate) fn queue(
     let Queueing {
         after,
         first,
-        worker,
+        tier,
         planning,
     } = asked;
     let refused = |why: String| Error::Refused(format!("queue {number}: {why}"));
@@ -145,9 +145,9 @@ pub(crate) fn queue(
     match file.status() {
         Ok(Status::Draft) => {}
         Ok(Status::Queued) if first => {
-            if after.is_some() || worker.is_some() || planning.is_explicit() {
+            if after.is_some() || tier.is_some() || planning.is_explicit() {
                 return Err(refused(
-                    "it is queued, so --first stands alone: --worker, --planner and \
+                    "it is queued, so --first stands alone: --tier, --planner and \
                      --plan-reviewer are for drafts, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
@@ -180,9 +180,9 @@ pub(crate) fn queue(
             )));
         }
         Ok(Status::Parked) => {
-            if after.is_some() || worker.is_some() || planning.is_explicit() {
+            if after.is_some() || tier.is_some() || planning.is_explicit() {
                 return Err(refused(
-                    "it is parked: --after, --worker, --planner and --plan-reviewer belong \
+                    "it is parked: --after, --tier, --planner and --plan-reviewer belong \
                      on `park`, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
@@ -218,8 +218,8 @@ pub(crate) fn queue(
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
-    if let Some(tier) = worker {
-        file.brief.set_worker(tier);
+    if let Some(tier) = tier {
+        file.brief.set_tier(tier);
     }
     if after.is_some() {
         file.brief.set_after(after);
@@ -281,7 +281,7 @@ pub(crate) fn park(
     project: &mut Project,
     number: BriefId,
     after: Option<ItemId>,
-    worker: Option<Tier>,
+    tier: Option<Tier>,
     planning: Planning<'_>,
     now: Stamp,
     load_roster: &impl Fn() -> Result<Roster, Error>,
@@ -300,8 +300,8 @@ pub(crate) fn park(
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
-    if let Some(tier) = worker {
-        file.brief.set_worker(tier);
+    if let Some(tier) = tier {
+        file.brief.set_tier(tier);
     }
     if after.is_some() {
         file.brief.set_after(after);
@@ -487,9 +487,9 @@ pub(crate) enum RunClaim {
 
 /// `board run`'s claim: [`next`]'s, every refusal and answer of it
 /// included, and in the same write the agent `assign` picks for the tier
-/// the brief asks for ([`Brief::worker`]), as `agent:`, with `run:` when
+/// the brief asks for ([`Brief::tier`]), as `builder:`, with `run:` when
 /// the run id is known before the start. Refused, nothing claimed, when
-/// `assign` finds none (its reason) or the brief's `worker:` is no tier:
+/// `assign` finds none (its reason) or the brief's `tier:` is no tier:
 /// a brief claimed with no agent to run it would wait as `started` with
 /// nobody on it.
 pub(crate) fn claim_run(
@@ -526,7 +526,7 @@ pub(crate) fn restart_run(
     // The agent that ran before moves to the end of `tried:`, so the
     // line stays least recently tried first (brief 129).
     let mut tried = file.brief.tried();
-    if let Some(previous) = file.brief.agent() {
+    if let Some(previous) = file.brief.builder() {
         tried.retain(|name| *name != previous);
         tried.push(previous);
     }
@@ -545,10 +545,10 @@ fn assign_run(
 ) -> Result<Assigned, Error> {
     let tier = file
         .brief
-        .worker()
+        .tier()
         .map_err(|why| Error::Refused(format!("{what}: {why}")))?;
     let assigned = assign(tier, tried, what)?;
-    file.brief.set_agent(&assigned.agent.name);
+    file.brief.set_builder(&assigned.agent.name);
     match assigned.run.as_deref() {
         Some(run) => file.brief.set_run(run),
         // Until the harness sends a new id there is nothing to continue.
@@ -809,7 +809,7 @@ pub(crate) fn report(
     file.brief.set_report(text);
     // Record attribution with the report so review itself needs no board-data write.
     if !reviewers.is_empty() {
-        file.brief.set_reviewer(reviewers);
+        file.brief.set_build_reviewer(reviewers);
     }
     file.transition(Transition::Report, now)
         .map_err(|error| refused(not_moved(&error, Status::Started)))?;
@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(
             text_of(&shop, "briefs/1-a.md"),
             format!(
-                "id: 1\nstatus: queued\nplanner: planner\nplan-reviewer: reader\nqueued: 2026-11-20T16:40:12Z\n\n{SECTIONS}"
+                "id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\nplanner: planner\nplan-reviewer: reader\n\n{SECTIONS}"
             )
         );
         assert_eq!(changed(&shop), ["shop/briefs/1-a.md"]);

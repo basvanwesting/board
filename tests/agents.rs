@@ -72,7 +72,7 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: claude-fast\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: claude-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     fake(&bin, "claude", &CLAUDE_ANSWER);
     fake(&bin, "codex", &ANSWER);
@@ -285,7 +285,7 @@ const NO_RUN: &str =
 fn review_fixture(a: &Machine, builder: &str) {
     a.write(
         "proj/briefs/1-build.md",
-        format!("id: 1\nstatus: started\nagent: {builder}\n\n# Build\n\n## Task\nBuild it.\n"),
+        format!("id: 1\nstatus: started\nbuilder: {builder}\n\n# Build\n\n## Task\nBuild it.\n"),
     );
     fs::write(a.proj().join("pending"), "patch content\n").unwrap();
 }
@@ -538,7 +538,7 @@ codex-fast codex gpt-mini - fast openai work,review,agent
     fake(&bin, "claude", &CLAUDE_ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nworker: fast\nplanner: claude-std\nagent: codex-std\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\ntier: fast\nplanner: claude-std\nbuilder: codex-std\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let cwd = a.proj().join("subdir");
     fs::create_dir(&cwd).unwrap();
@@ -562,7 +562,7 @@ codex-fast codex gpt-mini - fast openai work,review,agent
 
     a.write(
         "proj/briefs/2-build.md",
-        "id: 2\nstatus: reported\nworker: fast\nagent: agy-fast\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 2\nstatus: reported\ntier: fast\nbuilder: agy-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let second = board(&a, &bin, &cwd, &["review", "2"], PROMPT);
     assert_eq!(
@@ -604,7 +604,7 @@ fn review_frames_the_task_amendments_scope_limits_requested_note_and_pending_dif
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\n  task marker  \n\n\
+        "id: 1\nstatus: started\nbuilder: codex-fast\n\n# Build\n\n## Task\n  task marker  \n\n\
          ## Design\nprivate design marker\n\n## Amendments\n  amendment marker  \n\n\
          ## Out of scope\n  scope marker  \n\n## Not doable by the worker\n  limit marker  \n\n\
          ## Worker protocol\nprivate protocol marker\n\n## Report\nprivate report marker\n",
@@ -1120,7 +1120,7 @@ fn review_names_a_same_supplier_fallback_and_fails_if_nobody_answers() {
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let failure = Fake {
         stdout: "",
@@ -1167,12 +1167,12 @@ fn review_refuses_a_brief_without_a_builder_in_the_roster() {
     );
     a.write(
         "proj/briefs/2-build.md",
-        "id: 2\nstatus: started\nagent: gone\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 2\nstatus: started\nbuilder: gone\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let review = |id| board(&a, &bin, &a.proj(), &["review", id], PROMPT);
     assert_eq!(
         review("1").failed(1),
-        "board: review 1: its header has no `agent:`; use `board agent` to choose a reviewer\n"
+        "board: review 1: its header has no `builder:`; use `board agent` to choose a reviewer\n"
     );
     assert_eq!(
         review("2").failed(1),
@@ -1341,7 +1341,7 @@ fn a_roster_that_does_not_parse_is_refused_and_in_lint() {
     fake(&bin, "codex", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let review = || board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     let file = a.data().join("agents.md");
@@ -1392,7 +1392,7 @@ fn malformed_roles_refuse_every_selection_and_are_reported_by_lint() {
     fake(&bin, "codex", &ANSWER);
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: codex-fast\n\n# Build\n\n## Task\nBuild it.\n",
     );
     for (roles, diagnostic) in [
         ("", "6 words where an agent has seven"),
@@ -1449,7 +1449,7 @@ fn review_skips_entries_without_the_review_role_even_as_fallback() {
     );
     a.write(
         "proj/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: builder\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: builder\n\n# Build\n\n## Task\nBuild it.\n",
     );
     let ran = board(&a, &bin, &a.proj(), &["review", "1"], PROMPT);
     assert!(ran.failed(1).contains("no eligible agent"));

@@ -21,7 +21,7 @@ Stacks on `my-plan` for the one runner session per project: starts headless work
 ## Loop
 
 1. **Start a run** when no `board run` of this session is still running.
-   - Start it: `board run` from the project directory, and act on its line (step 4). It claims the next brief that waits on nothing, or says why not (`queue empty…`, a brief already `started` or `blocked`), and records `agent:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB.
+   - Start it: `board run` from the project directory, and act on its line (step 4). It claims the next brief that waits on nothing, or says why not (`queue empty…`, a brief already `started` or `blocked`), and records `builder:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB.
    - Try again after queueing, `board done <id>`, `board after <id> <target>`, `board after <id> --none`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session.
    - If a new session starts with a brief already `started`, start nothing and tell the user (you cannot tell if another process still owns it).
 

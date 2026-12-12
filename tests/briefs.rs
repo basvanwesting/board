@@ -114,7 +114,8 @@ fn a_light_brief_is_marked_in_its_header_and_on_its_line() {
     let file = text(world.remote_file("proj/briefs/1-fix-typo.md"));
     let lines: Vec<&str> = file.split('\n').collect();
     assert_eq!(lines[0..2], ["id: 1", "status: draft"]);
-    assert_eq!(lines[3], "light: true");
+    assert_eq!(lines[2], "light: true");
+    assert!(lines[3].starts_with("base: "), "{file}");
     assert!(lines[4].starts_with("created: "), "{file}");
     assert_eq!(world.remote_log(), ["proj: new brief 1-fix-typo", "start"]);
     new_brief(&a, "plain");
@@ -1125,4 +1126,29 @@ fn eight_refused_pushes_refuse_an_id_or_a_claim() {
             .contains("board: sync: not pushed after 8 attempts"),
         "{ran:?}"
     );
+}
+
+/// Talk t58: a write that changes only the body puts a hand-reordered
+/// header in its one order too.
+#[test]
+fn a_body_only_write_puts_the_header_in_its_order() {
+    let world = World::with_planner();
+    let a = world.a();
+    let path = new_brief(&a, "fix-it");
+    let file = "proj/briefs/1-fix-it.md";
+    assert!(path.ends_with(file), "{path}");
+    let stored = text(a.file(file));
+    let (header, body) = stored.split_once("\n\n").unwrap();
+    let mut lines: Vec<&str> = header.lines().collect();
+    lines.reverse();
+    a.write(file, format!("{}\n\n{body}", lines.join("\n")));
+    a.board_with_input(&["amend", "1", "--replace"], b"# Fix it\n\n## Task\nt\n")
+        .ok();
+    let written = text(world.remote_file(file));
+    let keys: Vec<&str> = written
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_once(':').unwrap().0)
+        .collect();
+    assert_eq!(keys, ["id", "status", "base", "created"], "{written}");
 }

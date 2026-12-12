@@ -58,10 +58,10 @@ pub enum Problem {
     /// An `.md` file below `briefs/`, `chores/`, `backlog/` or `talks/` that is not
     /// named as the board names its files.
     Misnamed,
-    /// An open brief's `worker:` that is no tier, as `Brief::worker` says
+    /// An open brief's `tier:` that is no tier, as `Brief::tier` says
     /// it: `run` refuses the claim while that brief is first in the queue,
     /// so a typo by hand is said at the next write, not at the next run.
-    Worker(String),
+    Tier(String),
     /// The local version of a brief, item, talk or the roster that lost to
     /// the remote's in a merge.
     LocalCopy(FileOf),
@@ -127,9 +127,9 @@ impl fmt::Display for Problem {
                 found.escape_debug()
             ),
             Problem::Wait(why) => write!(f, "after: {why}"),
-            Problem::Worker(why) => write!(
+            Problem::Tier(why) => write!(
                 f,
-                "{why}; a queued brief with this worker value cannot be claimed by `board run`"
+                "{why}; a queued brief with this tier value cannot be claimed by `board run`"
             ),
             Problem::Misnamed => f.write_str(
                 "not named as the board names its files (briefs/[parked/|done/]<number>-<slug>.md, \
@@ -278,9 +278,9 @@ fn briefs(project: &Project, findings: &mut Vec<Finding>) {
             finding(problem);
         }
         if file.place != Place::Done
-            && let Err(why) = file.brief.worker()
+            && let Err(why) = file.brief.tier()
         {
-            finding(Problem::Worker(why));
+            finding(Problem::Tier(why));
         }
         // A brief without an `id:` line is fine: the file name has the
         // number, and an archived brief has no header at all.

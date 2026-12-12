@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -204,6 +205,73 @@ impl Board {
         Ok(true)
     }
 
+    /// Rewrites the briefs of every project of the clone to talk t58's
+    /// header names and order, in one write: the one-off upgrade after the
+    /// install (owner, 2026-12-12, brief 142: "All other macines are not
+    /// active, so you can rename the meta on the board-data in one go").
+    /// Ordinary writes and reads know the new names only. Refused, nothing
+    /// written, while a brief carries an old key beside its new name: which
+    /// of the two holds is a person's call. Runs anywhere, the clone's root
+    /// included, as it is no project's. Rejected: an option of `migrate`,
+    /// which converts one project's list files.
+    pub fn migrate_briefs(env: &Env, notes: &dyn Fn(Note)) -> Result<String, Error> {
+        let root = env.cwd.join(&env.root);
+        let refusal = |projects: &[Project]| {
+            let twice: Vec<String> = projects
+                .iter()
+                .flat_map(Project::renamed_twice)
+                .map(|(path, old, new)| format!("\n  {path}: both `{old}:` and `{new}:`"))
+                .collect();
+            (!twice.is_empty()).then(|| {
+                Error::Refused(format!(
+                    "migrate-briefs: nothing rewritten; keep one of the two lines in each, \
+                     `board sync` to publish that, then run it again:{}",
+                    twice.concat()
+                ))
+            })
+        };
+        // Asked of the clone's files and of the remote's tip first: a write
+        // commits the hand edits and pushes what it built even when its
+        // command refuses. Asked again in the write, of the commit it
+        // applies to; between the two only another machine's push could
+        // bring one, and none writes while this one-off runs.
+        let mut on_disk = Vec::new();
+        let entries = fs::read_dir(&root).map_err(|source| Error::io("read", &root, source))?;
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::io("read", &root, source))?;
+            if entry.path().is_dir()
+                && let Some(name) = entry.file_name().to_str().and_then(ProjectName::parse)
+            {
+                on_disk.push(Project::load(&root, &name)?);
+            }
+        }
+        on_disk.extend(sync::fetched_projects(&root, "migrate-briefs", notes)?);
+        if let Some(refused) = refusal(&on_disk) {
+            return Err(refused);
+        }
+        let apply = |projects: &mut [Project]| {
+            if let Some(refused) = refusal(projects) {
+                return Err(refused);
+            }
+            let rewritten: usize = projects
+                .iter_mut()
+                .map(Project::rewrite_brief_headers)
+                .sum();
+            let said = format!(
+                "rewrote {rewritten} brief{}",
+                if rewritten == 1 { "" } else { "s" }
+            );
+            Ok((said.clone(), said))
+        };
+        let value = sync::write(
+            &root,
+            "migrate-briefs",
+            notes,
+            sync::Run::Clone { apply: &apply },
+        )?;
+        Ok(value.expect("a write that runs a command gives its value"))
+    }
+
     pub fn project(&self) -> &ProjectName {
         &self.project
     }
@@ -354,9 +422,10 @@ impl Board {
         }
         let prepared = (|| {
             let brief = brief?;
-            let name = brief.brief.agent().ok_or_else(|| {
+            let name = brief.brief.builder().ok_or_else(|| {
                 refused(
-                    "its header has no `agent:`; use `board agent` to choose a reviewer".to_owned(),
+                    "its header has no `builder:`; use `board agent` to choose a reviewer"
+                        .to_owned(),
                 )
             })?;
             // A claim can promote the worker above the brief's requested tier.
@@ -732,7 +801,7 @@ impl Board {
         &self,
         id: BriefId,
         after: Option<ItemId>,
-        worker: Option<Tier>,
+        tier: Option<Tier>,
         planning: Planning<'_>,
     ) -> Result<String, Error> {
         let now = now()?;
@@ -745,7 +814,7 @@ impl Board {
                 &mut tx.project,
                 id,
                 after,
-                worker,
+                tier,
                 planning,
                 now,
                 &load_roster,
@@ -913,12 +982,12 @@ impl Board {
         &self,
         id: BriefId,
         text: &Text,
-        reviewer: Option<&[Line]>,
+        build_reviewer: Option<&[Line]>,
         not_built: bool,
     ) -> Result<(), Error> {
         let now = now()?;
         let mut names = self.reviewers(id, Attribution::Build).names()?;
-        names.extend_from_slice(reviewer.unwrap_or_default());
+        names.extend_from_slice(build_reviewer.unwrap_or_default());
         self.local_first("report", &|tx| {
             let reported = ops::report(&mut tx.project, id, text, &names, not_built, now)?;
             Ok(((), reported))

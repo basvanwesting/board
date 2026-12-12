@@ -759,6 +759,36 @@ impl Project {
         !self.changed.is_empty() || self.old_lists.iter().any(|list| list.converted)
     }
 
+    /// Each brief, in every place, that carries an old key of talk t58
+    /// beside its new name, with the two names: what stops
+    /// `migrate-briefs`.
+    pub(crate) fn renamed_twice(&self) -> Vec<(BoardPath, &'static str, &'static str)> {
+        self.briefs
+            .iter()
+            .flat_map(|file| {
+                file.brief
+                    .renamed_twice()
+                    .into_iter()
+                    .map(|(old, new)| (file.path(&self.name), old, new))
+            })
+            .collect()
+    }
+
+    /// Rewrites every brief, in every place, that [`Brief::rewritten`]
+    /// changes (talk t58's names and header order), each as a changed file;
+    /// how many.
+    pub(crate) fn rewrite_brief_headers(&mut self) -> usize {
+        let mut rewritten = 0;
+        for file in &mut self.briefs {
+            if let Some(brief) = file.brief.rewritten() {
+                file.brief = brief;
+                self.changed.insert(file.path(&self.name));
+                rewritten += 1;
+            }
+        }
+        rewritten
+    }
+
     /// A project without files, which is also what a project without a
     /// directory is: its board is empty, not missing.
     pub fn empty(name: ProjectName) -> Project {

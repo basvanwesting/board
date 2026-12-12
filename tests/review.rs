@@ -282,10 +282,10 @@ fn draft_attribution_orders_names_merges_flags_and_stays_out_of_the_build_list()
 
     a.board(&["next"]).ok();
     let path = "proj/briefs/1-build.md";
-    let started = a
-        .board(&["show", "1"])
-        .ok()
-        .replacen("\n\n", "\nagent: builder\nrun: r1\n\n", 1);
+    let started =
+        a.board(&["show", "1"])
+            .ok()
+            .replacen("\n\n", "\nbuilder: builder\nrun: r1\n\n", 1);
     a.write(path, &started);
     a.board(&["sync"]).ok();
     fs::write(a.proj().join("pending"), "build diff\n").unwrap();
@@ -301,7 +301,7 @@ fn draft_attribution_orders_names_merges_flags_and_stays_out_of_the_build_list()
     a.board_with_input(&["report", "1"], b"Built.\n").ok();
     let reported = a.board(&["show", "1"]).ok();
     assert!(reported.contains("\nplan-reviewer: reader, planner\n"));
-    assert!(reported.contains("\nreviewer: build-reader\n"));
+    assert!(reported.contains("\nbuild-reviewer: build-reader\n"));
 }
 
 #[test]
@@ -333,11 +333,11 @@ fn build_attribution_survives_run_changes_and_a_reviewer_without_a_session() {
             format!("builder claude m - fast p work\n{name} {harness} m - fast r review\n"),
         );
     };
-    brief(&a, 1, "agent: builder\nrun: first\n");
+    brief(&a, 1, "builder: builder\nrun: first\n");
     roster("first", "agy");
     assert_eq!(review(&a, &bin, &["1"], "").2, "board: answered by first\n");
 
-    brief(&a, 1, "agent: builder\nrun: restarted\n");
+    brief(&a, 1, "builder: builder\nrun: restarted\n");
     roster("second", "codex");
     executable(
         &bin.join("codex"),
@@ -360,7 +360,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"N
     assert!(
         a.board(&["show", "1"])
             .ok()
-            .contains("\nreviewer: first, second\n")
+            .contains("\nbuild-reviewer: first, second\n")
     );
 }
 
@@ -376,12 +376,12 @@ fn not_built_reports_use_reviews_even_without_a_run_and_can_append_a_fallback() 
         (1, &[][..], Some("rev")),
         (
             2,
-            &["--reviewer", "subagent,rev"][..],
+            &["--build-reviewer", "subagent,rev"][..],
             Some("rev, subagent"),
         ),
         (3, &[][..], None),
     ] {
-        brief(&a, number, "agent: builder\n");
+        brief(&a, number, "builder: builder\n");
         let id = number.to_string();
         if expected.is_some() {
             let (code, _, notes) = review(&a, &bin, &[&id], "");
@@ -403,7 +403,7 @@ fn not_built_reports_use_reviews_even_without_a_run_and_can_append_a_fallback() 
         assert_eq!(
             reported
                 .lines()
-                .find_map(|line| line.strip_prefix("reviewer: ")),
+                .find_map(|line| line.strip_prefix("build-reviewer: ")),
             expected
         );
     }
@@ -537,7 +537,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
         let bin = bin(&world);
         fakes(&bin);
         roster(&a, harness);
-        brief(&a, 1, "agent: builder\nrun: r1\n");
+        brief(&a, 1, "builder: builder\nrun: r1\n");
         fs::write(a.proj().join("pending"), "first\n").unwrap();
 
         assert_eq!(
@@ -656,7 +656,7 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
         let bin = bin(&world);
         fakes(&bin);
         roster(&a, harness);
-        brief(&a, 1, "agent: builder\nrun: r1\n");
+        brief(&a, 1, "builder: builder\nrun: r1\n");
         for (call, how, notes) in [(1, "fresh", ""), (2, "continued", CONTINUED)] {
             assert_eq!(
                 review(
@@ -692,8 +692,8 @@ fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
-    brief(&a, 2, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
+    brief(&a, 2, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     let fresh = || answered("codex", "fresh", "");
     let continued = || answered("codex", "continued", CONTINUED);
@@ -720,7 +720,7 @@ fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
     assert_eq!(thread(6).as_deref(), Some("t-2"));
 
     // A restart: the same worker agent, a new run.
-    brief(&a, 1, "agent: builder\nrun: r2\n");
+    brief(&a, 1, "builder: builder\nrun: r2\n");
     assert_eq!(review(&a, &bin, &["1"], ""), fresh());
     assert_eq!(thread(7), None);
     assert_eq!(review(&a, &bin, &["1"], ""), continued());
@@ -734,7 +734,7 @@ fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
     a.git(&other, ["commit", "-q", "--allow-empty", "-m", "start"]);
     a.write(
         "other/briefs/1-build.md",
-        "id: 1\nstatus: started\nagent: builder\nrun: r2\n\n# Build\n\n## Task\nBuild it.\n",
+        "id: 1\nstatus: started\nbuilder: builder\nrun: r2\n\n# Build\n\n## Task\nBuild it.\n",
     );
     fs::write(other.join("pending"), "first\n").unwrap();
     let ran = board(&a, &bin, &other, &["review", "1"], "");
@@ -756,11 +756,11 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
 
-    brief(&a, 1, "agent: builder\n");
+    brief(&a, 1, "builder: builder\n");
     let roots = format!(
         "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\",\"{}\"]",
         a.data().display(),
@@ -796,7 +796,7 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
     }
     // The calls without a run id left the record of run `r1` alone: it is
     // still that run's when the header names it again.
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     assert_eq!(
         review(&a, &bin, &["1"], ""),
         answered("codex", "continued", CONTINUED)
@@ -977,7 +977,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
     fakes(&bin);
     roster(&a, "codex");
     let draft_path = "proj/briefs/1-plan.md";
-    let draft = "id: 1\nstatus: draft\nworker: deep\n\n# Stored draft\n";
+    let draft = "id: 1\nstatus: draft\ntier: deep\n\n# Stored draft\n";
     a.write(draft_path, draft);
     let records = [
         ("t2", "talks/t2.md", "from: b3", "Source talk"),
@@ -1071,7 +1071,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
     a.write(
         draft_path,
         draft
-            .replace("worker: deep\n", "")
+            .replace("tier: deep\n", "")
             .replace("Stored draft", "Revised draft"),
     );
     assert_eq!(
@@ -1086,7 +1086,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
                     "tier is deep.",
                     "tier is standard unless the planner's note names another tier."
                 )
-                .replace("worker: deep\n", "")
+                .replace("tier: deep\n", "")
                 .replace("Stored draft", "Revised draft")
                 .replace(note, "owner: tier fast")
         )
@@ -1146,7 +1146,7 @@ fn report_review_checks_cited_evidence_with_or_without_a_diff() {
     fakes(&bin);
     roster(&a, "codex");
     let file = "proj/briefs/1-build.md";
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     let body = a.file(file).unwrap();
     let mut body = String::from_utf8(body).unwrap();
     body.push_str("\n## Design\nprivate design\n\n## Amendments\nCheck the log.\n\n## Out of scope\nDeploy.\n\n## Not doable by the worker\nRestart production.\n");
@@ -1209,7 +1209,7 @@ fn a_kept_reviewer_no_longer_eligible_is_replaced_by_a_fresh_selection() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
     a.write(
@@ -1243,7 +1243,7 @@ fn fresh_asks_the_other_reviewers_before_the_one_that_answered() {
         "low codex m low fast r review\nhigh agy m low deep s review\n\
          own claude m - deep b review\nbuilder claude m - fast b work\n",
     );
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     let by = |harness: &str, name: &str, how: &str, notes: &str| {
         (
@@ -1289,7 +1289,7 @@ fn a_kept_reviewer_that_cannot_start_is_passed_over_once() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
 
@@ -1345,7 +1345,7 @@ fn an_unchanged_build_follow_up_sends_the_note_alone() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     let continued = || answered("codex", "continued", CONTINUED);
     let fresh = || answered("codex", "fresh", "");
@@ -1463,7 +1463,7 @@ fn a_follow_up_after_a_call_without_an_answer_sends_everything() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
     fs::write(a.proj().join("pending"), "second\n").unwrap();
@@ -1517,7 +1517,7 @@ fn a_short_follow_up_answers_without_a_spill_and_its_fallback_gets_one() {
         "agents.md",
         "rev claude m low deep r review\nbuilder codex m - fast b work\n",
     );
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "large diff line\n".repeat(50)).unwrap();
     let review = |input: &str| {
         let mut child = a
@@ -1581,7 +1581,7 @@ fn a_session_whose_digest_cannot_be_dropped_is_not_continued() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    brief(&a, 1, "agent: builder\nrun: r1\n");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
     let dir = a.home().join(".local/state/board/reviews/proj");

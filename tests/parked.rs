@@ -92,7 +92,7 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
                 "subagent,subagent",
             ],
         );
-        let attribution = "\nplanner: planner\nplan-reviewer: subagent\nparked: ";
+        let attribution = "\nplanner: planner\nplan-reviewer: subagent\n\n";
         let path = format!("proj/briefs/{number}-b.md");
         assert!(
             text(world.remote_file(&format!("proj/briefs/parked/{number}-b.md")))
@@ -109,15 +109,22 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
     }
 
     a.board(&["next"]).ok();
-    a.board_with_input(&["report", "2", "--reviewer", "subagent"], b"Done.\n")
+    a.board_with_input(&["report", "2", "--build-reviewer", "subagent"], b"Done.\n")
         .ok();
     assert_eq!(
-        header(&text(world.remote_file("proj/briefs/2-b.md")), "reviewer").as_deref(),
+        header(
+            &text(world.remote_file("proj/briefs/2-b.md")),
+            "build-reviewer"
+        )
+        .as_deref(),
         Some("subagent")
     );
     assert_eq!(take(&a), "1-b.md");
     assert_eq!(
-        header(&text(world.remote_file("proj/briefs/1-b.md")), "reviewer"),
+        header(
+            &text(world.remote_file("proj/briefs/1-b.md")),
+            "build-reviewer"
+        ),
         None
     );
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
@@ -277,9 +284,9 @@ fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
         ("queue", "--planner", "a\nb"),
         ("park", "--plan-reviewer", ""),
         ("queue", "--plan-reviewer", "a\rb"),
-        ("report", "--reviewer", "a,,b"),
-        ("report", "--reviewer", "a,   ,b"),
-        ("report", "--reviewer", "a\nb"),
+        ("report", "--build-reviewer", "a,,b"),
+        ("report", "--build-reviewer", "a,   ,b"),
+        ("report", "--build-reviewer", "a\nb"),
     ] {
         assert!(
             a.board(&[verb, "1", flag, value])
@@ -415,12 +422,12 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
     let mut rest = [take(&a), take(&a)];
     rest.sort();
     assert_eq!(rest, ["1-b.md", "3-b.md"]);
-    // --after and --worker were set at `park`: refused, nothing moved.
+    // --after and --tier were set at `park`: refused, nothing moved.
     a.board(&["add", "backlog", "x"]).ok();
     parked(&a, 4, &[]);
     let files = world.remote_blobs("proj");
     for args in [
-        &["queue", "4", "--worker", "deep"][..],
+        &["queue", "4", "--tier", "deep"][..],
         &["queue", "4", "--after", "b1"],
     ] {
         let said = a.board(args).failed(1);
@@ -462,7 +469,7 @@ fn queue_parked_releases_all_in_one_commit() {
     for args in [
         &["queue", "4", "--parked"][..],
         &["queue", "--parked", "--first"],
-        &["queue", "--parked", "--worker", "deep"],
+        &["queue", "--parked", "--tier", "deep"],
         &["queue"],
     ] {
         let said = a.board(args).failed(2);

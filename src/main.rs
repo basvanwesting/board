@@ -68,7 +68,7 @@ enum Command {
         id: Option<BriefId>,
         /// Every parked brief of the project, in one commit; no id and no
         /// other flag
-        #[arg(long, conflicts_with_all = ["id", "after", "first", "worker", "planner", "plan_reviewer"])]
+        #[arg(long, conflicts_with_all = ["id", "after", "first", "tier", "planner", "plan_reviewer"])]
         parked: bool,
         /// What it waits on: `next` skips it until that brief is reported or
         /// filed, or that chore or backlog item is gone
@@ -81,7 +81,7 @@ enum Command {
         /// The tier of agent `board run` starts it on: fast, standard or
         /// deep. Without it fast for a light brief, else standard
         #[arg(long, value_name = "TIER")]
-        worker: Option<Tier>,
+        tier: Option<Tier>,
         #[command(flatten)]
         planning: PlanningArgs,
     },
@@ -95,7 +95,7 @@ enum Command {
         after: Option<ItemId>,
         /// The tier of agent it asks for, as for `queue`
         #[arg(long, value_name = "TIER")]
-        worker: Option<Tier>,
+        tier: Option<Tier>,
         #[command(flatten)]
         planning: PlanningArgs,
     },
@@ -111,7 +111,7 @@ enum Command {
     /// without a report (exit <n>); tried <runs>`, and the file the last
     /// run's output went to. The run ends with this command
     Run {
-        /// Continue the run of this started brief (its `agent:` and `run:`)
+        /// Continue the run of this started brief (its `builder:` and `run:`)
         /// with LINE, in place of a claim; a brief whose run cannot be
         /// continued gets a new run, as with --restart
         #[arg(long = "continue", value_name = "ID")]
@@ -152,7 +152,7 @@ enum Command {
         id: BriefId,
         /// Extra build reviewers, appended to recorded names in comma-separated order
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-        reviewer: Option<Vec<Line>>,
+        build_reviewer: Option<Vec<Line>>,
         /// Refuse if a draft, queued or parked brief waits on this brief
         #[arg(long)]
         not_built: bool,
@@ -297,6 +297,14 @@ enum Command {
     },
     /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
     Migrate,
+    /// Rewrite the briefs of every project of the clone, in every status
+    /// directory, to the header names `builder:`, `build-reviewer:` and
+    /// `tier:` (from `agent:`, `reviewer:` and `worker:`) and the header's
+    /// one order, in one commit;
+    /// once, after installing the board that reads the new names. Refused,
+    /// nothing written, while a brief has both an old name and its new one.
+    /// Needs no project
+    MigrateBriefs,
 }
 
 #[derive(Args)]
@@ -506,16 +514,16 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             id: Some(id),
             after,
             first,
-            worker,
+            tier,
             planning,
             ..
-        }) => Run::Queue(id, after, first, worker, planning),
+        }) => Run::Queue(id, after, first, tier, planning),
         Some(Command::Park {
             id,
             after,
-            worker,
+            tier,
             planning,
-        }) => Run::Park(id, after, worker, planning),
+        }) => Run::Park(id, after, tier, planning),
         Some(Command::Next) => Run::Next,
         Some(Command::Run {
             resume,
@@ -540,12 +548,12 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
         Some(Command::Report {
             id,
-            reviewer,
+            build_reviewer,
             not_built,
         }) => Run::Report(
             id,
             stdin_text(&format!("report {id}"))?,
-            reviewer,
+            build_reviewer,
             not_built,
         ),
         Some(Command::File {
@@ -600,6 +608,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Retitle { id, text, check }) => retitle(id, text, check)?,
         Some(Command::Sync) => Run::Sync,
         Some(Command::Migrate) => Run::Migrate,
+        Some(Command::MigrateBriefs) => Run::MigrateBriefs,
         Some(Command::Agents) => Run::Agents,
         Some(Command::Agent {
             name,
@@ -683,6 +692,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         _ => {}
     }
+    if matches!(command, Run::MigrateBriefs) {
+        return line(Board::migrate_briefs(&env, &*notes)?);
+    }
     // The one command the board-data clone itself takes (`Board::sync_in_clone`).
     if matches!(command, Run::Sync) && Board::sync_in_clone(&env, &*notes)? {
         return line("synced".to_owned());
@@ -736,21 +748,21 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             path_line(&board.new_brief(&slug, light, body.as_ref())?),
             Exit::Ok,
         )),
-        Run::Queue(id, after, first, worker, planning) => line(board.queue(
+        Run::Queue(id, after, first, tier, planning) => line(board.queue(
             id,
             Queueing {
                 after,
                 first,
-                worker,
+                tier,
                 planning:
                     planning.with_default(Env::planner_name(default_planner.as_deref())?.as_ref()),
             },
         )?),
         Run::QueueParked => line(board.queue_parked()?),
-        Run::Park(id, after, worker, planning) => line(board.park(
+        Run::Park(id, after, tier, planning) => line(board.park(
             id,
             after,
-            worker,
+            tier,
             planning.with_default(Env::planner_name(default_planner.as_deref())?.as_ref()),
         )?),
         Run::Worker(asked) => {
@@ -773,8 +785,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Run::Amend(id, text) => line(board.amend(id, &text)?),
         Run::ReplaceBrief(id, text) => line(board.replace_brief(id, &text)?),
         Run::AmendItem(id, body, replace) => line(board.amend_item(id, &body, replace)?),
-        Run::Report(id, text, reviewer, not_built) => {
-            board.report(id, &text, reviewer.as_deref(), not_built)?;
+        Run::Report(id, text, build_reviewer, not_built) => {
+            board.report(id, &text, build_reviewer.as_deref(), not_built)?;
             line(format!("reported {id}"))
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
@@ -795,7 +807,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             line("synced".to_owned())
         }
         Run::Migrate => line(board.migrate()?),
-        Run::Agents | Run::Agent(..) => unreachable!("run above, before the board is opened"),
+        Run::Agents | Run::Agent(..) | Run::MigrateBriefs => {
+            unreachable!("run above, before the board is opened")
+        }
         Run::Lint => {
             let findings = board.lint()?;
             if findings.is_empty() {
@@ -881,6 +895,9 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Next) => needs_remote("next"),
         Some(Command::Run { resume: None, .. }) => needs_remote("run"),
         Some(Command::Run { .. }) => hands_off("run --continue"),
+        Some(Command::MigrateBriefs) => Err(Error::Usage(
+            "migrate-briefs --local: it needs the remote; run it without --local".to_owned(),
+        )),
         Some(Command::Sync) => Err(Error::Usage(
             "sync --local: sync is the command that publishes what --local left on the clone; \
              run it without --local"
@@ -962,6 +979,7 @@ enum Run {
     RetitleTalk(TalkId, Line),
     Sync,
     Migrate,
+    MigrateBriefs,
     Agents,
     Agent(Pick, String),
     Review {
@@ -1219,7 +1237,7 @@ mod local {
     fn a_brief_s_commands_refuse_the_flag() {
         for (line, what) in [
             ("queue 128 --local", "queue"),
-            ("queue 128 --worker deep --after c9 --local", "queue"),
+            ("queue 128 --tier deep --after c9 --local", "queue"),
             ("queue 128 --first --local", "queue"),
             ("queue --parked --local", "queue"),
             ("park 128 --local", "park"),
@@ -1551,16 +1569,16 @@ mod docs {
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --worker fast`",
+                "`board queue <id> --tier fast`",
                 "`board queue <id> --workr fast`",
                 "board queue <id> --workr fast",
             ),
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --worker fast`",
-                "`board queue <id>` (`--worker fast`)",
-                "--worker fast",
+                "`board queue <id> --tier fast`",
+                "`board queue <id>` (`--tier fast`)",
+                "--tier fast",
             ),
             (
                 "my-plan",
@@ -1853,7 +1871,7 @@ mod docs {
                     );
                     assert!(names(&prompt, "board report 128"), "{prompt}");
                     assert!(
-                        names(&prompt, "board report 128 --reviewer subagent"),
+                        names(&prompt, "board report 128 --build-reviewer subagent"),
                         "{prompt}"
                     );
                     assert_eq!(
@@ -1861,7 +1879,7 @@ mod docs {
                         kind != BriefKind::Full,
                         "{prompt}"
                     );
-                    assert!(!prompt.contains("--reviewer <name>"), "{prompt}");
+                    assert!(!prompt.contains("--build-reviewer <name>"), "{prompt}");
                     assert!(!prompt.contains("board ls briefs"), "{prompt}");
                     for command in HARNESS_COMMANDS {
                         assert!(!prompt.contains(command), "{prompt}");

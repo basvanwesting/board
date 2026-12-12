@@ -221,7 +221,7 @@ fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
         "queue",
         "3",
         "--first",
-        "--worker",
+        "--tier",
         "fast",
         "--after",
         "c1",
@@ -231,13 +231,13 @@ fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
     .ok();
     let three = brief_file(&world, 3);
     assert!(
-        three.contains("\nworker: fast\nafter: c1\nfirst: 2\n"),
+        three.contains("\nafter: c1\nfirst: 2\ntier: fast\n"),
         "{three}"
     );
     assert!(three.contains("\nstatus: queued\n"), "{three}");
     let before = world.remote_blobs("proj");
     for args in [
-        &["queue", "1", "--first", "--worker", "fast"][..],
+        &["queue", "1", "--first", "--tier", "fast"][..],
         &["queue", "1", "--first", "--after", "c1"],
     ] {
         let said = a.board(args).failed(1);
@@ -551,7 +551,13 @@ fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
     let before = world.remote_blobs("proj");
     let said = a
         .board_with_input(
-            &["report", "1", "--not-built", "--reviewer", "claude-std"],
+            &[
+                "report",
+                "1",
+                "--not-built",
+                "--build-reviewer",
+                "claude-std",
+            ],
             b"Not built.\n",
         )
         .failed(1);
@@ -593,18 +599,24 @@ fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
         "{reported}"
     );
 
-    // `--not-built` with `--reviewer` records the reviewer when no brief waits.
+    // `--not-built` with `--build-reviewer` records the reviewer when no brief waits.
     assert_eq!(next(&a), "3-b.md");
     assert_eq!(
         a.board_with_input(
-            &["report", "3", "--not-built", "--reviewer", "claude-std"],
+            &[
+                "report",
+                "3",
+                "--not-built",
+                "--build-reviewer",
+                "claude-std"
+            ],
             b"Not built after one commit.\n",
         )
         .ok(),
         "reported 3\n"
     );
     let three = brief_file(&world, 3);
-    assert!(three.contains("\nreviewer: claude-std\n"), "{three}");
+    assert!(three.contains("\nbuild-reviewer: claude-std\n"), "{three}");
     assert!(three.contains("\nstatus: reported\n"), "{three}");
     assert!(!three.contains("not-built"), "{three}");
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");

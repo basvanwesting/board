@@ -22,12 +22,50 @@ use crate::id::{BriefId, ItemId};
 use crate::list::Line;
 use crate::roster::Tier;
 
-/// The header keys of a brief's run: the tier it asks for, and the agent,
-/// the agents tried before it and the harness's run id `board run` writes.
-pub(crate) const WORKER: &str = "worker";
-const AGENT: &str = "agent";
+/// The header keys of a brief's run: the tier it asks for, and the
+/// builder, the agents tried before it and the harness's run id `board run`
+/// writes.
+pub(crate) const TIER: &str = "tier";
+const BUILDER: &str = "builder";
 const TRIED: &str = "tried";
 const RUN: &str = "run";
+
+/// The one order of a brief's header (owner, 2026-12-12, talk t58), kept by
+/// every write of the brief: marks, then stamps in lifecycle order, then
+/// people, then the run id. A key it does not know (a hand's addition)
+/// follows, in the order found. One table, so a new key is placed by
+/// putting it here, not by a list of the keys it goes after at each writer.
+const ORDER: [&str; 20] = [
+    "id",
+    "status",
+    "light",
+    "base",
+    crate::after::KEY,
+    crate::project::FIRST,
+    TIER,
+    "created",
+    "parked",
+    "queued",
+    "started",
+    "blocked",
+    "reported",
+    "filed",
+    PLANNER,
+    PLAN_REVIEWER,
+    BUILDER,
+    TRIED,
+    BUILD_REVIEWER,
+    RUN,
+];
+
+/// The keys talks t58 and t59 renamed, old name first: read nowhere but by
+/// [`Brief::rewritten`], the one-off rewrite of the stored briefs
+/// (`migrate-briefs`), so no reader keeps the old names.
+const RENAMED: [(&str, &str); 3] = [
+    ("agent", BUILDER),
+    ("reviewer", BUILD_REVIEWER),
+    ("worker", TIER),
+];
 
 /// The sections a brief needs text in before it is queued or parked: what
 /// the worker works from. Each with what `new brief --light` writes under
@@ -139,7 +177,7 @@ impl BriefBody {
 }
 const PLANNER: &str = "planner";
 const PLAN_REVIEWER: &str = "plan-reviewer";
-const REVIEWER: &str = "reviewer";
+const BUILD_REVIEWER: &str = "build-reviewer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
@@ -446,10 +484,10 @@ pub enum BriefKind {
 }
 
 impl Brief {
-    /// A new brief's file: `id`, `status: draft`, `base`, `light: true` for
-    /// a light brief, `created` and one blank line, then the planner's
-    /// `body`, or without one the scaffold for the planner to fill
-    /// ([`BriefBody::scaffold`]).
+    /// A new brief's file, in [`ORDER`]: `id`, `status: draft`, `light:
+    /// true` for a light brief, `base`, `created` and one blank line, then
+    /// the planner's `body`, or without one the scaffold for the planner to
+    /// fill ([`BriefBody::scaffold`]).
     pub fn new(
         id: BriefId,
         base: &str,
@@ -459,7 +497,7 @@ impl Brief {
     ) -> Brief {
         let mark = if light { "light: true\n" } else { "" };
         let mut brief = Brief::parse(
-            format!("id: {id}\nstatus: draft\nbase: {base}\n{mark}created: {created}\n").as_bytes(),
+            format!("id: {id}\nstatus: draft\n{mark}base: {base}\ncreated: {created}\n").as_bytes(),
         );
         match body {
             Some(body) => brief.set_body(body),
@@ -476,6 +514,7 @@ impl Brief {
         bytes.extend_from_slice(body.0.as_bytes());
         bytes.extend_from_slice(terminator);
         self.doc.body = bytes;
+        self.doc.header.order(&ORDER);
     }
 
     /// Whether the planner made it a light brief (`light: true`, written by
@@ -499,35 +538,31 @@ impl Brief {
         }
     }
 
-    /// The tier of agent the brief asks for (`worker:`, written by `queue`
-    /// and `park` with `--worker`); without the key `fast` for a light
+    /// The tier of agent the brief asks for (`tier:`, written by `queue`
+    /// and `park` with `--tier`); without the key `fast` for a light
     /// brief and `standard` for any other (owner, 2026-12-07, talk t17:
     /// "the goal for light was fast as that is achievable for simple
     /// changes"). A value that is no tier is an error, not the default: a
     /// typo would hand a deep brief to a fast model without a word.
-    pub fn worker(&self) -> Result<Tier, String> {
-        match self.get(WORKER) {
+    pub fn tier(&self) -> Result<Tier, String> {
+        match self.get(TIER) {
             None if self.light() => Ok(Tier::Fast),
             None => Ok(Tier::Standard),
             Some(value) => String::from_utf8_lossy(value)
                 .parse()
-                .map_err(|why| format!("worker: {why}")),
+                .map_err(|why| format!("tier: {why}")),
         }
     }
 
-    /// Writes `worker: <tier>`, after `light` where the header has it,
-    /// else after `base`: beside the other mark of what the brief asks of
-    /// its run.
-    pub(crate) fn set_worker(&mut self, tier: Tier) {
-        self.doc
-            .header
-            .set_after(WORKER, tier.word(), &["id", "status", "base", "light"]);
+    /// Writes `tier: <tier>`.
+    pub(crate) fn set_tier(&mut self, tier: Tier) {
+        self.set(TIER, tier.word());
     }
 
-    /// The agent of the roster that runs it (`agent:`), written by `board
-    /// run` at claim or restart.
-    pub fn agent(&self) -> Option<String> {
-        self.text(AGENT)
+    /// The agent of the roster that builds it (`builder:`), written by
+    /// `board run` at claim or restart.
+    pub fn builder(&self) -> Option<String> {
+        self.text(BUILDER)
     }
 
     /// The harness's id of its run (`run:`), by which `board run
@@ -536,8 +571,8 @@ impl Brief {
         self.text(RUN)
     }
 
-    pub(crate) fn set_agent(&mut self, name: &str) {
-        self.set(AGENT, name);
+    pub(crate) fn set_builder(&mut self, name: &str) {
+        self.set(BUILDER, name);
     }
 
     /// The agents earlier runs of it ran on (`tried:`), least recently
@@ -555,11 +590,8 @@ impl Brief {
             .unwrap_or_default()
     }
 
-    /// Writes `tried:` right after `agent:`, which it goes with.
     pub(crate) fn set_tried(&mut self, names: &[String]) {
-        self.doc
-            .header
-            .set_after(TRIED, &names.join(", "), &[AGENT]);
+        self.set(TRIED, &names.join(", "));
     }
 
     pub(crate) fn set_run(&mut self, id: &str) {
@@ -568,6 +600,7 @@ impl Brief {
 
     pub(crate) fn clear_run(&mut self) {
         self.doc.header.remove(RUN);
+        self.doc.header.order(&ORDER);
     }
 
     pub(crate) fn planner(&self) -> Option<String> {
@@ -584,8 +617,8 @@ impl Brief {
         self.set_reviewers(PLAN_REVIEWER, names);
     }
 
-    pub(crate) fn set_reviewer(&mut self, names: &[Line]) {
-        self.set_reviewers(REVIEWER, names);
+    pub(crate) fn set_build_reviewer(&mut self, names: &[Line]) {
+        self.set_reviewers(BUILD_REVIEWER, names);
     }
 
     fn set_reviewers(&mut self, key: &str, names: &[Line]) {
@@ -629,32 +662,57 @@ impl Brief {
         self.doc.header.get(key)
     }
 
-    /// Rewrites the key's line in place, or adds the key at the end of the
-    /// header. Private: `status` has one writer, [`Brief::transition`].
+    /// Rewrites the key's line, or adds it, and puts the header in the
+    /// order of [`ORDER`]. Every writer of the brief (this, the removals,
+    /// the body's, the transition) ends with that order, so each write of
+    /// the brief keeps it, one changing only the body included. Private: `status` has one
+    /// writer, [`Brief::transition`].
     fn set(&mut self, key: &str, value: &str) {
         self.doc.header.set(key, value);
+        self.doc.header.order(&ORDER);
     }
 
-    /// What the brief waits on (`after:`), after the identity and worker keys.
-    /// `None` removes the line.
+    /// What the brief waits on (`after:`). `None` removes the line.
     pub(crate) fn set_after(&mut self, target: Option<ItemId>) {
         match target {
-            Some(target) => self.doc.header.set_after(
-                crate::after::KEY,
-                &target.to_string(),
-                &["id", "status", "base", "light", WORKER],
-            ),
-            None => self.doc.header.remove(crate::after::KEY),
+            Some(target) => self.set(crate::after::KEY, &target.to_string()),
+            None => {
+                self.doc.header.remove(crate::after::KEY);
+                self.doc.header.order(&ORDER);
+            }
         }
     }
 
-    /// Puts the brief first in the queue: `first: <n>`, after `after:` when present.
+    /// Puts the brief first in the queue: `first: <n>`.
     pub(crate) fn set_first(&mut self, counter: u64) {
-        self.doc.header.set_after(
-            crate::project::FIRST,
-            &counter.to_string(),
-            &["id", "status", "base", "light", WORKER, crate::after::KEY],
-        );
+        self.set(crate::project::FIRST, &counter.to_string());
+    }
+
+    /// The brief with talk t58's names and order ([`RENAMED`], [`ORDER`]),
+    /// when that changes it: the one-off rewrite of a stored brief, and the
+    /// only reader of the old names. `None` for a brief already in the new
+    /// form, and for one carrying an old key beside its new name, which
+    /// `migrate-briefs` refuses ([`Brief::renamed_twice`]). No value
+    /// changes, nor the body.
+    pub(crate) fn rewritten(&self) -> Option<Brief> {
+        if !self.renamed_twice().is_empty() {
+            return None;
+        }
+        let mut brief = self.clone();
+        for (old, new) in RENAMED {
+            brief.doc.header.rename(old, new);
+        }
+        brief.doc.header.order(&ORDER);
+        (brief != *self).then_some(brief)
+    }
+
+    /// The renamed keys whose old and new name the header both has, as
+    /// `(old, new)`.
+    pub(crate) fn renamed_twice(&self) -> Vec<(&'static str, &'static str)> {
+        RENAMED
+            .into_iter()
+            .filter(|(old, new)| self.get(old).is_some() && self.get(new).is_some())
+            .collect()
     }
 
     /// The `## ` sections of the body, in file order ([`Doc::sections`]).
@@ -668,11 +726,13 @@ impl Brief {
     /// they are.
     pub(crate) fn append_entry(&mut self, name: &str, now: Stamp, text: &EntryText) {
         self.doc.append_entry(name, now, None, text);
+        self.doc.header.order(&ORDER);
     }
 
     /// Makes the text the whole of `## Report` ([`Doc::set_report`]).
     pub(crate) fn set_report(&mut self, text: &Text) {
         self.doc.set_report(text);
+        self.doc.header.order(&ORDER);
     }
 
     /// The first section with this name. A name written twice by hand reads
@@ -716,10 +776,13 @@ impl Brief {
         let to = transition
             .apply(from)
             .ok_or(TransitionError::NotFrom(from))?;
-        self.set("status", to.as_str());
+        // Both lines before the order: a new stamp line takes the
+        // terminator of the first line as the file has it.
+        self.doc.header.set("status", to.as_str());
         if transition.stamps() {
-            self.set(to.as_str(), &now.to_string());
+            self.doc.header.set(to.as_str(), &now.to_string());
         }
+        self.doc.header.order(&ORDER);
         Ok(to)
     }
 }
@@ -1033,8 +1096,8 @@ mod tests {
             );
         }
         // A key alone on its line is a header line with an empty value.
-        let empty_value = Brief::parse(b"worker:\r\nstatus:\r\n\r\n");
-        assert_eq!(empty_value.get("worker"), Some(&b""[..]));
+        let empty_value = Brief::parse(b"tier:\r\nstatus:\r\n\r\n");
+        assert_eq!(empty_value.get("tier"), Some(&b""[..]));
         assert_eq!(utf8(empty_value.body()), "\r\n");
     }
 
@@ -1158,12 +1221,13 @@ mod tests {
             "status: queued\nqueued: 2026-11-20T16:40:12Z\n"
         );
 
-        // A line rewritten in place keeps its own terminator.
+        // A line rewritten in place keeps its own terminator; the last
+        // line, moved up by the order, gets one.
         let mut mixed = Brief::parse(b"id: 1\nqueued: old\r\nstatus: draft");
         mixed.transition(Transition::Queue, now).unwrap();
         assert_eq!(
             utf8(&mixed.to_bytes()),
-            "id: 1\nqueued: 2026-11-20T16:40:12Z\r\nstatus: queued"
+            "id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\r\n"
         );
     }
 
@@ -1195,7 +1259,7 @@ mod tests {
         let brief = Brief::new(BriefId::new(129), "86743aa8", created, true, None);
         assert_eq!(
             utf8(&brief.to_bytes()),
-            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+            "id: 129\nstatus: draft\nlight: true\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n\
              # \n\n## Task\n\n## Design\nLight brief: no planner design or fresh read. Impact \
              analysis and remaining choices are the worker's.\n\nPlanner's notes (unreviewed \
              hints, not premises; where one disagrees with Task, Task wins):\n\n\
@@ -1220,7 +1284,7 @@ mod tests {
         let mut brief = Brief::new(BriefId::new(7), "86743aa8", created, true, Some(&body));
         assert_eq!(
             utf8(&brief.to_bytes()),
-            "id: 7\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+            "id: 7\nstatus: draft\nlight: true\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n\
              # Fix\n\n## Task\nt\n"
         );
         assert!(brief.light());
@@ -1228,7 +1292,7 @@ mod tests {
         brief.set_body(&other);
         assert_eq!(
             utf8(&brief.to_bytes()),
-            "id: 7\nstatus: draft\nbase: 86743aa8\nlight: true\ncreated: 2026-11-20T16:31:07Z\n\n\
+            "id: 7\nstatus: draft\nlight: true\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n\
              # Other\n"
         );
     }
@@ -1269,7 +1333,7 @@ mod tests {
         let mut brief = Brief::new(BriefId::new(129), "86743aa8", created, true, None);
         assert_eq!(
             header_of(&brief),
-            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\n\
+            "id: 129\nstatus: draft\nlight: true\nbase: 86743aa8\n\
              created: 2026-11-20T16:31:07Z\n"
         );
         assert!(brief.light());
@@ -1278,7 +1342,7 @@ mod tests {
         brief.set_first(1);
         assert_eq!(
             header_of(&brief),
-            "id: 129\nstatus: draft\nbase: 86743aa8\nlight: true\nafter: c9\nfirst: 1\n\
+            "id: 129\nstatus: draft\nlight: true\nbase: 86743aa8\nafter: c9\nfirst: 1\n\
              created: 2026-11-20T16:31:07Z\n"
         );
         assert!(brief.light());
@@ -1293,33 +1357,34 @@ mod tests {
         let created = stamp("2026-11-20T16:31:07Z");
         let plain = Brief::new(BriefId::new(1), "86743aa8", created, false, None);
         let mut light = Brief::new(BriefId::new(2), "86743aa8", created, true, None);
-        assert_eq!(plain.worker(), Ok(Tier::Standard));
-        assert_eq!(light.worker(), Ok(Tier::Fast));
-        light.set_worker(Tier::Deep);
+        assert_eq!(plain.tier(), Ok(Tier::Standard));
+        assert_eq!(light.tier(), Ok(Tier::Fast));
+        light.set_tier(Tier::Deep);
         light.set_after(Some("c9".parse().unwrap()));
-        assert_eq!(light.worker(), Ok(Tier::Deep));
+        assert_eq!(light.tier(), Ok(Tier::Deep));
         assert_eq!(
             header_of(&light),
-            "id: 2\nstatus: draft\nbase: 86743aa8\nlight: true\nworker: deep\nafter: c9\n\
+            "id: 2\nstatus: draft\nlight: true\nbase: 86743aa8\nafter: c9\ntier: deep\n\
              created: 2026-11-20T16:31:07Z\n"
         );
-        // Without the light mark it follows `base`.
+        // Without the light mark too it follows `base`.
         let mut plain = plain;
-        plain.set_worker(Tier::Fast);
+        plain.set_tier(Tier::Fast);
         assert!(
             utf8(&plain.to_bytes())
-                .starts_with("id: 1\nstatus: draft\nbase: 86743aa8\nworker: fast\n")
+                .starts_with("id: 1\nstatus: draft\nbase: 86743aa8\ntier: fast\n")
         );
         assert_eq!(
-            Brief::parse(b"id: 3\nworker: quick\n").worker(),
-            Err("worker: `quick` is no tier: fast, standard or deep".to_owned())
+            Brief::parse(b"id: 3\ntier: quick\n").tier(),
+            Err("tier: `quick` is no tier: fast, standard or deep".to_owned())
         );
-        // `agent:` and `run:` go at the end of the header; an empty value is none.
-        plain.set_agent("codex-std");
+        // `builder:` and `run:` go at the end of the header, `run:` last
+        // whichever is written first; an empty value is none.
         plain.set_run("t-1");
-        assert_eq!(plain.agent().as_deref(), Some("codex-std"));
+        plain.set_builder("codex-std");
+        assert_eq!(plain.builder().as_deref(), Some("codex-std"));
         assert_eq!(plain.run().as_deref(), Some("t-1"));
-        assert!(header_of(&plain).ends_with("agent: codex-std\nrun: t-1\n"));
+        assert!(header_of(&plain).ends_with("builder: codex-std\nrun: t-1\n"));
         assert_eq!(Brief::parse(b"id: 3\nrun:\n").run(), None);
     }
 
@@ -1585,11 +1650,11 @@ mod tests {
     /// A header line as hand edits leave it: the tool's keys in any order,
     /// repeated or missing, unknown keys, loose spacing.
     fn header_line() -> impl Strategy<Value = String> {
-        const KEYS: [&str; 13] = [
+        const KEYS: [&str; 15] = [
             "id",
             "base",
             "created",
-            "worker",
+            "tier",
             "queued",
             "started",
             "blocked",
@@ -1597,7 +1662,9 @@ mod tests {
             "filed",
             "planner",
             "plan-reviewer",
-            "reviewer",
+            "builder",
+            "build-reviewer",
+            "run",
             "note",
         ];
         let status = prop_oneof![
@@ -1705,7 +1772,8 @@ mod tests {
     }
 
     /// A transition changes the `status:` line and one stamp line (none for
-    /// a resume), nothing else; one that is not allowed changes nothing.
+    /// a resume) and puts the header in [`ORDER`], nothing else; one that is
+    /// not allowed changes nothing.
     fn check_transition(
         bytes: &[u8],
         (allowed, pick): (bool, prop::sample::Index),
@@ -1739,7 +1807,7 @@ mod tests {
         prop_assert_eq!(brief.status(), Ok(to));
 
         let old = raw_lines(bytes);
-        let mut new = raw_lines(&brief.to_bytes());
+        let new = raw_lines(&brief.to_bytes());
         let (header_len, status_at) = header_position(&old, "status");
         let status_at = status_at.unwrap();
         let status_line = format!("status: {to}").into_bytes();
@@ -1748,29 +1816,44 @@ mod tests {
         // What the old lines are expected to become.
         let mut expected = old.clone();
         expected[status_at] = [&status_line[..], terminator_of(&old[status_at])].concat();
+        let terminator = match old.first() {
+            Some(first) if first.ends_with(b"\r\n") => &b"\r\n"[..],
+            _ => b"\n",
+        };
+        // A header line that ended the file without a terminator gets one
+        // when a line goes after it or it moves up.
+        let terminate_last = |lines: &mut Vec<Vec<u8>>| {
+            let last = lines.last_mut().unwrap();
+            if header_len == old.len() && terminator_of(last).is_empty() {
+                last.extend_from_slice(terminator);
+            }
+        };
+        let mut header: Vec<Vec<u8>> = expected.drain(..header_len).collect();
         if transition != Transition::Resume {
             prop_assert_eq!(brief.get(to.as_str()).map(utf8), Some(&now.to_string()[..]));
             match header_position(&old, to.as_str()).1 {
-                Some(at) => expected[at] = [&stamp_line[..], terminator_of(&old[at])].concat(),
+                Some(at) => header[at] = [&stamp_line[..], terminator_of(&old[at])].concat(),
                 None => {
-                    // A new line at the end of the header. Taken out again,
-                    // the rest is the old lines, give or take the terminator
-                    // of a header line that ended the file without one.
-                    let added = new.remove(header_len);
-                    prop_assert_eq!(content_of(&added), &stamp_line[..]);
-                    let terminator = match old.first() {
-                        Some(first) if first.ends_with(b"\r\n") => &b"\r\n"[..],
-                        _ => b"\n",
-                    };
-                    prop_assert_eq!(terminator_of(&added), terminator);
-                    let last = expected.last_mut().unwrap();
-                    if header_len == old.len() && terminator_of(last).is_empty() {
-                        last.extend_from_slice(terminator);
-                    }
+                    // A new line at the end of the header.
+                    terminate_last(&mut header);
+                    header.push([&stamp_line[..], terminator].concat());
                 }
             }
         }
-        prop_assert_eq!(new, expected);
+        // Then the order: by the table, a key it lacks after, stable.
+        let rank = |line: &Vec<u8>| {
+            let key = utf8(content_of(line)).split_once(':').map(|(key, _)| key);
+            ORDER
+                .iter()
+                .position(|known| Some(*known) == key)
+                .unwrap_or(ORDER.len())
+        };
+        if !header.is_sorted_by_key(rank) {
+            terminate_last(&mut header);
+            header.sort_by_key(rank);
+        }
+        header.extend(expected);
+        prop_assert_eq!(new, header);
         Ok(())
     }
 
