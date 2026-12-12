@@ -24,7 +24,7 @@ The independent draft read found build-changing errors in each of three trials o
 
 ## Principles
 
-Approved by the owner on 2026-12-11 (talk t52). Board coordinates agents, and agents have judgment. This is not an ordinary code project, and the reflex to close every gap with a mechanism, as one would in code, is wrong here. Board leans on that judgment and on the review afterwards; a harness setup is there to enable a role, stopping just short of a danger flag (owner, 2026-12-11: "The harness should be enabling, just short of danger/dangerous"). A safeguard is built only where judgment and review cannot catch the mistake in time. The twelve principles below follow from this stance.
+Approved by the owner on 2026-12-11 (talk t52). The stance the twelve principles below follow from is in `AGENTS.md` (moved there: owner, 2026-12-12, talk t56).
 
 1. Trust inside, review afterwards. An agent works freely; another agent, of another supplier where one answers, reviews the result before the commit. The commit is the unit of trust. Reason: heavy upfront barriers slow builds and still miss design and logic errors, while an independent pre-commit review catches them without blocking normal work, and another supplier avoids shared blind spots.
 
