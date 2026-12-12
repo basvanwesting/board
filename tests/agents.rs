@@ -322,6 +322,9 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
             code: 0,
         },
     );
+    let read_prompt = format!(
+        "This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.\n\n{PROMPT}"
+    );
     let cases: [(&str, &str, Vec<String>, String); 3] = [
         (
             "claude-fast",
@@ -334,35 +337,19 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
                 "low",
                 "--restricted",
                 "--tools",
-                "Read,Grep,Glob,Bash",
+                "Read,Grep,Glob,Bash,Agent",
                 "--strict-mcp-config",
                 "--permission-mode",
-                "dontAsk",
-                "--allowedTools",
+                "auto",
+                "--add-dir",
+                "/",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
             ]
-            .into_iter()
             .map(str::to_owned)
-            .chain(
-                [
-                    "Bash(git diff:*)",
-                    "Bash(git log:*)",
-                    "Bash(git show:*)",
-                    "Bash(git status:*)",
-                    "Bash(board show:*)",
-                    "Bash(board ls:*)",
-                    "Bash(board agents:*)",
-                    "--disallowedTools",
-                    "Bash(*--output*)",
-                    "--add-dir",
-                    "/",
-                    "--no-session-persistence",
-                    "--output-format",
-                    "json",
-                ]
-                .map(str::to_owned),
-            )
-            .collect(),
-            PROMPT.to_owned(),
+            .to_vec(),
+            read_prompt.clone(),
         ),
         (
             "codex-fast",
@@ -381,7 +368,7 @@ fn each_harness_gets_its_read_only_call_and_the_prompt_whole() {
             ]
             .map(str::to_owned)
             .to_vec(),
-            PROMPT.to_owned(),
+            read_prompt,
         ),
         (
             "agy-fast",

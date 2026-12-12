@@ -198,6 +198,7 @@ fn answered(by: &str, how: &str, notes: &str) -> (i32, String, String) {
 
 const CONTINUED: &str = "board: note: rev continued its review session\n";
 const NO_SUPPLIER: &str = "board: note: review 1 --brief: no supplier is placed last\n";
+const READ_PREFIX: &str = "This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.\n\n";
 
 fn brief(a: &Machine, id: u32, header: &str) {
     a.write(
@@ -428,10 +429,6 @@ fn expected(
                     "low",
                     "--permission-mode",
                     "auto",
-                    "--tools",
-                    "Read,Grep,Glob,Bash",
-                    "--add-dir",
-                    "/",
                     flag,
                     session,
                     "--output-format",
@@ -672,7 +669,7 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
             );
             let args = args(&bin, harness, call);
             let permission = match harness {
-                "claude" => ["--permission-mode", "dontAsk"],
+                "claude" => ["--permission-mode", "auto"],
                 "codex" => ["-s", "read-only"],
                 _ => [
                     "--settings",
@@ -680,10 +677,7 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
                 ],
             };
             assert!(args.windows(2).any(|p| p == permission), "{args:?}");
-            assert_eq!(
-                prompt(&bin, harness, call).starts_with("This is a read-only one-off"),
-                harness == "agy"
-            );
+            assert!(prompt(&bin, harness, call).starts_with(READ_PREFIX));
         }
     }
 }
@@ -854,7 +848,9 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
     );
     let second = prompt(&bin, "codex", 2);
     assert!(
-        second.starts_with("This continues your earlier review in this session."),
+        second.strip_prefix(READ_PREFIX).is_some_and(
+            |text| text.starts_with("This continues your earlier review in this session.")
+        ),
         "{second}"
     );
     // The draft is unchanged since that turn: the note alone (brief 133).
@@ -1031,7 +1027,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
         answered("codex", "fresh", NO_SUPPLIER)
     );
     let packet = prompt(&bin, "codex", 1);
-    assert_eq!(packet, preview);
+    assert_eq!(packet.strip_prefix(READ_PREFIX), Some(preview.as_str()));
     let mut remaining = packet.as_str();
     let mut after = |part: &str| {
         remaining = remaining
@@ -1085,7 +1081,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
     let revised = prompt(&bin, "codex", 2);
     assert!(
         revised.ends_with(
-            &packet
+            &preview
                 .replace(
                     "tier is deep.",
                     "tier is standard unless the planner's note names another tier."

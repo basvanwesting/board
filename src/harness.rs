@@ -147,21 +147,6 @@ impl Harness {
         let mut args = Vec::new();
         let mut arg = |word: &str| args.push(OsString::from(word));
         match self {
-            // For a reader, brief 65's trial showed an edit tool and a shell write
-            // both refused, the file unchanged.
-            // - `--tools`: the edit tools are not there at all, so no
-            //   permission rule can let one through.
-            // - `--restricted`: the user's, project's and local settings are
-            //   not read, so an allow rule of theirs (this checkout allows
-            //   `codex exec`) cannot let a write through either.
-            // - `--strict-mcp-config`: no MCP server, as the account's
-            //   connectors (a drive, a document store) are writes outside
-            //   the directory.
-            // - `dontAsk`: a call no rule allows is denied, not asked.
-            // - the deny of `--output`: an allow rule matches a prefix, and
-            //   `git diff`, `git log` and `git show` write any file with
-            //   `--output=<file>` (shown by the trial, then refused with
-            //   the deny; git takes no abbreviation of it).
             Harness::Claude => {
                 for word in ["-p", "--model", model] {
                     arg(word);
@@ -170,38 +155,27 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                if access == Access::ReadOnly {
+                if access == Access::Read {
+                    // Auto handles legitimate Git and Board reads without
+                    // command rules. Keep the tool set needed for inspection
+                    // and delegation (brief 140).
                     for word in [
                         "--restricted",
                         "--tools",
-                        "Read,Grep,Glob,Bash",
+                        "Read,Grep,Glob,Bash,Agent",
                         "--strict-mcp-config",
                         "--permission-mode",
-                        "dontAsk",
-                        "--allowedTools",
+                        "auto",
+                        "--add-dir",
+                        "/",
                     ] {
-                        arg(word);
-                    }
-                    for command in CLAUDE_READER_COMMANDS {
-                        arg(&format!("Bash({command}:*)"));
-                    }
-                    for word in ["--disallowedTools", "Bash(*--output*)"] {
                         arg(word);
                     }
                 } else {
-                    for word in [
-                        "--permission-mode",
-                        CLAUDE_WORK_MODE,
-                        "--tools",
-                        "Read,Grep,Glob,Bash",
-                    ] {
+                    for word in CLAUDE_WRITE_FLAGS {
                         arg(word);
                     }
                 }
-                // Reviewers can consult run logs and linked Git directories.
-                // Give Read, Glob and Grep the same reach on every turn.
-                arg("--add-dir");
-                arg("/");
                 match session {
                     Session::None => arg("--no-session-persistence"),
                     Session::Start { picked } => {
@@ -239,7 +213,7 @@ impl Harness {
                     }
                 };
                 match access {
-                    Access::ReadOnly => match session {
+                    Access::Read => match session {
                         Session::None => {
                             model_and_effort(&mut args);
                             for word in ["-s", "read-only", "--ephemeral", "--skip-git-repo-check"]
@@ -262,7 +236,7 @@ impl Harness {
                             args.push(OsString::from(id));
                         }
                     },
-                    Access::BuildReview { board_root, state } => {
+                    Access::Write { board_root, state } => {
                         let work_env = WorkEnv {
                             board_root,
                             state,
@@ -270,7 +244,7 @@ impl Harness {
                             home: host.home,
                             var: host.var,
                         };
-                        push_codex_work_flags(&mut args, &work_env);
+                        push_codex_write_flags(&mut args, &work_env);
                         match session {
                             Session::None => {
                                 model_and_effort(&mut args);
@@ -298,11 +272,9 @@ impl Harness {
                 args.push(OsString::from("-"));
             }
             // Let agy select the headless mode after login. In 1.5.25,
-            // explicit --mode auto checks eligibility too early. The
-            // read-only prompt reduces unintended parallel writes.
+            // explicit --mode auto checks eligibility too early.
             // A directory read_file rule is recursive in 1.5.27. Adding
             // a workspace root would also extend workspace edit permissions.
-            // Only a reader gets the line before the caller's prompt.
             // The stream-json input line needs stream-json output.
             Harness::Agy => {
                 for word in [
@@ -325,25 +297,25 @@ impl Harness {
                     arg(id);
                 }
                 match access {
-                    Access::ReadOnly => {
+                    Access::Read => {
                         arg("--settings");
                         arg(r#"{"permissions":{"allow":["read_file(/)"]}}"#);
                     }
-                    Access::BuildReview { board_root, .. } => {
-                        arg("--add-dir");
-                        args.push(board_root.into());
-                        args.extend(["--settings", AGY_WORK_SETTINGS].map(OsString::from));
+                    Access::Write { board_root, .. } => {
+                        push_agy_write_flags(&mut args, board_root);
                     }
                 }
             }
         }
+        // Read turns can overlap a worker. State the collision boundary even
+        // when the harness also enforces it (brief 140).
+        let content = match access {
+            Access::Read => format!("{READ_ONLY_LINE}\n\n{prompt}"),
+            Access::Write { .. } => prompt.to_owned(),
+        };
         let stdin = match self {
-            Harness::Claude | Harness::Codex => prompt.as_bytes().to_vec(),
+            Harness::Claude | Harness::Codex => content.into_bytes(),
             Harness::Agy => {
-                let content = match access {
-                    Access::ReadOnly => format!("{AGY_READ_ONLY_LINE}\n\n{prompt}"),
-                    Access::BuildReview { .. } => prompt.to_owned(),
-                };
                 let line = json!({
                     "event": "user",
                     "message": {"role": "user", "content": content},
@@ -453,10 +425,10 @@ pub(crate) struct Ask<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access<'a> {
-    ReadOnly,
+    Read,
     /// The builder waits for the review. Checks may write artifacts, so
     /// use worker permissions and put the tracked-file limit in the prompt.
-    BuildReview {
+    Write {
         board_root: &'a Path,
         state: &'a Path,
     },
@@ -522,7 +494,7 @@ pub(crate) fn probe_write(dir: &Path) -> io::Result<()> {
 }
 
 /// A prompt-level net against writes colliding with a worker in this checkout.
-const AGY_READ_ONLY_LINE: &str = "This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.";
+const READ_ONLY_LINE: &str = "This is a read-only one-off: change no files and make no commits, since a worker may be building in this checkout.";
 
 /// A worker run: started on a prompt, or an ended run continued with one
 /// more line.
@@ -564,7 +536,7 @@ struct WorkEnv<'a> {
 /// workspace-write sandbox) instead of `danger-full-access`, with writable
 /// roots for board, Git metadata, harness state, caches, toolchain state and
 /// the owner's own `writable_roots` merged from `config.toml`.
-fn push_codex_work_flags(args: &mut Vec<OsString>, env: &WorkEnv<'_>) {
+fn push_codex_write_flags(args: &mut Vec<OsString>, env: &WorkEnv<'_>) {
     let roots = codex_writable_roots(env);
     for word in [
         "--approve-for-me",
@@ -575,6 +547,17 @@ fn push_codex_work_flags(args: &mut Vec<OsString>, env: &WorkEnv<'_>) {
     ] {
         args.push(OsString::from(word));
     }
+}
+
+fn push_agy_write_flags(args: &mut Vec<OsString>, board_root: &Path) {
+    // The board-data clone is needed in the shell sandbox (brief 112).
+    // Recursive file rules work independently of Auto's command review.
+    args.extend([
+        OsString::from("--add-dir"),
+        board_root.into(),
+        OsString::from("--settings"),
+        OsString::from(AGY_WRITE_SETTINGS),
+    ]);
 }
 
 fn resolve_path(cwd: &Path, path: PathBuf) -> PathBuf {
@@ -1293,13 +1276,10 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                for word in [
-                    "--permission-mode",
-                    CLAUDE_WORK_MODE,
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                ] {
+                for word in CLAUDE_WRITE_FLAGS {
+                    arg(word);
+                }
+                for word in ["--output-format", "stream-json", "--verbose"] {
                     arg(word);
                 }
                 match work {
@@ -1322,7 +1302,7 @@ impl Harness {
             // before `resume`.
             Harness::Codex => {
                 args.push(OsString::from("exec"));
-                push_codex_work_flags(&mut args, env);
+                push_codex_write_flags(&mut args, env);
                 if let Work::Continue { .. } = work {
                     args.push(OsString::from("resume"));
                 }
@@ -1364,19 +1344,8 @@ impl Harness {
                     arg("--effort");
                     arg(effort);
                 }
-                arg("--add-dir");
-                args.push(env.board_root.into());
-                // Workers may edit wherever the launching user can. Grant recursive
-                // file access independently of Auto's terminal command review.
-                args.extend(
-                    [
-                        "--settings",
-                        AGY_WORK_SETTINGS,
-                        "--output-format",
-                        "stream-json",
-                    ]
-                    .map(OsString::from),
-                );
+                push_agy_write_flags(&mut args, env.board_root);
+                args.extend(["--output-format", "stream-json"].map(OsString::from));
             }
         }
         args
@@ -1551,20 +1520,10 @@ kill "$watcher" 2>/dev/null
 exit "$status"
 "#;
 
-/// Readers inspect changes through Git and look up board records. Allow the
-/// Board subcommands individually because their options cannot write.
-const CLAUDE_READER_COMMANDS: [&str; 7] = [
-    "git diff",
-    "git log",
-    "git show",
-    "git status",
-    "board show",
-    "board ls",
-    "board agents",
-];
-
-const CLAUDE_WORK_MODE: &str = "auto";
-const AGY_WORK_SETTINGS: &str =
+// Claude Auto could read outside the checkout with Read without adding a
+// workspace in the brief 140 build-review trial.
+const CLAUDE_WRITE_FLAGS: [&str; 2] = ["--permission-mode", "auto"];
+const AGY_WRITE_SETTINGS: &str =
     r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
 
 /// A call of a harness: its arguments, after the command, and its stdin.
@@ -2019,7 +1978,7 @@ mod tests {
                 effort,
                 "p",
                 Session::None,
-                Access::ReadOnly,
+                Access::Read,
                 Path::new("."),
             )
             .args
@@ -2495,6 +2454,58 @@ writable_roots = ["{}"]
     }
 
     #[test]
+    fn write_one_offs_and_workers_pass_the_same_permission_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let no_vars = |_: &str| None;
+        let host = HostEnv {
+            cwd: root,
+            home: None,
+            var: &no_vars,
+        };
+        let env = WorkEnv {
+            board_root: root,
+            state: root,
+            cwd: root,
+            home: None,
+            var: &no_vars,
+        };
+        // Strip the transport, model and session arguments on each side so
+        // the comparison includes the entire permission argument list.
+        for harness in Harness::ALL {
+            let worker = harness.work_with(
+                "m",
+                None,
+                Work::Start {
+                    prompt: "task",
+                    run: None,
+                },
+                &env,
+            );
+            let review = harness
+                .one_off_with(
+                    "m",
+                    None,
+                    "task",
+                    Session::None,
+                    Access::Write {
+                        board_root: root,
+                        state: root,
+                    },
+                    &host,
+                )
+                .args;
+            let (worker_permissions, review_permissions) = match harness {
+                Harness::Claude => (&worker[3..worker.len() - 4], &review[3..review.len() - 3]),
+                Harness::Codex => (&worker[1..worker.len() - 4], &review[1..review.len() - 5]),
+                Harness::Agy => (&worker[4..worker.len() - 2], &review[6..]),
+            };
+            assert!(!worker_permissions.is_empty(), "{harness:?}");
+            assert_eq!(worker_permissions, review_permissions, "{harness:?}");
+        }
+    }
+
+    #[test]
     fn one_off_permissions_are_independent_of_session_lifetime() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
@@ -2514,7 +2525,7 @@ writable_roots = ["{}"]
             toml_string(board.to_str().unwrap()),
             toml_string(board_state.to_str().unwrap()),
         );
-        let codex_work = [
+        let codex_write = [
             "exec",
             "--approve-for-me",
             "-c",
@@ -2528,50 +2539,57 @@ writable_roots = ["{}"]
             Session::Continue("id"),
         ] {
             for access in [
-                Access::ReadOnly,
-                Access::BuildReview {
+                Access::Read,
+                Access::Write {
                     board_root: &board,
                     state: &state,
                 },
             ] {
-                let reader = access == Access::ReadOnly;
+                let reader = access == Access::Read;
                 let call = |harness: Harness| {
                     harness.one_off_with("m", None, "task", session, access, &host)
                 };
-                let claude = call(Harness::Claude).args;
-                assert!(
-                    claude.windows(2).any(
-                        |p| p == ["--permission-mode", if reader { "dontAsk" } else { "auto" }]
-                    )
-                );
+                let expected_prompt = if reader {
+                    format!("{READ_ONLY_LINE}\n\ntask")
+                } else {
+                    "task".to_owned()
+                };
+                let claude = call(Harness::Claude);
                 assert!(
                     claude
+                        .args
                         .windows(2)
-                        .any(|p| p == ["--tools", "Read,Grep,Glob,Bash"])
+                        .any(|p| p == ["--permission-mode", "auto"])
                 );
-                for flag in ["--restricted", "--strict-mcp-config", "--allowedTools"] {
-                    assert_eq!(claude.contains(&OsString::from(flag)), reader);
+                for flag in ["--restricted", "--strict-mcp-config", "--tools"] {
+                    assert_eq!(claude.args.contains(&OsString::from(flag)), reader);
                 }
-                for rule in [
-                    "Bash(board show:*)",
-                    "Bash(board ls:*)",
-                    "Bash(board agents:*)",
-                    "Bash(*--output*)",
-                ] {
-                    assert_eq!(claude.contains(&OsString::from(rule)), reader);
+                for removed in ["--allowedTools", "--disallowedTools"] {
+                    assert!(!claude.args.contains(&OsString::from(removed)));
                 }
-                let codex = call(Harness::Codex).args;
+                assert_eq!(
+                    claude
+                        .args
+                        .iter()
+                        .filter(|arg| *arg == "--permission-mode")
+                        .count(),
+                    1
+                );
+                assert_eq!(claude.stdin, expected_prompt.as_bytes());
+                let codex = call(Harness::Codex);
+                assert_eq!(codex.stdin, expected_prompt.as_bytes());
+                let codex = codex.args;
                 if reader {
                     assert!(codex.windows(2).any(|p| p == ["-s", "read-only"]));
                     assert!(!codex.contains(&OsString::from("--approve-for-me")));
                 } else {
-                    assert_eq!(codex[..codex_work.len()], codex_work);
+                    assert_eq!(codex[..codex_write.len()], codex_write);
                     if let Session::Continue(_) = session {
                         let resume_at = codex
                             .iter()
                             .position(|arg| arg == "resume")
                             .expect("resume subcommand");
-                        assert!(resume_at >= codex_work.len(), "{codex:?}");
+                        assert!(resume_at >= codex_write.len(), "{codex:?}");
                     }
                 }
                 let agy = call(Harness::Agy);
@@ -2594,11 +2612,7 @@ writable_roots = ["{}"]
                 );
                 assert_eq!(
                     serde_json::from_slice::<Value>(&agy.stdin).unwrap()["message"]["content"],
-                    if reader {
-                        format!("{AGY_READ_ONLY_LINE}\n\ntask")
-                    } else {
-                        "task".to_owned()
-                    }
+                    expected_prompt
                 );
             }
         }
@@ -2698,8 +2712,8 @@ writable_roots = ["{}"]
                     Session::Continue("sess-1"),
                 ] {
                     for access in [
-                        Access::ReadOnly,
-                        Access::BuildReview {
+                        Access::Read,
+                        Access::Write {
                             board_root: &board_root,
                             state: &state,
                         },
@@ -2968,7 +2982,7 @@ writable_roots = ["{}"]
                 None,
                 prompt,
                 Session::None,
-                Access::ReadOnly,
+                Access::Read,
                 Path::new("."),
             )
             .stdin;
@@ -2978,7 +2992,7 @@ writable_roots = ["{}"]
         assert_eq!(line["event"], "user");
         assert_eq!(
             line["message"]["content"],
-            format!("{AGY_READ_ONLY_LINE}\n\n{prompt}")
+            format!("{READ_ONLY_LINE}\n\n{prompt}")
         );
     }
 

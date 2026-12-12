@@ -636,10 +636,10 @@ impl Roster {
                         prompt: &text,
                         session,
                         access: match &input {
-                            Input::Plain(_) | Input::Draft { .. } => Access::ReadOnly,
+                            Input::Plain(_) | Input::Draft { .. } => Access::Read,
                             Input::Review {
                                 board_root, state, ..
-                            } => Access::BuildReview { board_root, state },
+                            } => Access::Write { board_root, state },
                         },
                     },
                 )

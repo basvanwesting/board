@@ -144,7 +144,7 @@ Board's review replaces the review rules of the user's global instructions for b
 
 Board coordinates the claim, agent selection, review prompt and diff. The harness supplies the judgment and enforces its own permissions. The owner sets which roles each roster entry may take, and Board checks whether the harness can start in the calling shell.
 
-Board relies on each harness's own automatic review for workers and build reviewers, adds the allows each role needs, and never passes a danger flag. See [Principles](SPEC.md#principles) in `SPEC.md` for the ground principles behind how roles and harnesses are set up.
+Board uses one write permission set for workers and build reviewers and one read set for readers and draft reviewers. The write set enables each harness's automatic review and Board never passes a danger flag. See [Principles](SPEC.md#principles) in `SPEC.md`.
 
 ### Roles
 
@@ -155,15 +155,15 @@ Board relies on each harness's own automatic review for workers and build review
 
 | Backend | Planner | Worker | Reviewer | Reader |
 |---|---|---|---|---|
-| Claude Code | Yes, interactive | Yes, Auto mode | Yes, Auto mode with worker settings, Bash and file reads | Yes, restricted file and shell reads |
+| Claude Code | Yes, interactive | Yes, Auto mode | Yes, worker permissions | Yes, Auto mode with a read-only instruction |
 | Codex | Yes, start with automatic approval review for board access | Yes, workspace sandbox with automatic approval review, network access and writable roots (board-data, checkout Git dirs, harness state, cache, tool state and owner roots) | Yes, same automatic approval review and writable roots as worker | Yes, read-only sandbox |
 | Antigravity | Yes, bypass the terminal sandbox for each board call, with `WaitMsBeforeAsync` at 10 s so the ~5 s board push stays foreground | Yes, headless Auto with filesystem-wide file rules and command review | Yes, worker file and command permissions | Yes, read-only by instruction. A denied read can end the turn. |
 
-This reflects board experience on 2026-12-09 with Claude Code 2.1.337, Codex 0.174.0 and Antigravity 1.5.25 (planner, reviewer and reader) and 1.5.27 (unattended worker), with 2026-12-10 updates for Codex build review and Antigravity planner waits, and 2026-12-11 worker and build-reviewer trials on Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27. The table describes the example below. Board uses the roles in your roster to decide eligibility.
+This reflects board experience from 2026-12-09 through 2026-12-12, including the read and build-review trials in brief 140 on Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27. The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
 One-offs can read files wherever the launching user can read them. The owner’s reason is to “trust inside and review afterwards (by another agent)”. Brief 123 verified reads in a clone, a linked worktree and directories outside both with Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27.
 
-For `board agent <name>` and draft reads, Claude adds `/` for file reads and disables editing tools, user and project settings, and MCP servers. Board explicitly allows `git diff`, `git log`, `git show`, `git status`, `board show <id>`, `board ls` and `board agents`. It denies Git’s output-file option. Claude also recognizes ordinary read commands. Codex launches read-only. Antigravity receives a recursive `read_file(/)` session rule and prepends a read-only instruction to the prompt. Its headless Auto mode can still approve workspace edits.
+For `board agent <name>` and draft reads, Board prepends the same read-only instruction on every harness. Claude uses Auto mode with Bash, file reads and subagents, adds `/` for file tools, and disables user and project settings and MCP servers. Codex also launches in its read-only sandbox. Antigravity receives a recursive `read_file(/)` session rule. Its headless Auto mode can still approve workspace edits.
 
 For unattended workers, Board passes no `danger` flag to any harness. Where a worker's permissions come from differs per harness across three sources — Board's flags on the call, the user's own harness settings, and the harness's automatic review:
 
@@ -219,7 +219,7 @@ Run reviews from the project's checkout.
 - `board review <id> --report` checks an investigation's draft report against the Task, Amendments and cited evidence. Pass the report on stdin. Board includes a pending diff when present. For a follow-up, send the revised report with findings and resolutions below it.
 - `board review <id> --brief --source <id>` supplies the rubric, stored draft and Source records, following their `from:` chains. Repeat --source for additional records. Use `board review <id> --brief --note` for chat Source, an intended worker tier or findings and resolutions. A draft read requires at least one of --source and --note.
 
-Add --prompt to print any review packet without launching a reviewer, as in `board review <id> --prompt`. Any diff appears inline. Board reads stdin only with --note or --report.
+Add --prompt to print any review packet without launching a reviewer, as in `board review <id> --prompt`. Any diff appears inline. For a draft read, the read-only instruction is added at launch. Board reads stdin only with --note or --report.
 
 Large live reviews write the patch to a private directory under `$XDG_STATE_HOME/board/reviews/<project>/` (default `~/.local/state/board/reviews/<project>/`). A reviewer must return the token on the last line. Board removes the patch and its directory when the review ends.
 
