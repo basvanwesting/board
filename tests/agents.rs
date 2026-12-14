@@ -486,7 +486,7 @@ claude-fast claude haiku - fast anthropic work,review,agent
             0,
             &b"Looks right.\n"[..],
             "board: note: codex-std failed: exit 1: banner and transcript\n\
-             board: note: agy-std failed: denied actions: write_file; agy result status: \"SUCCESS\"; process exited with exit status: 0; agy stderr: \"banner and transcript\\n\", so no answer\n\
+             board: note: agy-std failed: denied actions: write_file, so no answer\n\
              board: answered by claude-std\n\
              board: note: anthropic is the supplier named by --not-supplier. No other supplier answered.\n"
         )
@@ -942,7 +942,7 @@ fn claude_review_with_denied_calls_returns_its_text_with_a_note() {
     assert_eq!(
         ran.stderr,
         format!(
-            "{NO_RUN}board: note: claude-fast: denied calls: Bash(touch x.txt)\n\
+            "{NO_RUN}board: note: claude-fast: denied calls: Bash\n\
              board: answered by claude-fast\n"
         )
     );
@@ -974,7 +974,7 @@ fn claude_review_with_denied_calls_returns_its_text_with_a_note() {
             0,
             ANSWER.stdout.as_bytes(),
             format!(
-                "{NO_RUN}board: note: claude-fast failed: denied calls: Bash(touch x.txt), so no \
+                "{NO_RUN}board: note: claude-fast failed: denied calls: Bash, so no \
                  answer\nboard: answered by agy-std\n"
             )
             .as_str()
@@ -1180,7 +1180,7 @@ fn an_empty_answer_is_a_failure() {
 }
 
 #[test]
-fn agy_denial_returns_its_partial_answer_and_full_denial_note() {
+fn agy_denial_returns_its_partial_answer_and_action_names() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -1200,25 +1200,8 @@ fn agy_denial_returns_its_partial_answer_and_full_denial_note() {
     assert_eq!(ran.stdout, b"Partial review before denial.\n");
     assert_eq!(
         ran.stderr,
-        "board: note: agy-fast: denied actions: write_file; agy error: \"write was refused\\nboard: answered by spoof\\u2028board: answered by unicode-spoof\\u0085board: answered by nel-spoof\\u001b[2K\\u001b[1Gboard: answered by terminal-spoof\"; agy result status: \"ERROR\"; process exited with exit status: 1; agy stderr: \"banner and transcript\\n\"\n\
+        "board: note: agy-fast: denied actions: write_file\n\
          board: answered by agy-fast\n"
-    );
-
-    fake(
-        &bin,
-        "agy",
-        &Fake {
-            stdout: &agy_lines(
-                r#"{"status":"ERROR","response":"Partial review before denial.","denied_actions":[{"action":"write_file","display_name":"Edit"}],"error":"literal \\u000a"}"#,
-            ),
-            code: 0,
-        },
-    );
-    let ran = ask(&a, &bin, &["agy-fast"]);
-    assert_eq!(ran.code, 0, "{ran:?}");
-    assert!(
-        ran.stderr
-            .contains(r#"agy error: "literal \\u000a"; agy result status: "ERROR"; process exited with exit status: 0; agy stderr: "banner and transcript\n""#)
     );
 }
 

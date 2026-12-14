@@ -10,8 +10,9 @@
 //! runner reads one outcome. Rejected: naming the next command in the
 //! status line, which still costs a turn per step.
 //!
-//! The board is the test of what happened, not the harness's exit status:
-//! a run reports or blocks through `board`, and only the brief says which.
+//! A run reports or blocks through `board`, and only the brief says which.
+//! Leave harness diagnostics in the run log the runner already reads
+//! after a stall or block (brief 150).
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -22,7 +23,7 @@ use crate::board::Board;
 use crate::brief::{BriefKind, Stamp, Status};
 use crate::doc::Text;
 use crate::error::{Error, Exit};
-use crate::harness::{self, Denial, Harness, Unavailable, Work};
+use crate::harness::{self, Harness, Unavailable, Work};
 use crate::id::BriefId;
 use crate::ops::{Assigned, RunClaim};
 use crate::roster::{Agent, Roster, Tier};
@@ -90,12 +91,10 @@ enum Became {
     Reported,
     Blocked,
     /// Neither reported nor blocked: `status` is what the brief is now
-    /// (`started` for a stall), `exit` the harness's exit, `denied` the
-    /// calls denied in it.
+    /// (`started` for a stall), `exit` the harness's exit.
     Unreported {
         status: Option<Status>,
         exit: String,
-        denied: Option<Denial>,
     },
 }
 
@@ -105,8 +104,7 @@ enum Became {
 /// The recovery is at most one continue and one restart per call, in that
 /// order: a call that was itself `--continue` adds no second continue,
 /// one that was itself `--restart` (or a `--continue` that had to
-/// restart) no second restart. A continue is skipped when the ended run
-/// named a denial that ends a turn: the same session would meet it again.
+/// restart) no second restart.
 pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String, Exit), Error> {
     let (mut ended, mut steps, mut may_continue, mut may_restart) = match asked {
         Asked::Next => match start(board, setting, None, false)? {
@@ -160,43 +158,36 @@ pub fn run(board: &Board, setting: &Setting<'_>, asked: Asked) -> Result<(String
     while let Became::Unreported {
         status: Some(Status::Started),
         exit,
-        denied,
     } = &ended.became
     {
         let id = ended.id;
         let how = format!(
-            "ended without a report ({}), output {}",
-            detail(exit, denied.as_ref()),
+            "ended without a report ({exit}), output {}",
             shown(ended.out.as_deref())
         );
         let note = |next: &str| (setting.notes)(format!("note: run {id}: {how}; {next}"));
         let mut why_not = None;
         if std::mem::take(&mut may_continue) {
-            match denied {
-                Some(denial) if denial.ends_turn => {
-                    why_not = Some("a continue would meet the same denial".to_owned())
+            match continuable(board, setting, id) {
+                Ok(Continuable::Yes {
+                    agent,
+                    program,
+                    run,
+                }) => {
+                    note("continuing it once");
+                    let line = continuation(id);
+                    let work = Work::Continue {
+                        run: &run,
+                        line: &line,
+                    };
+                    ended = go(board, setting, id, &agent, &program, work, true)?;
+                    steps.push(Step::Continue);
+                    continue;
                 }
-                _ => match continuable(board, setting, id) {
-                    Ok(Continuable::Yes {
-                        agent,
-                        program,
-                        run,
-                    }) => {
-                        note("continuing it once");
-                        let line = continuation(id);
-                        let work = Work::Continue {
-                            run: &run,
-                            line: &line,
-                        };
-                        ended = go(board, setting, id, &agent, &program, work, true)?;
-                        steps.push(Step::Continue);
-                        continue;
-                    }
-                    Ok(Continuable::No(why)) => {
-                        why_not = Some(format!("it cannot be continued: {why}"))
-                    }
-                    Err(error) => why_not = Some(format!("it cannot be continued: {error}")),
-                },
+                Ok(Continuable::No(why)) => {
+                    why_not = Some(format!("it cannot be continued: {why}"))
+                }
+                Err(error) => why_not = Some(format!("it cannot be continued: {error}")),
             }
         }
         if !std::mem::take(&mut may_restart) {
@@ -239,19 +230,14 @@ fn say(ended: &Ended, steps: &[Step]) -> (String, Exit) {
     match &ended.became {
         Became::Reported => (said(ended.id, "reported", out), Exit::Ok),
         Became::Blocked => (said(ended.id, "blocked", out), Exit::Ok),
-        Became::Unreported {
-            status,
-            exit,
-            denied,
-        } => {
+        Became::Unreported { status, exit } => {
             let word = status.map_or("unreadable", Status::as_str);
             let tried: Vec<&str> = steps.iter().map(|step| step.word()).collect();
             (
                 said(
                     ended.id,
                     &format!(
-                        "{word}: the run ended without a report ({}); tried {}",
-                        detail(exit, denied.as_ref()),
+                        "{word}: the run ended without a report ({exit}); tried {}",
                         tried.join(", ")
                     ),
                     out,
@@ -259,13 +245,6 @@ fn say(ended: &Ended, steps: &[Step]) -> (String, Exit) {
                 Exit::Refused,
             )
         }
-    }
-}
-
-fn detail(exit: &str, denied: Option<&Denial>) -> String {
-    match denied {
-        Some(denied) => format!("{exit}; {}", denied.line),
-        None => exit.to_owned(),
     }
 }
 
@@ -618,7 +597,6 @@ fn go(
             });
         }
     };
-    let denied = agent.harness.run_denial(out.as_deref());
     let file = board.brief(id, "run")?;
     let became = match file.status() {
         Ok(Status::Reported) => Became::Reported,
@@ -628,20 +606,12 @@ fn go(
                 Some(code) => format!("exit {code}"),
                 None => "killed".to_owned(),
             };
-            return Ok(Ended {
-                id,
-                became: Became::Unreported {
-                    status: other.ok(),
-                    exit,
-                    denied,
-                },
-                out,
-            });
+            Became::Unreported {
+                status: other.ok(),
+                exit,
+            }
         }
     };
-    if let Some(denied) = &denied {
-        (setting.notes)(format!("note: run {id}: {}", denied.line));
-    }
     Ok(Ended { id, became, out })
 }
 

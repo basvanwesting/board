@@ -518,8 +518,7 @@ impl Harness {
             // Auto mode and the session id ours. `stream-json` (which
             // `-p` takes only with `--verbose`) writes each event as it
             // happens, so the `.out` grows during the run and keeps the
-            // tool history, as the other two harnesses' do; its last line is
-            // the result `run_denial` reads (brief 133).
+            // tool history, as the other two harnesses' do (brief 133).
             Harness::Claude => {
                 arg("-p");
                 if let Work::Continue { run, .. } = work {
@@ -619,37 +618,6 @@ impl Harness {
         };
         id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
     }
-
-    /// The calls a finished worker run was denied, from its `.out` file's
-    /// result line, on one line: Agy's `denied_actions` action names and
-    /// Claude's `permission_denials` with path or command when shown; Codex
-    /// records none.
-    pub(crate) fn run_denial(self, out: Option<&Path>) -> Option<Denial> {
-        let read = || fs::read(out?).ok();
-        let line = match self {
-            Harness::Agy => agy_run_denial(&String::from_utf8_lossy(&read()?)),
-            Harness::Claude => {
-                claude_denied_calls(&claude_result(&String::from_utf8_lossy(&read()?))?)
-                    .map(|calls| format!("denied: {calls}"))
-            }
-            Harness::Codex => None,
-        }?;
-        Some(Denial {
-            line,
-            ends_turn: self == Harness::Agy,
-        })
-    }
-}
-
-/// The calls a worker run was denied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Denial {
-    /// `denied: …`, for the status line or a note.
-    pub(crate) line: String,
-    /// Agy's denial ends its turn, so a continue of that session would
-    /// meet the same denial. Claude's turn goes on after a denied call
-    /// (auto mode), so the denial is no reason the run stalled (brief 133).
-    pub(crate) ends_turn: bool,
 }
 
 /// Runs `program` with `args` in `cwd` to its end, its stdin empty, its
@@ -791,6 +759,8 @@ pub(crate) struct Call {
 
 /// An answer, with a diagnostic to put on stderr when the harness also
 /// reports a denied action, and the session to continue when one was kept.
+/// A one-off has no run log, so this note tells the caller the answer
+/// may be incomplete (brief 150).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answer {
     pub(crate) text: String,
@@ -867,8 +837,7 @@ fn codex_answer(output: &Output) -> Result<Answer, Failed> {
     })
 }
 
-/// The `result` object of claude's output: the one line of `json`, or the
-/// last line of `stream-json`, which is the same object.
+/// The `result` object of claude's `--output-format json` output.
 fn claude_result(stdout: &str) -> Option<Value> {
     let last = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
     serde_json::from_str::<Value>(last)
@@ -876,31 +845,20 @@ fn claude_result(stdout: &str) -> Option<Value> {
         .filter(|line| line["type"] == "result")
 }
 
-/// The calls a claude turn was denied, on one line: each tool with the
-/// command or path it was called on, from the result's
-/// `permission_denials` (Claude Code 2.1.340: `tool_name` and
-/// `tool_input`).
+/// Distinct tool names from Claude's `permission_denials`.
 fn claude_denied_calls(result: &Value) -> Option<String> {
     let denials = result["permission_denials"]
         .as_array()
         .filter(|denials| !denials.is_empty())?;
-    let mut line = String::new();
-    for (index, denial) in denials.iter().enumerate() {
-        if index > 0 {
-            line.push_str(", ");
-        }
-        append_one_line(&mut line, denial["tool_name"].as_str().unwrap_or("?"));
-        let input = &denial["tool_input"];
-        if let Some(target) = ["command", "file_path", "path", "pattern"]
-            .into_iter()
-            .find_map(|key| input[key].as_str())
-            .filter(|target| !target.is_empty())
-        {
-            line.push('(');
-            append_bounded_one_line(&mut line, target, MAX_DENIED_TARGET_CHARS);
-            line.push(')');
+    let mut names = Vec::new();
+    for denial in denials {
+        let name = denial["tool_name"].as_str().unwrap_or("?");
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
+    let mut line = String::new();
+    append_one_line(&mut line, &names.join(", "));
     Some(line)
 }
 
@@ -988,29 +946,6 @@ fn agy_denied_actions(denied: &[Value]) -> String {
     out
 }
 
-/// Caps long denied commands (such as multi-line heredocs) in `board run`'s
-/// one-line status output while keeping ordinary paths and commands whole.
-const MAX_DENIED_TARGET_CHARS: usize = 200;
-
-fn append_bounded_one_line(output: &mut String, text: &str, max_chars: usize) {
-    let mut chars = text.chars();
-    for character in chars.by_ref().take(max_chars) {
-        let mut buf = [0u8; 4];
-        append_one_line(output, character.encode_utf8(&mut buf));
-    }
-    if chars.next().is_some() {
-        output.push('…');
-    }
-}
-
-fn agy_run_denial(stdout: &str) -> Option<String> {
-    let result = agy_result(stdout)?;
-    let denied = result["denied_actions"]
-        .as_array()
-        .filter(|denied| !denied.is_empty())?;
-    Some(format!("denied: {}", agy_denied_actions(denied)))
-}
-
 /// agy's answer: `result.response` of the last line of its stream-json.
 fn agy_answer(output: &Output) -> Result<Answer, Failed> {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1032,23 +967,7 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
         .as_array()
         .filter(|denied| !denied.is_empty())
     {
-        let message = result["error"].as_str().unwrap_or("");
-        let mut details = vec![format!("denied actions: {}", agy_denied_actions(denied))];
-        if !message.is_empty() {
-            details.push(format!("agy error: {}", diagnostic_string(message)));
-        }
-        details.push(format!("agy result status: {}", result["status"]));
-        details.push(format!("process exited with {}", output.status));
-        if !output.stderr.is_empty() {
-            details.push(format!("agy stderr: {}", diagnostic_bytes(&output.stderr)));
-        }
-        let mut note = String::new();
-        for (index, detail) in details.iter().enumerate() {
-            if index > 0 {
-                note.push_str("; ");
-            }
-            append_one_line(&mut note, detail);
-        }
+        let note = format!("denied actions: {}", agy_denied_actions(denied));
         let response = result["response"].as_str().unwrap_or_default().to_owned();
         if response.trim().is_empty() {
             return Err(Failed::Denied(note));
@@ -1071,26 +990,6 @@ fn agy_answer(output: &Output) -> Result<Answer, Failed> {
         note: None,
         session,
     })
-}
-
-fn diagnostic_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"<unavailable>\"".to_owned())
-}
-
-fn diagnostic_bytes(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => diagnostic_string(text),
-        Err(_) => {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut output = String::with_capacity(4 + bytes.len() * 2);
-            output.push_str("hex:");
-            for byte in bytes {
-                output.push(HEX[(byte >> 4) as usize] as char);
-                output.push(HEX[(byte & 0xf) as usize] as char);
-            }
-            output
-        }
-    }
 }
 
 /// Keeps harness diagnostics on the board's own stderr line structure.
@@ -1165,13 +1064,6 @@ mod tests {
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
-    }
-
-    #[test]
-    fn invalid_utf8_diagnostics_keep_distinct_bytes() {
-        assert_eq!(diagnostic_bytes(&[0x80]), "hex:80");
-        assert_eq!(diagnostic_bytes(&[0x81]), "hex:81");
-        assert_eq!(diagnostic_bytes(b"valid"), "\"valid\"");
     }
 
     #[test]
@@ -1505,7 +1397,7 @@ mod tests {
     /// Shapes from Claude Code 2.1.340's `--output-format json` (brief 133).
     #[test]
     fn claude_s_result_gives_the_text_the_denials_and_errors_whatever_the_exit() {
-        let denial = r#"[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"touch x.txt","description":"Create"}},{"tool_name":"Edit","tool_input":{"file_path":"/p/f"}}]"#;
+        let denial = r#"[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"touch x.txt","description":"Create"}},{"tool_name":"Edit","tool_input":{"file_path":"/p/f"}},{"tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"ls"}}]"#;
         let result = |fields: &str| format!(r#"{{"type":"result",{fields}}}"#);
         let ok = |text: &str, denials: &str| {
             result(&format!(
@@ -1526,17 +1418,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             (denied.text.as_str(), denied.note.as_deref(), denied.session),
-            (
-                "Partial.",
-                Some("denied calls: Bash(touch x.txt), Edit(/p/f)"),
-                None
-            )
+            ("Partial.", Some("denied calls: Bash, Edit"), None)
         );
         assert_eq!(
             Harness::Claude.answer(&output(0, &ok("", denial), ""), Session::None),
-            Err(Failed::Denied(
-                "denied calls: Bash(touch x.txt), Edit(/p/f)".to_owned()
-            ))
+            Err(Failed::Denied("denied calls: Bash, Edit".to_owned()))
         );
         assert_eq!(
             Harness::Claude.answer(&output(0, &ok(" ", "[]"), ""), Session::None),
@@ -1613,36 +1499,16 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"},{"action":"write_file"},{"action":"command"},{"action":"read_file"}]}}"#,
             "\n",
         );
-        assert_eq!(
-            agy_run_denial(stream).as_deref(),
-            Some("denied: read_file, write_file, command")
-        );
         let Err(Failed::Denied(note)) = agy_answer(&output(0, stream, "")) else {
             panic!("expected Denied");
         };
-        assert_eq!(
-            note,
-            r#"denied actions: read_file, write_file, command; agy result status: "SUCCESS"; process exited with exit status: 0"#
-        );
+        assert_eq!(note, "denied actions: read_file, write_file, command");
         // Without string `action` names, fall back to compact JSON of `denied_actions`.
         let fallback = r#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"reason":"blocked"}]}}"#;
-        assert_eq!(
-            agy_run_denial(fallback).as_deref(),
-            Some(r#"denied: [{"reason":"blocked"}]"#)
-        );
         let Err(Failed::Denied(note)) = agy_answer(&output(0, fallback, "")) else {
             panic!("expected Denied");
         };
-        assert!(
-            note.starts_with(r#"denied actions: [{"reason":"blocked"}]; "#),
-            "{note}"
-        );
-        assert_eq!(
-            agy_run_denial(r#"{"event":"result","result":{"status":"SUCCESS"}}"#),
-            None
-        );
-        assert_eq!(agy_run_denial("not json\n"), None);
-        assert_eq!(agy_run_denial(""), None);
+        assert_eq!(note, r#"denied actions: [{"reason":"blocked"}]"#);
     }
 
     #[test]

@@ -797,7 +797,7 @@ fn agy_adds_the_configured_board_root_on_start_and_continue() {
 }
 
 #[test]
-fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
+fn worker_denials_stay_in_the_run_log() {
     let denied_stream = concat!(
         r#"{"event":"init","conversation_id":"c-1"}"#,
         "\n",
@@ -810,12 +810,7 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"}]}}"#,
         "\n",
     );
-    let denial = "denied: read_file, command";
-
-    // Still started: both denied action names on one status line (without
-    // scraping `step_update` events); exit 1. Result lines without denied_actions,
-    // empty denied_actions, unparsable output, or no result line leave the status
-    // line as before.
+    // A denied Agy stall still continues once, then restarts once.
     {
         let world = World::new();
         let a = world.a();
@@ -827,49 +822,27 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{ran:?}");
         assert_eq!(String::from_utf8_lossy(&ran.stdout).lines().count(), 1);
-        said(
+        let out = said(
             &ran.stdout,
             1,
-            &format!(
-                "started: the run ended without a report (exit 0; {denial}); tried start, restart"
-            ),
+            "started: the run ended without a report (exit 0); tried start, continue, restart",
         );
-        // The same session would meet the same denial: no continue.
-        assert!(
-            ran.stderr.contains(&format!(
-                "ended without a report (exit 0; {denial}), output "
-            )) && ran
-                .stderr
-                .contains("; restarting it once, as a continue would meet the same denial\n"),
-            "{ran:?}"
-        );
+        assert_eq!(fs::read_to_string(out).unwrap(), denied_stream);
+        assert!(ran.stderr.contains("; continuing it once\n"), "{ran:?}");
+        assert!(ran.stderr.contains("; restarting it once\n"), "{ran:?}");
+        assert!(!ran.stderr.contains("denied:"), "{ran:?}");
         let all = launches(&bin, "agy");
-        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(!all[0].contains(&"--conversation".to_owned()));
         assert!(
-            !all.iter()
-                .any(|args| args.contains(&"--conversation".to_owned()))
+            all[1]
+                .windows(2)
+                .any(|pair| pair == ["--conversation", "c-1"])
         );
-
-        for stream in [
-            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"\"}}\n",
-            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[]}}\n",
-            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\nnot-json\n",
-            "{\"event\":\"init\",\"conversation_id\":\"c-1\"}\n",
-        ] {
-            set(&bin, "agy", "first", stream);
-            let ran = board_run(&a, &bin, &["--restart", "1"]);
-            assert_eq!(ran.code, 1, "{ran:?}");
-            said(
-                &ran.stdout,
-                1,
-                "started: the run ended without a report (exit 0); tried restart, continue",
-            );
-            assert!(!ran.stderr.contains("denied:"), "{ran:?}");
-        }
+        assert!(!all[2].contains(&"--conversation".to_owned()));
     }
 
-    // Worker reports or blocks before exiting with denied_actions: status line
-    // and exit 0 unchanged, same denial text as a note on stderr.
+    // A report or block completes the run even when its log has denied actions.
     for (action, outcome) in [("report", "reported"), ("block", "blocked")] {
         let world = World::new();
         let a = world.a();
@@ -899,18 +872,12 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         queued(&a, 1, &[], &["--tier", "deep"]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 0, "{action}: {ran:?}");
-        said(&ran.stdout, 1, outcome);
-        assert_eq!(
-            ran.stderr,
-            format!("board: run 1: c-1\nboard: note: run 1: {denial}\n"),
-            "{action}"
-        );
+        let out = said(&ran.stdout, 1, outcome);
+        assert_eq!(fs::read_to_string(out).unwrap(), denied_stream);
+        assert_eq!(ran.stderr, "board: run 1: c-1\n", "{action}");
     }
 
-    // A Claude worker's stream-json ends with a result line whose
-    // `permission_denials` name the denied calls (brief 133): the same
-    // status line. Claude's turn goes on after a denied call, so the
-    // denial is no reason to skip the continue.
+    // Claude's denied calls also stay in its stream-json log.
     {
         let world = World::new();
         let a = world.a();
@@ -933,17 +900,18 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         queued(&a, 1, &["--light"], &["--tier", "fast"]);
         let ran = board_run(&a, &bin, &[]);
         assert_eq!(ran.code, 1, "{ran:?}");
-        said(
+        let out = said(
             &ran.stdout,
             1,
-            "started: the run ended without a report (exit 0; denied: Bash(git push origin main), \
-             Read(/outside/secret)); tried start, continue, restart",
+            "started: the run ended without a report (exit 0); tried start, continue, restart",
         );
         assert!(
-            ran.stderr.contains("; continuing it once\n")
-                && !ran.stderr.contains("would meet the same denial"),
+            fs::read_to_string(out)
+                .unwrap()
+                .contains("permission_denials"),
             "{ran:?}"
         );
+        assert!(!ran.stderr.contains("denied:"), "{ran:?}");
     }
 
     // Codex runs are untouched, even if stdout holds an Agy result line,
