@@ -148,7 +148,7 @@ Board uses one write permission set for workers and build reviewers and one read
 
 ### Roles
 
-- **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft requires a planner name from the roster, with any role. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
+- **Planner** uses `my-plan` in an interactive session to talk with the owner and write briefs to the board. Any harness can plan. Queueing or parking a draft may name its planner from the roster, with any role; the name is optional. The session that also loads `my-run` manages worker runs. Neither interactive skill requires a roster role.
 - **Worker** (`work`) is the unattended shell runner started by `board run`. It edits, tests and commits in the checkout, calls a reviewer, and reports or blocks on the board.
 - **Reviewer** (`review`) judges the supplied diff or draft report against the Task and amendments. It can consult other files, including run logs and board files, before reporting findings.
 - **Reader** (`agent`) answers a one-off prompt and can consult files outside the checkout. Planners use readers for fresh reads and exploration.
