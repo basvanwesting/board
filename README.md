@@ -171,7 +171,7 @@ For unattended workers, Board passes no `danger` flag to any harness. Where a wo
 - **Codex**: Board passes --approve-for-me and -c sandbox_workspace_write.network_access=true on start and resume, relying on Codex's automatic approval review and any `writable_roots` in the user's own `~/.codex/config.toml` (trialled on 2026-12-14 with Codex 0.175.0 across checkout and linked-worktree commits, `board` pushes, `board review <id>` state-dir probes with stub reviewers, review session records and resumed sessions; each out-of-workspace write hits a sandbox refusal first and succeeds on automatic-approval retry unless pre-authorized in `~/.codex/config.toml`).
 - **Antigravity**: Antigravity selects Auto after login. Board adds its board-data clone to the workspace and grants `command(board)`, `read_file(/)` and `write_file(/)` on each turn. The prompt directs Antigravity to request terminal sandbox bypass on the first attempt for each command that writes Git metadata, runs board or invokes the project toolchain. Auto command review stays enabled.
 
-In briefs 112 and 113 on Antigravity 1.5.27, three workers stopped at their first read when the sandbox hid the board clone. With the clone added, three workers each obtained a cross-supplier review, committed and reported after retrying the board write. A deny rule used in those trials blocked a direct push. [Worker trials](SPEC.md#commands)
+Each of these flags and harness-specific prompt lines, with the harness version and the brief of the trial behind it: [Harness flags and prompt lines](SPEC.md#harness-flags-and-prompt-lines).
 
 ### The roster
 
