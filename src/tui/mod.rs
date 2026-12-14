@@ -823,11 +823,16 @@ mod tests {
     #[test]
     fn a_worker_answers_its_jobs_until_one_panics_and_then_says_so() {
         let (messages, inbox) = mpsc::channel();
+        let (ready_to_panic, queued) = mpsc::channel();
         let mut jobs_run = 0;
         let (jobs, worker) = spawn_worker(
             move |_| {
                 jobs_run += 1;
-                assert!(jobs_run < 2, "a bug in the second job");
+                if jobs_run == 2 {
+                    // Keep the job queue open until the third job is queued.
+                    queued.recv().unwrap();
+                    panic!("a bug in the second job");
+                }
                 Event::Fetched(Fetched::Busy)
             },
             messages,
@@ -835,6 +840,7 @@ mod tests {
         for _ in 0..3 {
             jobs.send(Job::Fetch).unwrap();
         }
+        ready_to_panic.send(()).unwrap();
         assert!(matches!(
             inbox.recv(),
             Ok(Message::Event(Event::Fetched(Fetched::Busy)))
