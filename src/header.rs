@@ -131,16 +131,6 @@ impl Header {
             .retain(|line| key_of(raw::content(line)) != Some(key.as_bytes()));
     }
 
-    /// Gives every line with key `old` the key `new`; the rest of the line,
-    /// value and terminator, keeps its bytes.
-    pub(crate) fn rename(&mut self, old: &str, new: &str) {
-        for line in &mut self.lines {
-            if key_of(raw::content(line)) == Some(old.as_bytes()) {
-                line.splice(..old.len(), new.bytes());
-            }
-        }
-    }
-
     /// Puts the lines in the order of `table`: each known key at its place
     /// in it, then the keys it does not know, in the order found. Stable,
     /// so a key written twice keeps its two lines in their order. A header

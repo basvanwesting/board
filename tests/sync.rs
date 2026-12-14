@@ -530,7 +530,7 @@ fn an_item_without_a_group_takes_every_item_command() {
         assert!(
             ran.stderr
                 .lines()
-                .all(|line| line.ends_with("gives it `group: Default`")),
+                .all(|line| line.ends_with("no `group:` line, or an empty one")),
             "{ran:?}"
         );
         String::from_utf8(ran.stdout).unwrap()
@@ -650,7 +650,7 @@ fn lint_findings_after_a_write_are_notes() {
         (
             0,
             &b"b1\n"[..],
-            "board: lint: proj/chores/c1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`\n"
+            "board: lint: proj/chores/c1.md: no `group:` line, or an empty one\n"
         )
     );
 }
@@ -716,19 +716,25 @@ fn a_file_made_by_hand_raises_the_next_id() {
     assert_eq!(a.board(&["add", "backlog", "x"]).ok(), "b41\n");
 }
 
-/// An id only the old list file's history holds stays used.
+/// An id only the old list file's history holds stays used and can still
+/// be a prerequisite.
 #[test]
 fn an_id_that_only_a_list_file_ever_held_stays_used() {
     let world = World::new();
     let b = world.b();
-    b.write("proj/chores.md", "## g\n- c7 done long ago. Check: x\n");
+    b.write("proj/chores.md", "## g\n- c7\n");
     b.commit_and_push("the list");
-    b.git(&b.data(), ["rm", "-q", "proj/chores.md"]);
-    b.commit_and_push("converted");
-    assert_eq!(
-        world.a().board(&["add", "chore", "x", "--group", "g"]).ok(),
-        "c8\n"
-    );
+    converted(&b, "proj/chores.md");
+
+    let a = world.a();
+    a.board_with_input(
+        &["new", "brief", "x", "--light", "--body"],
+        b"# x\n\n## Task\n\nDo x.\n",
+    )
+    .ok();
+    a.board(&["queue", "1", "--after", "c7"]).ok();
+    assert_eq!(on_remote(&world, "proj/briefs/1-x.md", "after: c7\n"), 1);
+    assert_eq!(a.board(&["add", "chore", "x", "--group", "g"]).ok(), "c8\n");
 }
 
 /// The old list file taken out, as its conversion to item files does: the
@@ -1260,10 +1266,8 @@ fn by_hand(id: &str, title: &str) -> String {
 }
 
 /// Every write commits the board files changed by hand first, in every
-/// project: an edited item, a well-named file added by hand. The tool gives
-/// no id: a file's name is its id, and a list file of the old kind is
-/// committed too, for `migrate` to convert. What is not the board's (a
-/// misnamed file, a copy) stays untracked.
+/// project: an edited item, a well-named file added by hand. A misnamed
+/// file and a copy stay untracked.
 #[test]
 fn hand_edits_are_committed_and_a_misnamed_file_is_not() {
     let world = World::new();
@@ -1273,7 +1277,6 @@ fn hand_edits_are_committed_and_a_misnamed_file_is_not() {
     a.write("proj/chores/c1.md", &edited);
     a.write("shop/backlog/b7.md", by_hand("b7", "typed"));
     a.write("proj/backlog/notes.md", "not an item\n");
-    a.write("shop/chores.md", "- c9 the old kind\n");
     a.write("README.md", "notes\n");
     a.write("proj/briefs/128-x.md.local", "a copy\n");
     let ran = a.board(&["add", "backlog", "x"]);
@@ -1296,10 +1299,6 @@ fn hand_edits_are_committed_and_a_misnamed_file_is_not() {
         by_hand("b7", "typed")
     );
     assert_eq!(
-        text(world.remote_file("shop/chores.md")),
-        "- c9 the old kind\n"
-    );
-    assert_eq!(
         world.remote_log()[..2],
         ["proj: add b1", "board: hand edits"]
     );
@@ -1315,6 +1314,24 @@ fn hand_edits_are_committed_and_a_misnamed_file_is_not() {
         a.status(),
         "?? README.md\n?? proj/backlog/notes.md\n?? proj/briefs/128-x.md.local\n"
     );
+}
+
+#[test]
+fn sync_leaves_a_retired_list_file_untracked() {
+    let world = World::new();
+    let a = world.a();
+    let path = "proj/chores.md";
+    let contents = "- c9\n";
+    let before = a.main();
+    a.write(path, contents);
+
+    assert_eq!(a.board(&["sync"]).ok(), "synced\n");
+    assert_eq!(a.board_in(&a.data(), &["sync"]).ok(), "synced\n");
+    assert_eq!(a.main(), before);
+    assert_eq!(world.remote_main(), before);
+    assert_eq!(world.remote_file(path), None);
+    assert_eq!(a.status(), "?? proj/chores.md\n");
+    assert_eq!(text(a.file(path)), contents);
 }
 
 /// Both clones changed items: each item is its own file, so edits of

@@ -114,11 +114,7 @@ impl fmt::Display for Problem {
                 "header id `{}` differs from the file name's {name}",
                 found.escape_debug()
             ),
-            // The finding a file from before groups on the backlog gives:
-            // it names the command that fixes them all at once.
-            Problem::MissingKey("group") => f.write_str(
-                "no `group:` line, or an empty one; `board migrate` gives it `group: Default`",
-            ),
+            Problem::MissingKey("group") => f.write_str("no `group:` line, or an empty one"),
             Problem::MissingKey(key) => write!(f, "no `{key}:` line"),
             Problem::NoTitle => f.write_str("no `# ` title line after the header"),
             Problem::BadAfter(found) => write!(
@@ -196,13 +192,8 @@ fn items(project: &Project, kind: ListKind, findings: &mut Vec<Finding>) {
                 problem,
             });
         };
-        // An item without a group is a finding, not a refusal: it is listed
-        // under the empty name, so it is seen, and every command works on
-        // it. Rejected: refusing commands until `migrate`, as a list file
-        // is refused; that refusal is for a board that would look empty and
-        // a write landing beside items the tool cannot see, and neither
-        // holds here. An old order key is no finding either: a key the tool
-        // does not know.
+        // Items without a group still appear under the empty group name,
+        // so commands can work with them and lint reports the missing key.
         for key in ["id", "group", "created"] {
             let missing = match key {
                 // An empty value lists as a missing one does.
@@ -538,13 +529,12 @@ mod tests {
         assert_eq!(
             lines(&project),
             [
-                "shop/chores/c1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`",
+                "shop/chores/c1.md: no `group:` line, or an empty one",
                 "shop/chores/c1.md: no `created:` line",
                 "shop/backlog/b1.md: no `id:` line",
-                "shop/backlog/b1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`",
+                "shop/backlog/b1.md: no `group:` line, or an empty one",
                 "shop/backlog/b1.md: no `created:` line",
-                "shop/backlog/b2.md: no `group:` line, or an empty one; `board migrate` gives it \
-                 `group: Default`",
+                "shop/backlog/b2.md: no `group:` line, or an empty one",
             ]
         );
     }

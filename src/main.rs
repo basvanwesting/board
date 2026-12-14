@@ -292,16 +292,6 @@ enum Command {
         #[arg(long, requires = "brief", value_name = "SUPPLIER")]
         not_supplier: Option<String>,
     },
-    /// Convert the project's chores.md and backlog.md, the storage before item files, to a file per item, and bring the item files up to date (a `group:` line on each, no `order:`), in one write; while a list file is there every other command is refused on the project
-    Migrate,
-    /// Rewrite the briefs of every project of the clone, in every status
-    /// directory, to the header names `builder:`, `build-reviewer:` and
-    /// `tier:` (from `agent:`, `reviewer:` and `worker:`) and the header's
-    /// one order, in one commit;
-    /// once, after installing the board that reads the new names. Refused,
-    /// nothing written, while a brief has both an old name and its new one.
-    /// Needs no project
-    MigrateBriefs,
 }
 
 #[derive(Args)]
@@ -592,8 +582,6 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         }
         Some(Command::Retitle { id, text, check }) => retitle(id, text, check)?,
         Some(Command::Sync) => Run::Sync,
-        Some(Command::Migrate) => Run::Migrate,
-        Some(Command::MigrateBriefs) => Run::MigrateBriefs,
         Some(Command::Agents) => Run::Agents,
         Some(Command::Agent {
             name,
@@ -676,9 +664,6 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             return line(answer);
         }
         _ => {}
-    }
-    if matches!(command, Run::MigrateBriefs) {
-        return line(Board::migrate_briefs(&env, &*notes)?);
     }
     // The one command the board-data clone itself takes (`Board::sync_in_clone`).
     if matches!(command, Run::Sync) && Board::sync_in_clone(&env, &*notes)? {
@@ -791,8 +776,7 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             board.sync()?;
             line("synced".to_owned())
         }
-        Run::Migrate => line(board.migrate()?),
-        Run::Agents | Run::Agent(..) | Run::MigrateBriefs => {
+        Run::Agents | Run::Agent(..) => {
             unreachable!("run above, before the board is opened")
         }
         Run::Lint => {
@@ -880,9 +864,6 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Next) => needs_remote("next"),
         Some(Command::Run { resume: None, .. }) => needs_remote("run"),
         Some(Command::Run { .. }) => hands_off("run --continue"),
-        Some(Command::MigrateBriefs) => Err(Error::Usage(
-            "migrate-briefs --local: it needs the remote; run it without --local".to_owned(),
-        )),
         Some(Command::Sync) => Err(Error::Usage(
             "sync --local: sync is the command that publishes what --local left on the clone; \
              run it without --local"
@@ -915,8 +896,7 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
             | Command::Drop { .. }
             | Command::Retitle { .. }
             | Command::Group { .. }
-            | Command::After { .. }
-            | Command::Migrate,
+            | Command::After { .. },
         ) => Ok(()),
     }
 }
@@ -963,8 +943,6 @@ enum Run {
     Retitle(ListId, Option<Line>, Option<CheckChange>),
     RetitleTalk(TalkId, Line),
     Sync,
-    Migrate,
-    MigrateBriefs,
     Agents,
     Agent(Pick, String),
     Review {
@@ -1263,7 +1241,6 @@ mod local {
             "after c12 --none --local",
             "done c12 --local",
             "drop b41 --local",
-            "migrate --local",
         ] {
             assert_eq!(refused(line), None, "{line}");
         }

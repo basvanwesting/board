@@ -298,7 +298,7 @@ impl Source {
         }
     }
 
-    /// The list file the rows are of; `None` for briefs and talks.
+    /// The item list for these rows, or `None` for briefs and talks.
     pub fn list(self) -> Option<ListKind> {
         match self {
             Source::OpenTalks

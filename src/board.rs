@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -16,7 +15,6 @@ use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom,
 use crate::item::{Body, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
-use crate::migrate;
 use crate::ops::{
     self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore, Planning, Queueing,
 };
@@ -152,9 +150,7 @@ impl Board {
     /// the write with no command, lint left out (owner, 2026-11-27: "make
     /// board sync the one exception to the refusal in the clone root, and
     /// print no lint there"; lint is per project, and a sync covers the
-    /// whole clone). The refusal of a project with a list file of the older
-    /// storage is left out with it: it is per project too, and a list a hand
-    /// edit left is committed as any write of another project commits it.
+    /// whole clone).
     /// `false` when the command does not run in the clone, for
     /// [`Board::open`] to take it from there.
     pub fn sync_in_clone(env: &Env, notes: &dyn Fn(Note)) -> Result<bool, Error> {
@@ -168,73 +164,6 @@ impl Board {
             sync::Run::Sync { lint: None },
         )?;
         Ok(true)
-    }
-
-    /// Rewrites the briefs of every project of the clone to talk t58's
-    /// header names and order, in one write: the one-off upgrade after the
-    /// install (owner, 2026-12-12, brief 142: "All other macines are not
-    /// active, so you can rename the meta on the board-data in one go").
-    /// Ordinary writes and reads know the new names only. Refused, nothing
-    /// written, while a brief carries an old key beside its new name: which
-    /// of the two holds is a person's call. Runs anywhere, the clone's root
-    /// included, as it is no project's. Rejected: an option of `migrate`,
-    /// which converts one project's list files.
-    pub fn migrate_briefs(env: &Env, notes: &dyn Fn(Note)) -> Result<String, Error> {
-        let root = env.cwd.join(&env.root);
-        let refusal = |projects: &[Project]| {
-            let twice: Vec<String> = projects
-                .iter()
-                .flat_map(Project::renamed_twice)
-                .map(|(path, old, new)| format!("\n  {path}: both `{old}:` and `{new}:`"))
-                .collect();
-            (!twice.is_empty()).then(|| {
-                Error::Refused(format!(
-                    "migrate-briefs: nothing rewritten; keep one of the two lines in each, \
-                     `board sync` to publish that, then run it again:{}",
-                    twice.concat()
-                ))
-            })
-        };
-        // Asked of the clone's files and of the remote's tip first: a write
-        // commits the hand edits and pushes what it built even when its
-        // command refuses. Asked again in the write, of the commit it
-        // applies to; between the two only another machine's push could
-        // bring one, and none writes while this one-off runs.
-        let mut on_disk = Vec::new();
-        let entries = fs::read_dir(&root).map_err(|source| Error::io("read", &root, source))?;
-        for entry in entries {
-            let entry = entry.map_err(|source| Error::io("read", &root, source))?;
-            if entry.path().is_dir()
-                && let Some(name) = entry.file_name().to_str().and_then(ProjectName::parse)
-            {
-                on_disk.push(Project::load(&root, &name)?);
-            }
-        }
-        on_disk.extend(sync::fetched_projects(&root, "migrate-briefs", notes)?);
-        if let Some(refused) = refusal(&on_disk) {
-            return Err(refused);
-        }
-        let apply = |projects: &mut [Project]| {
-            if let Some(refused) = refusal(projects) {
-                return Err(refused);
-            }
-            let rewritten: usize = projects
-                .iter_mut()
-                .map(Project::rewrite_brief_headers)
-                .sum();
-            let said = format!(
-                "rewrote {rewritten} brief{}",
-                if rewritten == 1 { "" } else { "s" }
-            );
-            Ok((said.clone(), said))
-        };
-        let value = sync::write(
-            &root,
-            "migrate-briefs",
-            notes,
-            sync::Run::Clone { apply: &apply },
-        )?;
-        Ok(value.expect("a write that runs a command gives its value"))
     }
 
     pub fn project(&self) -> &ProjectName {
@@ -252,46 +181,9 @@ impl Board {
         &self.root
     }
 
-    /// The project from the files, refused while it has a list file of the
-    /// older storage: every read goes through here.
+    /// The project as it appears in the working tree.
     pub(crate) fn load(&self) -> Result<Project, Error> {
-        let project = Project::load(&self.root, &self.project)?;
-        project.refuse_old_lists()?;
-        Ok(project)
-    }
-
-    /// Converts the project's list files of the older storage to item
-    /// files and brings the item files up to date, in one write; the one
-    /// command a project with a list file takes.
-    pub fn migrate(&self) -> Result<String, Error> {
-        let now = now()?;
-        let apply = |tx: &mut sync::Tx| {
-            let migrated = migrate::migrate(&mut tx.project, now).map_err(|unplaced| {
-                let lines: Vec<String> =
-                    unplaced.iter().map(|line| format!("\n  {line}")).collect();
-                Error::Refused(format!(
-                    "migrate: nothing converted; fix these lines by hand and run it again:{}",
-                    lines.concat()
-                ))
-            })?;
-            if migrated.is_nothing() {
-                // Nothing changed, so nothing is committed under a subject.
-                return Ok(("nothing to migrate".to_owned(), String::new()));
-            }
-            Ok((migrated.to_string(), migrated.to_string()))
-        };
-        let value = sync::write(
-            &self.root,
-            "migrate",
-            &*self.notes,
-            sync::Run::Command {
-                project: &self.project,
-                kind: sync::Kind::LocalFirst,
-                local: self.local,
-                apply: &apply,
-            },
-        )?;
-        Ok(value.expect("a write that runs a command gives its value"))
+        Project::load(&self.root, &self.project)
     }
 
     /// The TUI's background fetch, to run on a thread of its own.
@@ -965,10 +857,6 @@ impl Board {
     /// The write loop with no command: hand edits committed, and the clone
     /// and the remote on the same commit. Without the remote the commits
     /// stay on the clone and it is [`Error::NeedsRemote`].
-    ///
-    /// Refused, as every command but `migrate`, for a project with a list
-    /// file of the older storage, before and after: one the sync brought in
-    /// is said at once.
     pub fn sync(&self) -> Result<(), Error> {
         self.load()?;
         sync::write::<()>(
@@ -998,20 +886,15 @@ impl Board {
         self.command(what, sync::Kind::LocalFirst, apply)
     }
 
-    /// A write that runs a command; `what` names it in an error. Refused for
-    /// a project with a list file of the older storage, in the files and in
-    /// the commit it applies to: one can come in with the merge.
+    /// A write that runs a command; `what` names it in an error.
     fn command<T>(
         &self,
         what: &str,
         kind: sync::Kind,
         apply: sync::Apply<'_, T>,
     ) -> Result<T, Error> {
+        // Surface worktree read errors before sync absorbs hand edits.
         self.load()?;
-        let guarded = |tx: &mut sync::Tx| {
-            tx.project.refuse_old_lists()?;
-            apply(tx)
-        };
         let value = sync::write(
             &self.root,
             what,
@@ -1020,7 +903,7 @@ impl Board {
                 project: &self.project,
                 kind,
                 local: self.local,
-                apply: &guarded,
+                apply,
             },
         )?;
         Ok(value.expect("a write that runs a command gives its value"))

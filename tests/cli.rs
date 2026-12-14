@@ -400,9 +400,9 @@ fn lint_prints_a_line_per_finding_and_exits_1() {
     assert_eq!(
         a.board(&["lint"]).out(1),
         "\
-proj/chores/c1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`
+proj/chores/c1.md: no `group:` line, or an empty one
 proj/chores/c2.md: header id `c3` differs from the file name's c2
-proj/backlog/b1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`
+proj/backlog/b1.md: no `group:` line, or an empty one
 proj/backlog/b1.md: no `# ` title line after the header
 proj/briefs/127-search.md: unknown status `strated`; a brief outside briefs/parked/ and briefs/done/ is draft, queued, started, blocked or reported
 proj/briefs/128-export.md: header id `129` differs from the file name's 128
@@ -423,7 +423,7 @@ fn lint_is_about_this_project_only() {
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
     assert_eq!(
         a.board(&["--board", "shop", "lint"]).out(1),
-        "shop/chores/c1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`\n"
+        "shop/chores/c1.md: no `group:` line, or an empty one\n"
     );
 }
 
@@ -737,7 +737,7 @@ fn the_board_data_clone_gives_no_project() {
         // Named, the board is read from there like from anywhere.
         assert_eq!(
             a.board_in(&directory, &["--board", "shop", "lint"]).out(1),
-            "shop/chores/c1.md: no `group:` line, or an empty one; `board migrate` gives it `group: Default`\n"
+            "shop/chores/c1.md: no `group:` line, or an empty one\n"
         );
     }
 

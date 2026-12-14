@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// The two list files of a project.
+/// The two item lists of a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ListKind {
     Chores,
@@ -31,8 +31,7 @@ impl ListKind {
     }
 
     /// The single file the kind's items were in before they were files of
-    /// their own (2026-11-25): its history still holds ids ever used, and
-    /// `migrate` converts one still there.
+    /// their own (2026-11-25): its history still holds ids ever used.
     pub const fn file_name(self) -> &'static str {
         match self {
             ListKind::Chores => "chores.md",

@@ -289,68 +289,6 @@ fn every_write_keeps_the_brief_header_in_its_one_order() {
     expect("done/", &want);
 }
 
-/// After `migrate-briefs`, `run --continue` on a brief an older binary
-/// started (its `agent:`) continues that run.
-#[test]
-fn continue_after_migrate_briefs_resumes_the_run_an_older_binary_started() {
-    let world = World::new();
-    let a = world.a();
-    a.write("agents.md", ROSTER);
-    a.write(
-        "proj/briefs/1-fix-it.md",
-        format!(
-            "id: 1\nstatus: started\nbase: abc\ncreated: 2026-12-12T08:42:05Z\n\
-             queued: 2026-12-12T08:43:00Z\nstarted: 2026-12-12T08:43:08Z\n\
-             agent: codex-std\nrun: th-old\n\n{SECTIONS}"
-        ),
-    );
-    a.commit_and_push("an older binary's run");
-    assert_eq!(a.board(&["migrate-briefs"]).ok(), "rewrote 1 brief\n");
-    let bin = bin(&world);
-    fake(&bin, "codex");
-    act(&bin, "codex", 1, Some("report"));
-    let ran = board_run(&a, &bin, &["--continue", "1", "finish"]);
-    assert_eq!(ran.code, 0, "{ran:?}");
-    let all = launches(&bin, "codex");
-    assert_eq!(all.len(), 1, "{all:?}");
-    assert!(all[0].iter().any(|arg| arg == "resume"), "{all:?}");
-    assert_eq!(all[0][all[0].len() - 2], "th-old");
-    let text = brief(&world, 1);
-    assert_eq!(header(&text, "builder").as_deref(), Some("codex-std"));
-    assert_eq!(header(&text, "agent"), None);
-}
-
-/// After `migrate-briefs`, a brief an older binary queued with `worker:
-/// deep` asks for `tier: deep` and is claimed at that tier.
-#[test]
-fn a_migrated_worker_key_is_the_tier_run_claims_at() {
-    let world = World::new();
-    let a = world.a();
-    a.write("agents.md", ROSTER);
-    a.write(
-        "proj/briefs/1-fix-it.md",
-        format!(
-            "id: 1\nstatus: queued\nbase: abc\nworker: deep\n\
-             created: 2026-12-12T08:42:05Z\nqueued: 2026-12-12T08:43:00Z\n\n{SECTIONS}"
-        ),
-    );
-    a.commit_and_push("an older binary's queue");
-    assert_eq!(a.board(&["migrate-briefs"]).ok(), "rewrote 1 brief\n");
-    assert_eq!(header(&brief(&world, 1), "tier").as_deref(), Some("deep"));
-    assert_eq!(header(&brief(&world, 1), "worker"), None);
-    let bin = bin(&world);
-    for harness in ["claude", "codex", "agy"] {
-        fake(&bin, harness);
-    }
-    act(&bin, "agy", 1, Some("report"));
-    let ran = board_run(&a, &bin, &[]);
-    assert_eq!(ran.code, 0, "{ran:?}");
-    assert_eq!(
-        header(&brief(&world, 1), "builder").as_deref(),
-        Some("agy-deep")
-    );
-}
-
 #[test]
 fn historical_reviewer_headers_survive_the_full_brief_lifecycle() {
     let world = World::new();

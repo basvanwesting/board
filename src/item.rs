@@ -27,7 +27,7 @@
 //! easier"): one rule for both lists, and `Default` is where an item lands
 //! that was given none. Neither kind has an order key any more (same day:
 //! "these items don't have order"); a file that still has one keeps it as
-//! an unknown key until `migrate` strips it.
+//! an unknown key.
 
 use std::collections::BTreeMap;
 
@@ -37,8 +37,8 @@ use crate::id::{ItemId, ListKind};
 use crate::list::{FindError, Line};
 use crate::raw;
 
-/// The group an item gets when none is given (`add` without `--group`, an
-/// item `migrate` finds without one): an inbox the planner sorts (owner,
+/// The group an item gets when `add` is called without `--group`: an inbox
+/// the planner sorts (owner,
 /// 2026-11-26: "just add "Default" to start with and then the logic is
 /// easier"), for chores and backlog items alike.
 pub const DEFAULT_GROUP: &str = "Default";

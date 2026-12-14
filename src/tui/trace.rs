@@ -1468,10 +1468,7 @@ fn keys(rows: &[Row]) -> Vec<Option<ItemKey>> {
 
 /// The id the CLI reads on a list row's line.
 fn cli_id(kind: ListKind, row: &Row) -> Option<u32> {
-    match crate::list::parse_line(kind, format!("- {}", row.text).as_bytes()) {
-        crate::list::Entry::Item { id, .. } => id,
-        _ => None,
-    }
+    crate::list::parse_line(kind, format!("- {}", row.text).as_bytes())
 }
 
 /// The file a brief's or a talk's row is of, read off the data by the row;

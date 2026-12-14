@@ -35,8 +35,6 @@
 //! and merge the same hand edit a second time.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
-
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, RandomState};
@@ -49,9 +47,9 @@ use crate::git::{Failure, Git, Oid, TreeEntry};
 use crate::harness::probe_write;
 use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListKind, TalkId};
 use crate::lint::{Finding, lint};
-use crate::list::{Entry, IdsExhausted, parse_line};
+use crate::list::{IdsExhausted, parse_line};
 use crate::merge::{LocalCopy, merge_trees};
-use crate::project::{BoardPath, FileOf, Project, ProjectName, copy_paths, is_old_list};
+use crate::project::{BoardPath, FileOf, Project, ProjectName, copy_paths};
 use crate::raw;
 use crate::roster;
 
@@ -109,26 +107,7 @@ pub(crate) enum Run<'a, T> {
         local: bool,
         apply: Apply<'a, T>,
     },
-    /// A command on every project of the clone at once, in one commit
-    /// (`migrate-briefs`). [`ROUNDS`] rounds, and it needs the remote as a
-    /// sync does: offline it applies nothing and is refused.
-    Clone { apply: CloneApply<'a, T> },
 }
-
-/// What a write applies: a command on one project, or on the whole clone.
-enum Target<'a, T> {
-    Project(&'a ProjectName, Apply<'a, T>),
-    Clone(CloneApply<'a, T>),
-}
-
-// Not derived: that would ask `T: Clone`.
-impl<T> Clone for Target<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Target<'_, T> {}
 
 /// Merges of a file saved during the write before the fast-forward is given
 /// up on. A save is a person's or an agent's, so a few are plenty; a loop
@@ -244,11 +223,6 @@ impl Offline {
 /// A command: its edit of the project, its value and the subject of its
 /// commit, or a refusal. It may run more than once, once per round.
 pub(crate) type Apply<'a, T> = &'a dyn Fn(&mut Tx) -> Result<(T, String), Error>;
-
-/// A command on every project of the clone ([`Run::Clone`]): the projects
-/// with a brief, as the commit the round builds on has them. Its value, and
-/// the subject of its commit.
-pub(crate) type CloneApply<'a, T> = &'a dyn Fn(&mut [Project]) -> Result<(T, String), Error>;
 
 /// One run of a command, on the project as the commit `base` has it.
 pub(crate) struct Tx<'a> {
@@ -474,9 +448,8 @@ fn item_mark(
 /// The highest id the kind's old list file (`chores.md`, `backlog.md`) ever
 /// held, in the history of `commit`; `None` when it held none.
 ///
-/// A board converted to item files (`migrate`) has the ids of its items done
-/// before the conversion only there. An added or removed line is read by
-/// the one list-line parser, so "the id of a line" has one definition.
+/// Keep this scan after retiring list files: items deleted before item
+/// files existed have no other record for allocation or `--after`.
 fn list_mark(
     git: &Git,
     commit: &Oid,
@@ -494,10 +467,7 @@ fn list_mark(
             let line = content
                 .strip_prefix(b"+")
                 .or_else(|| content.strip_prefix(b"-"))?;
-            match parse_line(kind, line) {
-                Entry::Item { id, .. } => id,
-                Entry::Heading(_) | Entry::Text(_) => None,
-            }
+            parse_line(kind, line)
         })
         .max())
 }
@@ -679,13 +649,7 @@ fn write_waiting<T>(
             kind,
             local,
             apply,
-        } => (
-            kind,
-            local,
-            Some(Target::Project(project, apply)),
-            Some(project),
-        ),
-        Run::Clone { apply } => (Kind::Refereed, false, Some(Target::Clone(apply)), None),
+        } => (kind, local, Some((project, apply)), Some(project)),
     };
     // `--local` runs no round, so it takes the offline path below as a
     // write whose fetch failed does, without trying the fetch. Refereed
@@ -717,8 +681,7 @@ fn write_waiting<T>(
         kind,
     };
 
-    // A sync, and a command on the whole clone, need the remote.
-    let is_sync = !matches!(apply, Some(Target::Project(..)));
+    let is_sync = apply.is_none();
     let mut apply = apply;
     // Every round whose push failed: each may have reached the remote all
     // the same.
@@ -808,11 +771,6 @@ fn write_waiting<T>(
                 .commit("refs/remotes/origin/main")
                 .map_err(git_error)?
                 .unwrap_or_else(|| main.clone());
-            // A command on the whole clone is refused offline: nothing of
-            // it stays on the clone.
-            if matches!(apply, Some(Target::Clone(_))) {
-                apply = None;
-            }
             build(&ctx, &main, &upstream, Some(offline), apply)?
         }
     };
@@ -1007,15 +965,13 @@ fn check(root: &Path, git: &Git) -> Result<(), Error> {
 /// in it, and the fast-forward to the result could not bring that file up
 /// to date. Only the board's paths (the one grammar decides): a conflict
 /// copy, a note or a misnamed brief stays out, and nothing else that is
-/// staged is committed with them. And a list file of the older storage:
-/// `migrate` converts the commit, so a list fixed by hand after a refusal
-/// has to be in it.
+/// staged is committed with them.
 fn absorb(git: &Git) -> Result<(), Error> {
     let changed: Vec<String> = git
         .changed_paths()
         .map_err(git_error)?
         .into_iter()
-        .filter(|path| BoardPath::parse(path).is_some() || is_old_list(path))
+        .filter(|path| BoardPath::parse(path).is_some())
         .collect();
     if changed.is_empty() {
         return Ok(());
@@ -1068,32 +1024,12 @@ fn build<T>(
     main: &Oid,
     upstream: &Oid,
     offline: Option<&Offline>,
-    apply: Option<Target<'_, T>>,
+    apply: Option<(&ProjectName, Apply<'_, T>)>,
 ) -> Result<Built<T>, Error> {
     let base = integrate(ctx, main, upstream)?;
     let (tip, outcome) = match apply {
         None => (base, None),
-        Some(Target::Clone(apply)) => {
-            let mut projects = projects_at(ctx, &base)?;
-            match apply(&mut projects) {
-                Ok((value, _)) if !projects.iter().any(Project::has_changes) => {
-                    (base, Some(Ok(value)))
-                }
-                Ok((value, subject)) => (
-                    commit(
-                        ctx.root,
-                        ctx.git,
-                        &base,
-                        &projects.iter().collect::<Vec<_>>(),
-                        &format!("board: {subject}\n\nBoard-Run: {}", ctx.run),
-                    )?,
-                    Some(Ok(value)),
-                ),
-                Err(refusal @ Error::Refused(_)) => (base, Some(Err(refusal))),
-                Err(error) => return Err(error),
-            }
-        }
-        Some(Target::Project(project, apply)) => {
+        Some((project, apply)) => {
             let mut tx = Tx {
                 project: Project::load_commit(ctx.root, project, &base)?,
                 git: ctx.git,
@@ -1112,7 +1048,7 @@ fn build<T>(
                         ctx.root,
                         ctx.git,
                         &base,
-                        &[&tx.project],
+                        &tx.project,
                         &format!("{project}: {subject}\n\nBoard-Run: {}", ctx.run),
                     )?,
                     Some(Ok(value)),
@@ -1125,47 +1061,6 @@ fn build<T>(
         }
     };
     Ok(Built { tip, outcome })
-}
-
-/// Every project that has a brief at `base`, loaded at it: what a command
-/// on the whole clone works on.
-fn projects_at(ctx: &Ctx<'_>, base: &Oid) -> Result<Vec<Project>, Error> {
-    projects_in(ctx.root, ctx.git, base)
-}
-
-fn projects_in(root: &Path, git: &Git, base: &Oid) -> Result<Vec<Project>, Error> {
-    let names: BTreeSet<ProjectName> = git
-        .tree(base)
-        .map_err(git_error)?
-        .keys()
-        .filter_map(|path| match BoardPath::parse(path)? {
-            BoardPath::Brief { project, .. } => Some(project),
-            _ => None,
-        })
-        .collect();
-    names
-        .iter()
-        .map(|name| Project::load_commit(root, name, base))
-        .collect()
-}
-
-/// The projects with a brief as the remote has them now, fetched under the
-/// clone's lock: what `migrate-briefs` checks before its write, as a write
-/// publishes the clone's hand edits even when its command refuses.
-pub(crate) fn fetched_projects(
-    root: &Path,
-    what: &str,
-    notes: &dyn Fn(Note),
-) -> Result<Vec<Project>, Error> {
-    let git = Git::at(root);
-    let _lock = lock(root, notes)?;
-    check(root, &git)?;
-    git.fetch()
-        .map_err(|failure| Error::NeedsRemote(format!("{what}: {failure}")))?;
-    match git.commit("refs/remotes/origin/main").map_err(git_error)? {
-        Some(upstream) => projects_in(root, &git, &upstream),
-        None => Ok(Vec::new()),
-    }
 }
 
 /// The commit that has both `main` and `upstream`: one of the two when it
@@ -1223,27 +1118,16 @@ fn commit(
     root: &Path,
     git: &Git,
     base: &Oid,
-    projects: &[&Project],
+    project: &Project,
     message: &str,
 ) -> Result<Oid, Error> {
     let mut files = Vec::new();
-    for project in projects {
-        for path in project.changed_paths() {
-            let entry = match project.bytes(&path) {
-                Some(bytes) => Some(TreeEntry::file(git.hash_object(&bytes).map_err(git_error)?)),
-                None => None,
-            };
-            files.push((path.to_string(), entry));
-        }
-        // The list files `migrate` converted: deleted in the same commit
-        // that adds their items.
-        files.extend(
-            project
-                .old_lists
-                .iter()
-                .filter(|list| list.converted)
-                .map(|list| (list.path.clone(), None)),
-        );
+    for path in project.changed_paths() {
+        let entry = match project.bytes(&path) {
+            Some(bytes) => Some(TreeEntry::file(git.hash_object(&bytes).map_err(git_error)?)),
+            None => None,
+        };
+        files.push((path.to_string(), entry));
     }
     let tree = write_tree(root, git, base, &files)?;
     git.commit_tree(&tree, &[base], message).map_err(git_error)
@@ -1360,9 +1244,7 @@ fn deleted_since_absorb(ctx: &Ctx<'_>) -> Result<bool, Error> {
         .changed_paths()
         .map_err(git_error)?
         .iter()
-        .any(|path| {
-            (BoardPath::parse(path).is_some() || is_old_list(path)) && !ctx.root.join(path).exists()
-        }))
+        .any(|path| BoardPath::parse(path).is_some() && !ctx.root.join(path).exists()))
 }
 
 fn git_error(failure: Failure) -> Error {

@@ -402,10 +402,7 @@ impl std::error::Error for InvalidSlug {}
 /// the clone's root (owner, 2026-12-07: board-data; the place in it is the
 /// planner's). In the grammar like the others, so a hand edit of it is
 /// committed by the next write of any project and a sync, and a roster
-/// changed on two clones is merged as a brief is. Rejected: a fourth
-/// project-less path kind beside the grammar, as the list files of the
-/// older storage are (`is_old_list`): each such kind is one more check in
-/// every place that asks which paths are the board's.
+/// changed on two clones is merged as a brief is.
 ///
 /// Anything else in the repo is not the board's: never committed by the tool,
 /// never merged.
@@ -476,17 +473,6 @@ impl Place {
             Place::Done => "done/",
         }
     }
-}
-
-/// Whether `path` is `<project>/chores.md` or `<project>/backlog.md`, a list
-/// file of the storage before item files: outside the board's grammar, but
-/// committed when changed by hand and kept over a delete in a merge, so
-/// that the list `migrate` converts is the one in the files.
-pub(crate) fn is_old_list(path: &str) -> bool {
-    path.split_once('/').is_some_and(|(project, rest)| {
-        ProjectName::parse(project).is_some()
-            && ListKind::ALL.iter().any(|kind| rest == kind.file_name())
-    })
 }
 
 impl BoardPath {
@@ -700,10 +686,6 @@ pub struct Project {
     /// outside the path grammar, as paths relative to the board-data root.
     /// The tool does not sync them; lint says so.
     pub(crate) misnamed: Vec<String>,
-    /// `<project>/chores.md` and `<project>/backlog.md`, the one file per
-    /// kind of the storage before item files, when one is there: only
-    /// `migrate` works on such a project ([`Project::refuse_old_lists`]).
-    pub(crate) old_lists: Vec<OldList>,
     /// The local versions of briefs and items that lost to the remote's in
     /// a merge (`<path>.local`, `.local2`, …), as paths relative to the
     /// board-data root with what they are of. Untracked, so only a load
@@ -714,79 +696,10 @@ pub struct Project {
     pub(crate) changed: BTreeSet<BoardPath>,
 }
 
-/// A list file of the storage before item files, as a load found it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OldList {
-    pub(crate) kind: ListKind,
-    /// Relative to the board-data root.
-    pub(crate) path: String,
-    pub(crate) bytes: Vec<u8>,
-    /// Converted by `migrate`: the write deletes it.
-    pub(crate) converted: bool,
-}
-
-impl OldList {
-    fn new(kind: ListKind, path: String, bytes: Vec<u8>) -> OldList {
-        OldList {
-            kind,
-            path,
-            bytes,
-            converted: false,
-        }
-    }
-}
-
 impl Project {
-    /// Refused while the project has a list file of the older storage, for
-    /// every command but `migrate`, reads included: this version does not
-    /// read the lists, and a board that looks empty, or a write next to
-    /// items it cannot see, is what the refusal prevents. A list can also
-    /// come back after the migration, from a machine still on the old
-    /// binary; `migrate` then folds it in.
-    pub(crate) fn refuse_old_lists(&self) -> Result<(), Error> {
-        let Some(list) = self.old_lists.first() else {
-            return Ok(());
-        };
-        Err(Error::Refused(format!(
-            "{}: a list file of the older storage, which this version does not read; \
-             run `board migrate` to convert it to item files",
-            list.path
-        )))
-    }
-
     /// Whether a write has something to commit.
     pub(crate) fn has_changes(&self) -> bool {
-        !self.changed.is_empty() || self.old_lists.iter().any(|list| list.converted)
-    }
-
-    /// Each brief, in every place, that carries an old key of talk t58
-    /// beside its new name, with the two names: what stops
-    /// `migrate-briefs`.
-    pub(crate) fn renamed_twice(&self) -> Vec<(BoardPath, &'static str, &'static str)> {
-        self.briefs
-            .iter()
-            .flat_map(|file| {
-                file.brief
-                    .renamed_twice()
-                    .into_iter()
-                    .map(|(old, new)| (file.path(&self.name), old, new))
-            })
-            .collect()
-    }
-
-    /// Rewrites every brief, in every place, that [`Brief::rewritten`]
-    /// changes (talk t58's names and header order), each as a changed file;
-    /// how many.
-    pub(crate) fn rewrite_brief_headers(&mut self) -> usize {
-        let mut rewritten = 0;
-        for file in &mut self.briefs {
-            if let Some(brief) = file.brief.rewritten() {
-                file.brief = brief;
-                self.changed.insert(file.path(&self.name));
-                rewritten += 1;
-            }
-        }
-        rewritten
+        !self.changed.is_empty()
     }
 
     /// A project without files, which is also what a project without a
@@ -799,7 +712,6 @@ impl Project {
             briefs: Vec::new(),
             talks: Vec::new(),
             misnamed: Vec::new(),
-            old_lists: Vec::new(),
             copies: Vec::new(),
             changed: BTreeSet::new(),
         }
@@ -995,15 +907,6 @@ impl Project {
         for dir in DIRS {
             files_below(root, &Path::new(name.as_str()).join(dir), &mut files)?;
         }
-        for kind in ListKind::ALL {
-            let path = format!("{name}/{}", kind.file_name());
-            let file = root.join(&path);
-            match fs::read(&file) {
-                Ok(bytes) => project.old_lists.push(OldList::new(kind, path, bytes)),
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(Error::io("read", &file, source)),
-            }
-        }
         for relative in files {
             // The one path grammar decides what is a brief or an item; this
             // function only knows where they are looked for. A path that is
@@ -1043,7 +946,6 @@ impl Project {
         let dirs = DIRS.map(|dir| format!("{name}/{dir}/"));
         let mut wanted = Vec::new();
         let mut ids = Vec::new();
-        let (mut old_lists, mut old_ids) = (Vec::new(), Vec::new());
         for (id, path) in git.files(commit, name.as_str()).map_err(unreadable)? {
             match BoardPath::parse(&path) {
                 Some(board_path) => {
@@ -1053,24 +955,12 @@ impl Project {
                 None if dirs.iter().any(|dir| path.starts_with(dir.as_str())) => {
                     project.not_the_boards(&path);
                 }
-                None if let Some(kind) = ListKind::ALL
-                    .into_iter()
-                    .find(|kind| path == format!("{name}/{}", kind.file_name())) =>
-                {
-                    old_lists.push((kind, path));
-                    old_ids.push(id);
-                }
                 None => {}
             }
         }
-        ids.extend(old_ids);
-        let mut blobs = git.blobs(&ids).map_err(unreadable)?;
-        let old_blobs = blobs.split_off(wanted.len());
+        let blobs = git.blobs(&ids).map_err(unreadable)?;
         for (path, bytes) in wanted.into_iter().zip(blobs) {
             project.add(path, &bytes);
-        }
-        for ((kind, path), bytes) in old_lists.into_iter().zip(old_blobs) {
-            project.old_lists.push(OldList::new(kind, path, bytes));
         }
         Ok(project.sorted())
     }

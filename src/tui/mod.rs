@@ -138,11 +138,7 @@ struct Files {
 
 impl Files {
     fn load(&self) -> Event {
-        // A list file of the older storage that comes in while the TUI runs
-        // (a sync, a write elsewhere): refused as at the start.
-        match Project::load(&self.root, &self.project)
-            .and_then(|project| project.refuse_old_lists().map(|()| project))
-        {
+        match Project::load(&self.root, &self.project) {
             Ok(project) => Event::Loaded(Box::new(Data::of(&project))),
             Err(error) => Event::LoadFailed(error.to_string()),
         }

@@ -35,7 +35,7 @@ const RUN: &str = "run";
 /// people, then the run id. A key it does not know (a hand's addition)
 /// follows, in the order found. One table, so a new key is placed by
 /// putting it here, not by a list of the keys it goes after at each writer.
-/// Historical reviewer keys keep their positions on ordinary writes and migration.
+/// Historical reviewer keys keep their positions on ordinary writes.
 const ORDER: [&str; 20] = [
     "id",
     "status",
@@ -57,15 +57,6 @@ const ORDER: [&str; 20] = [
     TRIED,
     BUILD_REVIEWER,
     RUN,
-];
-
-/// The keys talks t58 and t59 renamed, old name first: read nowhere but by
-/// [`Brief::rewritten`], the one-off rewrite of the stored briefs
-/// (`migrate-briefs`), so no reader keeps the old names.
-const RENAMED: [(&str, &str); 3] = [
-    ("agent", BUILDER),
-    ("reviewer", BUILD_REVIEWER),
-    ("worker", TIER),
 ];
 
 /// The sections the tool writes entries into, each the place of one
@@ -652,33 +643,6 @@ impl Brief {
     /// Puts the brief first in the queue: `first: <n>`.
     pub(crate) fn set_first(&mut self, counter: u64) {
         self.set(crate::project::FIRST, &counter.to_string());
-    }
-
-    /// The brief with talk t58's names and order ([`RENAMED`], [`ORDER`]),
-    /// when that changes it: the one-off rewrite of a stored brief, and the
-    /// only reader of the old names. `None` for a brief already in the new
-    /// form, and for one carrying an old key beside its new name, which
-    /// `migrate-briefs` refuses ([`Brief::renamed_twice`]). No value
-    /// changes, nor the body.
-    pub(crate) fn rewritten(&self) -> Option<Brief> {
-        if !self.renamed_twice().is_empty() {
-            return None;
-        }
-        let mut brief = self.clone();
-        for (old, new) in RENAMED {
-            brief.doc.header.rename(old, new);
-        }
-        brief.doc.header.order(&ORDER);
-        (brief != *self).then_some(brief)
-    }
-
-    /// The renamed keys whose old and new name the header both has, as
-    /// `(old, new)`.
-    pub(crate) fn renamed_twice(&self) -> Vec<(&'static str, &'static str)> {
-        RENAMED
-            .into_iter()
-            .filter(|(old, new)| self.get(old).is_some() && self.get(new).is_some())
-            .collect()
     }
 
     /// The `## ` sections of the body, in file order ([`Doc::sections`]).
