@@ -160,7 +160,7 @@ Board uses one write permission set for workers and build reviewers and one read
 
 This reflects board experience from 2026-12-09 through 2026-12-14 on Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27. The table describes the example below. Board uses the roles in your roster to decide eligibility.
 
-One-offs can read files wherever the launching user can read them. The owner’s reason is to “trust inside and review afterwards (by another agent)”. Brief 123 verified reads in a clone, a linked worktree and directories outside both with Claude Code 2.1.340, Codex 0.175.0 and Antigravity 1.5.27.
+One-offs can read files wherever the launching user can read them. The owner’s reason is to “trust inside and review afterwards (by another agent)”.
 
 For `board agent <name>` and draft reads, Board prepends the same read-only instruction on every harness. Claude uses Auto mode with Bash, file reads and subagents, adds `/` for file tools, and disables user and project settings and MCP servers. Codex also launches in its read-only sandbox. Antigravity receives a recursive `read_file(/)` session rule. Its headless Auto mode can still approve workspace edits.
 
