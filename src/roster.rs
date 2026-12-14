@@ -27,7 +27,6 @@ use crate::harness::{Access, Ask, Failed, Harness, Session, Unavailable, find};
 use crate::id::BriefId;
 use crate::lint::{Finding, Problem};
 use crate::project::{FileOf, copy_of};
-use crate::review;
 use crate::run::run_id;
 use crate::session::Kept;
 
@@ -497,7 +496,7 @@ impl Roster {
         &self,
         command: OneOff,
         pick: &Pick,
-        mut input: Input<'_, '_>,
+        input: Input<'_>,
         cwd: &Path,
         path: Option<&OsStr>,
         notes: &dyn Fn(String),
@@ -506,7 +505,6 @@ impl Roster {
         let mut failures = Vec::new();
         let mut blocked = false;
         let mut attempted = false;
-        let mut prepared = false;
         let mut order = self.order(command, pick, &mut random_words())?;
         // The kept reviewer goes first, in its session, while today's
         // selection still holds it: its role and tier are the order's, and
@@ -514,7 +512,6 @@ impl Roster {
         // the order follows as if nothing was kept, that entry included:
         // reuse is a preference, and a lost session is no lost reviewer.
         let mut kept = None;
-        let mut digest = None;
         if let Sessions::Keep {
             kept: Some(before),
             another,
@@ -545,7 +542,6 @@ impl Roster {
                 }
                 Some(at) => {
                     kept = Some((order[at], Some(before.session.as_str())));
-                    digest = before.digest.as_deref();
                 }
             }
         }
@@ -589,20 +585,6 @@ impl Roster {
                     continue;
                 }
             };
-            // A follow-up in the session whose last turn had this content
-            // gets the note alone (brief 133). Its diff is not spilled or
-            // token-checked: a spill is for a reader that saw nothing,
-            // which a fresh try after it still gets.
-            let short = continued.is_some()
-                && digest.is_some()
-                && digest == input.resend().map(|resend| resend.digest.as_str());
-            if !short
-                && !prepared
-                && let Input::Review { prompt, .. } = &mut input
-            {
-                prompt.prepare()?;
-                prepared = true;
-            }
             attempted = true;
             // Claude takes the id of a new session, and refuses one in use:
             // a new one per try, as two entries can share the harness.
@@ -615,45 +597,32 @@ impl Roster {
                 (None, Some(picked)) => Session::Start { picked },
                 (None, None) => Session::None,
             };
-            // Otherwise the whole current input goes into a follow-up too:
-            // the draft or the diff changed since the session's last turn.
-            let text = match (continued, input.resend()) {
-                (Some(_), Some(resend)) if short => match resend.note.as_str() {
-                    "" => format!("{UNCHANGED} {NO_NOTE}"),
-                    note => format!("{UNCHANGED} {NEW_NOTE}{note}"),
-                },
-                (Some(_), _) => format!("{CONTINUED}\n\n{}", input.text()),
-                (None, _) => input.text().to_owned(),
+            // Always send the full current input on follow-ups (brief 145):
+            // drops SipHash packet-resend digesting while keeping warm sessions.
+            let text = match continued {
+                Some(_) => format!("{CONTINUED}\n\n{}", input.text()),
+                None => input.text().to_owned(),
             };
-            match agent
-                .harness
-                .ask(
-                    &program,
-                    cwd,
-                    &Ask {
-                        model: &agent.model,
-                        effort: agent.effort.as_deref(),
-                        prompt: &text,
-                        session,
-                        access: match &input {
-                            Input::Plain(_) | Input::Draft { .. } => Access::Read,
-                            Input::Review {
-                                board_root, state, ..
-                            } => Access::Write { board_root, state },
-                        },
+            match agent.harness.ask(
+                &program,
+                cwd,
+                &Ask {
+                    model: &agent.model,
+                    effort: agent.effort.as_deref(),
+                    prompt: &text,
+                    session,
+                    access: match &input {
+                        Input::Plain(_) => Access::Read,
+                        Input::Review {
+                            board_root, state, ..
+                        } => Access::Write { board_root, state },
                     },
-                )
-                .and_then(|answer| {
+                },
+            ) {
+                Ok(answer) => {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));
                     }
-                    let text = input
-                        .verify(&answer.text)
-                        .map(str::to_owned)
-                        .ok_or_else(|| Failed::Exit("did not read the diff file".to_owned()))?;
-                    Ok((text, answer.session))
-                }) {
-                Ok((text, session)) => {
                     if continued.is_some() && !fallback {
                         notes(format!("note: {} continued its review session", agent.name));
                     }
@@ -673,11 +642,10 @@ impl Roster {
                         notes(format!("note: {supplier} is {reason}. {outcome}."));
                     }
                     return Ok(Asked {
-                        text,
-                        kept: session.map(|session| Kept {
+                        text: answer.text.trim().to_owned(),
+                        kept: answer.session.map(|session| Kept {
                             agent: agent.name.clone(),
                             session,
-                            digest: input.resend().map(|resend| resend.digest.clone()),
                         }),
                     });
                 }
@@ -715,15 +683,6 @@ impl Roster {
 const CONTINUED: &str = "This continues your earlier review in this session. The input below is \
 the current one and replaces what you were given before: judge it as it stands now.";
 
-/// What opens a follow-up whose input is unchanged since the session's
-/// last turn but for the note: the note replaces an earlier one, so a
-/// follow-up without one says so.
-const UNCHANGED: &str = "This continues your earlier review in this session. The input you were \
-given before is unchanged since your last turn but for its note, so it is not sent again: judge it \
-as it stands now.";
-const NEW_NOTE: &str = "The note below replaces any earlier one.";
-const NO_NOTE: &str = "No note comes with this turn: an earlier one no longer applies.";
-
 /// Whether a review keeps a reviewer session, and the one kept before.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Sessions<'a> {
@@ -744,43 +703,19 @@ pub(crate) struct Asked {
     pub(crate) kept: Option<Kept>,
 }
 
-pub(crate) enum Input<'a, 'checkout> {
+pub(crate) enum Input<'a> {
     Plain(&'a str),
-    /// A draft read's packet.
-    Draft {
-        text: &'a str,
-        resend: &'a review::Resend,
-    },
     Review {
-        prompt: &'a mut review::Prompt<'checkout>,
+        text: &'a str,
         board_root: &'a Path,
         state: &'a Path,
     },
 }
 
-impl Input<'_, '_> {
+impl Input<'_> {
     fn text(&self) -> &str {
         match self {
-            Self::Plain(text) | Self::Draft { text, .. } => text,
-            Self::Review { prompt, .. } => &prompt.text,
-        }
-    }
-
-    /// What a follow-up of a kept session can send in its place.
-    fn resend(&self) -> Option<&review::Resend> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Draft { resend, .. } => Some(resend),
-            Self::Review { prompt, .. } => Some(&prompt.resend),
-        }
-    }
-
-    /// The answer, once a spilled diff's token shows it was read. A short
-    /// follow-up comes before any spill is written, so it checks none.
-    fn verify<'a>(&self, answer: &'a str) -> Option<&'a str> {
-        match self {
-            Self::Plain(_) | Self::Draft { .. } => Some(answer.trim()),
-            Self::Review { prompt, .. } => prompt.verify(answer),
+            Self::Plain(text) | Self::Review { text, .. } => text,
         }
     }
 }

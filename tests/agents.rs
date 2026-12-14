@@ -45,10 +45,6 @@ const CLAUDE_ANSWER: Fake = Fake {
     code: 0,
 };
 
-fn reviews(a: &Machine) -> PathBuf {
-    a.home().join(".local/state/board/reviews/proj")
-}
-
 #[test]
 fn one_offs_refuse_unwritable_harnesses_before_launch() {
     let world = World::new();
@@ -61,9 +57,6 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
     world.unwritable_dir(&claude);
     world.unwritable_dir(&codex);
     world.unwritable_dir(&gemini);
-    // A harness-state refusal defers cleanup until the retry.
-    let stale = reviews(&a).join("patch-8-18930db5-9d74-4fa2-a7f0-81d14591ab32");
-    fs::create_dir_all(&stale).unwrap();
     a.write(
         "agents.md",
         "claude-fast claude m - fast anthropic review,agent\n\
@@ -108,7 +101,6 @@ fn one_offs_refuse_unwritable_harnesses_before_launch() {
         assert_eq!(stderr.matches("is not writable here").count(), 1);
         assert_eq!(args(&bin, "claude"), None);
     }
-    assert!(stale.is_dir());
 
     // Codex's first launch gets a writable parent while Claude stays blocked.
     fs::remove_file(&codex).unwrap();
@@ -788,12 +780,15 @@ fn review_refuses_an_empty_diff_without_starting_a_reviewer() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
+fn large_review_directs_checkout_inspection_in_clones_and_worktrees() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
     review_fixture(&a, "codex-fast");
-    a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
+    a.write(
+        "agents.md",
+        "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n",
+    );
     let clone = a.proj();
     let linked = world.dir().join("linked");
     a.git(
@@ -807,73 +802,43 @@ fn review_spills_checks_the_token_and_cleans_up_in_clones_and_worktrees() {
         ],
     );
     fs::copy(clone.join("pending"), linked.join("pending")).unwrap();
-    let reviews = reviews(&a);
-    let spills_gone = || {
-        fs::read_dir(&reviews).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("patch-")
-        })
+    let reviews = a.home().join(".local/state/board/reviews/proj");
+    let no_spills = || {
+        !reviews.exists()
+            || fs::read_dir(&reviews).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("patch-")
+            })
     };
     for cwd in [&clone, &linked] {
-        let stale = reviews.join("patch-9-18930db5-9d74-4fa2-a7f0-81d14591ab32");
         let run = |args| {
             run_board(
                 board_command(&a, &bin, cwd, args).env("BOARD_TEST_REVIEW_INLINE_BYTES", "1"),
                 "",
             )
         };
-        fs::create_dir_all(&stale).unwrap();
-        fs::write(stale.join("patch.diff"), "stale diff").unwrap();
         let preview = run(&["review", "1", "--prompt"]);
         assert_eq!(preview.code, 0, "{}", preview.stderr);
         assert!(String::from_utf8_lossy(&preview.stdout).contains("+patch content"));
-        assert!(stale.exists());
         assert_eq!(args(&bin, "codex"), None);
 
-        // The clone's reviewer runs a second review before reading its own
-        // token. The linked reviewer inherits a known permissive umask.
-        // Both must still find their own token in a private patch file.
-        executable(
-            &bin.join("claude"),
-            &format!(
-                r#"#!/bin/sh
-set -eu
-patch=$(/bin/sed -n 's/^Read the entire diff file at \(.*\) before judging\..*/\1/p')
-dir=${{patch%/*}}
-[ "${{dir%/*}}" = {reviews} ]
-set -- "$dir"/*
-[ "$#" -eq 1 ] && [ "$1" = "$patch" ] || exit 91
-[ -n "$(/usr/bin/find "$1" -perm 0600 -type f)" ] || exit 92
-if [ "$PWD" = {clone} ]; then
-    (cd {linked} && umask 000 && {board} review 1 >/dev/null)
-fi
-/bin/grep -Fq '+patch content' "$1"
-token=$(/bin/tail -n 1 "$1")
-printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s\\nLooks right.\\n"}}\n' "$token"
-"#,
-                clone = quoted(clone.to_str().unwrap()),
-                reviews = quoted(reviews.to_str().unwrap()),
-                linked = quoted(linked.to_str().unwrap()),
-                board = quoted(env!("CARGO_BIN_EXE_board")),
-            ),
-        );
+        fake(&bin, "claude", &CLAUDE_ANSWER);
         let ran = run(&["review", "1"]);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
         assert!(ran.stderr.contains("answered by claude-fast"));
-        assert!(spills_gone());
-
-        fake(&bin, "claude", &CLAUDE_ANSWER);
-        fake(&bin, "codex", &ANSWER);
+        let sent = stdin(&bin, "claude");
         assert!(
-            run(&["review", "1"])
-                .failed(4)
-                .contains("codex-fast failed: did not read the diff file")
+            sent.contains("git diff --cached HEAD")
+                && sent.contains("`git diff`")
+                && sent.contains("git status"),
+            "{sent}"
         );
-        assert!(spills_gone());
+        assert!(!sent.contains("+patch content"), "{sent}");
+        assert!(no_spills());
 
         a.write(
             "agents.md",
@@ -890,10 +855,14 @@ printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s\\nLo
                 code: 0,
             },
         );
-        let stderr = run(&["review", "1"]).failed(4);
-        assert!(stderr.contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]"));
-        assert!(stderr.contains("agy-fast failed: did not read the diff file"));
-        assert!(spills_gone());
+        let ran = run(&["review", "1"]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(ran.stdout, b"Partial reply\n");
+        assert!(
+            ran.stderr
+                .contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]")
+        );
+        assert!(no_spills());
         assert_eq!(
             args(&bin, "agy"),
             Some(vec![
@@ -910,13 +879,14 @@ printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s\\nLo
                     .to_owned(),
             ])
         );
-        a.write("agents.md", "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n");
+        a.write(
+            "agents.md",
+            "codex-fast codex m - fast openai work,review\nclaude-fast claude m - fast anthropic review\n",
+        );
 
-        fs::create_dir(&stale).unwrap();
-        fs::write(stale.join("patch.diff"), "stale diff").unwrap();
         fs::remove_file(cwd.join("pending")).unwrap();
         assert!(run(&["review", "1"]).failed(1).contains("no pending diff"));
-        assert!(spills_gone());
+        assert!(no_spills());
         for name in ["claude", "codex"] {
             let _ = fs::remove_file(bin.join(format!("{name}.args")));
         }
@@ -924,7 +894,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s\\nLo
 }
 
 #[test]
-fn inline_review_answers_with_an_unwritable_state_parent() {
+fn review_answers_with_an_unwritable_state_parent() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -943,17 +913,6 @@ fn inline_review_answers_with_an_unwritable_state_parent() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, ANSWER.stdout.as_bytes());
     assert!(!state.join("board/reviews/proj").exists());
-
-    // On a writable retry a killed review's patch can be reclaimed,
-    // including when another file has since been put beside it.
-    let abandoned = reviews(&a).join("patch-8-18930db5-9d74-4fa2-a7f0-81d14591ab32");
-    fs::create_dir_all(&abandoned).unwrap();
-    fs::write(abandoned.join("patch.diff"), "abandoned").unwrap();
-    fs::write(abandoned.join("keep"), "someone else's file").unwrap();
-    let retry = board(&a, &bin, &a.proj(), &["review", "1"], "");
-    assert_eq!(retry.code, 0, "{}", retry.stderr);
-    assert!(!abandoned.join("patch.diff").exists());
-    assert!(abandoned.join("keep").exists());
 }
 
 /// A Claude turn that ended on denied calls is credited with its text and

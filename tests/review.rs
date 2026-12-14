@@ -513,19 +513,30 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
         let fresh = prompt(&bin, harness, 6);
         assert!(!fresh.contains("continues your earlier review"), "{fresh}");
 
-        // The fake omits the spilled patch's token. Both the continued
-        // attempt and its fresh retry must get the usual read permissions.
+        // A large diff (> 200 KB) omits the diff from the live prompt, directs
+        // the reviewer to inspect the checkout directly, keeps the usual build
+        // permissions, and accepts the answer without any token prefix.
         fs::remove_file(bin.join(format!("{harness}.lost"))).unwrap();
-        fs::write(a.proj().join("pending"), "large diff line\n".repeat(16_000)).unwrap();
-        let (code, _, stderr) = review(&a, &bin, &["1"], "");
-        assert_eq!(code, 4, "{stderr}");
-        assert!(stderr.contains("did not read the diff file"), "{stderr}");
+        let mut large = "large diff line\n".repeat(16_000);
+        large.push_str("DISTINCTIVE_LARGE_MARKER\n");
+        fs::write(a.proj().join("pending"), &large).unwrap();
+        assert_eq!(
+            review(&a, &bin, &["1"], ""),
+            answered(harness, "continued", CONTINUED),
+            "{harness}"
+        );
         assert_eq!(args(&bin, harness, 7), expected(&last, true).1);
-        let retried = session_of(&bin, harness, 8);
-        assert_eq!(args(&bin, harness, 8), expected(&retried, true).0);
-        for call in [7, 8] {
-            assert!(prompt(&bin, harness, call).contains("Read the entire diff file at "));
-        }
+        let large_prompt = prompt(&bin, harness, 7);
+        assert!(
+            large_prompt.contains("git diff --cached HEAD")
+                && large_prompt.contains("`git diff`")
+                && large_prompt.contains("git status"),
+            "{harness}: {large_prompt}"
+        );
+        assert!(
+            !large_prompt.contains("DISTINCTIVE_LARGE_MARKER"),
+            "{harness}: {large_prompt}"
+        );
     }
 }
 
@@ -734,11 +745,10 @@ fn a_brief_review_asks_a_deep_reader_with_the_planner_s_supplier_last() {
         ),
         "{second}"
     );
-    // The draft is unchanged since that turn: the note alone (brief 133).
+    // Follow-up in a kept session sends CONTINUED + the full current prompt and note.
     assert!(
-        second.contains("is unchanged since your last turn")
-            && second.ends_with("## Planner's note\n\nChat Source (verbatim, marked by speaker), worker tier, or earlier findings and resolutions.\n\nSource and the draft as fixed.\n")
-            && !second.contains("## Draft at "),
+        second.contains("## Draft at ")
+            && second.ends_with("## Planner's note\n\nChat Source (verbatim, marked by speaker), worker tier, or earlier findings and resolutions.\n\nSource and the draft as fixed.\n"),
         "{second}"
     );
 
@@ -1212,186 +1222,156 @@ fn a_kept_reviewer_that_cannot_start_is_passed_over_once() {
     );
 }
 
-/// What a short follow-up opens with (brief 133).
-const UNCHANGED: &str = "The input you were given before is unchanged since your last turn";
-
-/// A build review's follow-up whose packet is unchanged since the
-/// session's last turn sends the note and one line, not the diff; a
-/// change to the tree, `--fresh` or a lost session sends everything, and
-/// a third unchanged follow-up is short too (brief 133).
+/// A follow-up in a kept session where only the note changes continues the
+/// same harness session with `CONTINUED` + the full current prompt + new note,
+/// writes no `digest:` line to the session file, and still continues an
+/// existing session file seeded with an old `digest:` line (brief 145).
 #[test]
-fn an_unchanged_build_follow_up_sends_the_note_alone() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    fakes(&bin);
-    roster(&a, "codex");
-    brief(&a, 1, "builder: builder\nrun: r1\n");
-    fs::write(a.proj().join("pending"), "first\n").unwrap();
-    let continued = || answered("codex", "continued", CONTINUED);
-    let fresh = || answered("codex", "fresh", "");
-    let whole = |call: usize| {
-        let sent = prompt(&bin, "codex", call);
-        assert!(
-            sent.contains("## Task\nBuild it.") && sent.contains("+first"),
-            "{call}: {sent}"
-        );
-        assert!(!sent.contains(UNCHANGED), "{call}: {sent}");
-        sent
-    };
-    let short = |call: usize, note: &str| {
-        let sent = prompt(&bin, "codex", call);
-        assert!(sent.contains(UNCHANGED), "{call}: {sent}");
-        assert!(
-            !sent.contains("## Task") && !sent.contains("+first"),
-            "{call}: {sent}"
-        );
-        assert!(sent.ends_with(note), "{call}: {sent}");
-    };
-
-    assert_eq!(review(&a, &bin, &["1"], ""), fresh());
-    whole(1);
-    assert_eq!(
-        review(&a, &bin, &["1", "--note"], "Fixed finding 1."),
-        continued()
-    );
-    short(
-        2,
-        "\n\nBuilder's note (findings and resolutions, or draft commit message)\n\nFixed finding 1.",
-    );
-    // A third unchanged turn: the record kept the whole packet's digest.
-    assert_eq!(
-        review(&a, &bin, &["1", "--note"], "Draft message."),
-        continued()
-    );
-    short(3, "Draft message.");
-    assert_eq!(review(&a, &bin, &["1"], ""), continued());
-    short(
-        4,
-        "No note comes with this turn: an earlier one no longer applies.",
-    );
-
-    // The tree changed: everything again, in the same session.
-    fs::write(a.proj().join("pending"), "first\nsecond\n").unwrap();
-    assert_eq!(
-        review(&a, &bin, &["1", "--note"], "Round two."),
-        continued()
-    );
-    let sent = whole(5);
-    assert!(sent.starts_with("This continues your earlier review") && sent.contains("+second"));
-    assert_eq!(review(&a, &bin, &["1", "--note"], "Message."), continued());
-    short(6, "Message.");
-
-    // Another reviewer on request: a new session gets everything.
-    assert_eq!(review(&a, &bin, &["1", "--fresh"], ""), fresh());
-    whole(7);
-
-    // A lost session: the short continue fails, the fresh try that takes
-    // over gets everything.
-    fs::write(bin.join("codex.lost"), "").unwrap();
-    let (code, stdout, stderr) = review(&a, &bin, &["1", "--note"], "Again.");
-    assert_eq!((code, stdout.as_str()), (0, "fresh by codex\n"), "{stderr}");
-    short(8, "Again.");
-    whole(9);
-    assert_eq!(calls(&bin, "codex"), 9);
-}
-
-/// A draft read's follow-up: a changed draft sends everything, an
-/// unchanged one the planner's note alone.
-#[test]
-fn a_draft_read_follow_up_resends_a_changed_draft_only() {
+fn follow_up_in_a_kept_session_resends_full_prompt_without_digest() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
     written_draft(&a, 1);
-    let draft = ["1", "--brief", "--note", "--not-supplier", "p"];
-    assert_eq!(
-        review(&a, &bin, &draft, "First."),
-        answered("codex", "fresh", "")
-    );
-    assert!(prompt(&bin, "codex", 1).contains("## Design\nDesign."));
+    brief(&a, 2, "");
+    let reviews = a.home().join(".local/state/board/reviews/proj");
+    let thread = |call: usize| {
+        let args = args(&bin, "codex", call);
+        args.contains(&"resume".to_owned())
+            .then(|| args[args.len() - 2].clone())
+    };
+    let fresh = || answered("codex", "fresh", "");
     let continued = || answered("codex", "continued", CONTINUED);
-    assert_eq!(review(&a, &bin, &draft, "Second."), continued());
-    let sent = prompt(&bin, "codex", 2);
-    assert!(
-        sent.contains(UNCHANGED) && !sent.contains("## Draft at ") && sent.ends_with("Second."),
-        "{sent}"
-    );
-    let text = fs::read_to_string(a.data().join("proj/briefs/1-build.md")).unwrap();
-    a.write(
-        "proj/briefs/1-build.md",
-        text.replace("Design.", "Design, fixed."),
-    );
-    assert_eq!(review(&a, &bin, &draft, "Third."), continued());
-    let sent = prompt(&bin, "codex", 3);
-    assert!(
-        !sent.contains(UNCHANGED) && sent.contains("## Design\nDesign, fixed."),
-        "{sent}"
-    );
-    assert_eq!(review(&a, &bin, &draft, "Fourth."), continued());
-    assert!(prompt(&bin, "codex", 4).contains(UNCHANGED));
-}
 
-/// A call no reviewer answered may still have shown the kept session a
-/// changed packet: the next follow-up sends everything, even when the
-/// tree is back to what the record's last answer saw.
-#[test]
-fn a_follow_up_after_a_call_without_an_answer_sends_everything() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    fakes(&bin);
-    roster(&a, "codex");
+    // 1. Draft review (`--brief`): only the note changes across follow-ups.
+    let draft_args = [
+        "1",
+        "--brief",
+        "--source",
+        "2",
+        "--note",
+        "--not-supplier",
+        "p",
+    ];
+    assert_eq!(review(&a, &bin, &draft_args, "First note."), fresh());
+    let draft_record = reviews.join("1-brief");
+    let stored = fs::read_to_string(&draft_record).unwrap();
+    assert!(!stored.contains("digest:"), "{stored}");
+
+    assert_eq!(review(&a, &bin, &draft_args, "Second note."), continued());
+    assert_eq!(thread(2).as_deref(), Some("t-1"));
+    let second = prompt(&bin, "codex", 2);
+    for part in [
+        "This continues your earlier review in this session.",
+        "## Source 2\n\nid: 2",
+        "## Draft at ",
+        "## Design\nDesign.",
+        "Second note.",
+    ] {
+        assert!(second.contains(part), "missing {part} in {second}");
+    }
+    assert!(
+        !fs::read_to_string(&draft_record)
+            .unwrap()
+            .contains("digest:")
+    );
+
+    // Existing session file seeded with a legacy `digest:` line still continues
+    // and drops `digest:` when rewritten.
+    let with_legacy_digest = format!("{stored}digest: 0123456789abcdef0123456789abcdef\n");
+    fs::write(&draft_record, &with_legacy_digest).unwrap();
+    assert_eq!(review(&a, &bin, &draft_args, "Third note."), continued());
+    assert_eq!(thread(3).as_deref(), Some("t-1"));
+    let third = prompt(&bin, "codex", 3);
+    assert!(
+        third.contains("This continues your earlier review in this session.")
+            && third.contains("## Source 2\n\nid: 2")
+            && third.contains("## Draft at ")
+            && third.ends_with("Third note."),
+        "{third}"
+    );
+    assert!(
+        !fs::read_to_string(&draft_record)
+            .unwrap()
+            .contains("digest:")
+    );
+
+    // 2. Build review: only the note changes across follow-ups.
     brief(&a, 1, "builder: builder\nrun: r1\n");
     fs::write(a.proj().join("pending"), "first\n").unwrap();
-    assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
-    fs::write(a.proj().join("pending"), "second\n").unwrap();
-    let fakes_codex = fs::read_to_string(bin.join("codex")).unwrap();
-    executable(
-        &bin.join("codex"),
-        "#!/bin/sh\n/bin/cat > /dev/null\nexit 1\n",
-    );
-    assert_eq!(review(&a, &bin, &["1"], "").0, 4);
-    executable(&bin.join("codex"), &fakes_codex);
-    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    assert_eq!(review(&a, &bin, &["1"], ""), fresh());
+    let build_record = reviews.join("1-build");
+    let stored = fs::read_to_string(&build_record).unwrap();
+    assert!(!stored.contains("digest:"), "{stored}");
+
     assert_eq!(
-        review(&a, &bin, &["1", "--note"], "Back."),
-        answered("codex", "continued", CONTINUED)
+        review(&a, &bin, &["1", "--note"], "Fixed finding 1."),
+        continued()
     );
-    let sent = prompt(&bin, "codex", 2);
+    assert_eq!(thread(5).as_deref(), Some("t-4"));
+    let fifth = prompt(&bin, "codex", 5);
+    for part in [
+        "This continues your earlier review in this session.",
+        "## Task\nBuild it.",
+        "+first",
+        "Fixed finding 1.",
+    ] {
+        assert!(fifth.contains(part), "missing {part} in {fifth}");
+    }
     assert!(
-        !sent.contains(UNCHANGED) && sent.contains("+first"),
-        "{sent}"
+        !fs::read_to_string(&build_record)
+            .unwrap()
+            .contains("digest:")
+    );
+
+    // Legacy `digest:` line on build session record still continues and is stripped.
+    let with_legacy_digest = format!("{stored}digest: fedcba9876543210fedcba9876543210\n");
+    fs::write(&build_record, &with_legacy_digest).unwrap();
+    assert_eq!(
+        review(&a, &bin, &["1", "--note"], "Draft commit message."),
+        continued()
+    );
+    assert_eq!(thread(6).as_deref(), Some("t-4"));
+    let sixth = prompt(&bin, "codex", 6);
+    assert!(
+        sixth.contains("This continues your earlier review in this session.")
+            && sixth.contains("## Task\nBuild it.")
+            && sixth.contains("+first")
+            && sixth.contains("Draft commit message."),
+        "{sixth}"
+    );
+    assert!(
+        !fs::read_to_string(&build_record)
+            .unwrap()
+            .contains("digest:")
     );
 }
 
-/// A diff over the inline limit is not spilled for a short follow-up,
-/// whose answer then carries no token; a lost session in that call falls
-/// back to a reviewer that gets the spilled patch.
-// The small inline limit is a debug build's (`BOARD_TEST_REVIEW_INLINE_BYTES`).
+/// A pending diff over the inline limit omits the diff from the live prompt,
+/// tells the reviewer to inspect the checkout directly, creates no `patch-*`
+/// directory while running, and accepts the reviewer's answer without any token
+/// prefix, while `--prompt` still includes the diff inline (brief 145).
 #[cfg(debug_assertions)]
 #[test]
-fn a_short_follow_up_answers_without_a_spill_and_its_fallback_gets_one() {
+fn large_pending_diff_directs_reviewer_to_checkout_without_spilling() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
-    // Claude, with its id ours: the spill's token on its answer's first
-    // line when it is told of a diff file.
+    let reviews = a.home().join(".local/state/board/reviews/proj");
+    // Fail if any `patch-*` directory exists while the fake reviewer is running.
     executable(
         &bin.join("claude"),
         &format!(
             "{}\
-             if [ $lost = yes ]; then\n\
-             \x20   printf 'No conversation found with session ID: x\\n'\n\
-             \x20   exit 1\n\
+             if [ -d \"{reviews}\" ]; then\n\
+             \x20   for entry in \"{reviews}\"/patch-*; do\n\
+             \x20       [ -e \"$entry\" ] && exit 91\n\
+             \x20   done\n\
              fi\n\
-             patch=$(/bin/sed -n 's/^Read the entire diff file at \\(.*\\) before judging\\..*/\\1/p' \"$0.stdin.$n\")\n\
-             first=''\n\
-             [ -n \"$patch\" ] && first=\"$(/bin/tail -n 1 \"$patch\")\\\\n\"\n\
-             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"%s%s by claude\"}}\\n' \"$first\" \"$answer\"\n",
-            recording("--resume")
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"%s by claude\\\\n\"}}\\n' \"$answer\"\n",
+            recording("--resume"),
+            reviews = reviews.display(),
         ),
     );
     a.write(
@@ -1399,93 +1379,60 @@ fn a_short_follow_up_answers_without_a_spill_and_its_fallback_gets_one() {
         "rev claude m low deep r review\nbuilder codex m - fast b work\n",
     );
     brief(&a, 1, "builder: builder\nrun: r1\n");
-    fs::write(a.proj().join("pending"), "large diff line\n".repeat(50)).unwrap();
-    let review = |input: &str| {
-        let mut child = a
+    let mut content = "large diff padding line\n".repeat(10);
+    content.push_str("DISTINCTIVE_PENDING_DIFF_LINE\n");
+    fs::write(a.proj().join("pending"), &content).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = a
             .command()
             .env("PATH", &bin)
             .env("BOARD_TEST_REVIEW_INLINE_BYTES", "100")
             .current_dir(a.proj())
-            .args(["review", "1", "--note"])
-            .stdin(Stdio::piped())
+            .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
         (
             out.status.code().unwrap(),
             String::from_utf8(out.stdout).unwrap(),
             String::from_utf8(out.stderr).unwrap(),
         )
     };
-    let spilled =
-        |call: usize| prompt(&bin, "claude", call).contains("Read the entire diff file at ");
-    assert_eq!(review("First."), answered("claude", "fresh", ""));
-    assert!(spilled(1));
-    assert_eq!(
-        review("Second."),
-        answered("claude", "continued", CONTINUED)
-    );
-    assert!(!spilled(2) && prompt(&bin, "claude", 2).contains(UNCHANGED));
-    fs::write(bin.join("claude.lost"), "").unwrap();
-    let (code, stdout, stderr) = review("Third.");
-    assert_eq!(
-        (code, stdout.as_str()),
-        (0, "fresh by claude\n"),
-        "{stderr}"
-    );
-    assert!(!spilled(3) && spilled(4));
-    // Each spill is gone with its review.
-    let reviews = a.home().join(".local/state/board/reviews/proj");
-    assert!(fs::read_dir(&reviews).unwrap().all(|entry| {
-        !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("patch-")
-    }),);
-}
 
-/// A kept record whose stale digest can be neither rewritten nor dropped
-/// is not continued: the call starts a new session with everything.
-#[test]
-fn a_session_whose_digest_cannot_be_dropped_is_not_continued() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    fakes(&bin);
-    roster(&a, "codex");
-    brief(&a, 1, "builder: builder\nrun: r1\n");
-    fs::write(a.proj().join("pending"), "first\n").unwrap();
-    assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
-    let dir = a.home().join(".local/state/board/reviews/proj");
-    let record = dir.join("1-build");
-    assert!(fs::read_to_string(&record).unwrap().contains("\ndigest: "));
-    fs::set_permissions(&record, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-    // A runner that bypasses mode bits (root) cannot build this fixture.
-    if fs::OpenOptions::new().append(true).open(&record).is_ok() {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        return;
-    }
-    fs::write(a.proj().join("pending"), "second\n").unwrap();
-    let (code, stdout, stderr) = review(&a, &bin, &["1"], "");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!((code, stdout.as_str()), (0, "fresh by codex\n"), "{stderr}");
+    // `--prompt` still inlines the full diff.
+    let (code, preview, stderr) = run(&["review", "1", "--prompt"]);
+    assert_eq!(code, 0, "{stderr}");
     assert!(
-        stderr.starts_with(
-            "board: note: review 1: the review session's record cannot be updated, so it is not \
-             continued\n"
-        ),
-        "{stderr}"
+        preview.contains("+DISTINCTIVE_PENDING_DIFF_LINE"),
+        "{preview}"
     );
-    let sent = prompt(&bin, "codex", 2);
-    assert!(!sent.contains("continues your earlier review") && sent.contains("+second"));
+    assert!(!preview.contains("is not inlined"), "{preview}");
+    assert_eq!(calls(&bin, "claude"), 0);
+
+    // Live review omits the diff, gives checkout instructions, writes no
+    // `patch-*` dir while running, and accepts a plain answer without a token.
+    assert_eq!(run(&["review", "1"]), answered("claude", "fresh", ""));
+    let live = prompt(&bin, "claude", 1);
+    for expected in [
+        "bytes) and is not inlined.",
+        "git diff --cached HEAD",
+        "`git diff`",
+        "unignored untracked files from `git status`",
+    ] {
+        assert!(live.contains(expected), "missing {expected} in {live}");
+    }
+    assert!(!live.contains("DISTINCTIVE_PENDING_DIFF_LINE"), "{live}");
+    assert!(
+        !reviews.exists()
+            || fs::read_dir(&reviews).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("patch-")
+            })
+    );
 }
