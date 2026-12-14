@@ -1465,11 +1465,9 @@ mod docs {
 
     #[test]
     fn every_board_command_the_skills_name_parses() {
-        // Brief 99 counted 91 my-plan invocations after moving the protocol;
-        // brief 129 took my-run to 42, as its recovery ladder moved into
-        // `board run`. A floor catches a broken Markdown reader. If a rewrite takes a skill below it, compare the
-        // commands that disappeared before setting a new floor.
-        for (name, skill, floor) in [("my-plan", PLAN, 89), ("my-run", RUN, 42)] {
+        // Brief 148 leaves 19 planner and 16 runner invocations. A floor
+        // catches a broken Markdown reader while allowing small edits.
+        for (name, skill, floor) in [("my-plan", PLAN, 18), ("my-run", RUN, 14)] {
             let found = invocations(skill);
             assert!(
                 found.len() >= floor,
@@ -1531,16 +1529,16 @@ mod docs {
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --tier fast`",
-                "`board queue <id> --workr fast`",
-                "board queue <id> --workr fast",
+                "`board new brief <slug> --light`",
+                "`board new brief <slug> --lite`",
+                "board new brief <slug> --lite",
             ),
             (
                 "my-plan",
                 PLAN,
-                "`board queue <id> --tier fast`",
-                "`board queue <id>` (`--tier fast`)",
-                "--tier fast",
+                "`board new brief <slug> --light`",
+                "`board new brief <slug>` (`--light`)",
+                "--light",
             ),
             (
                 "my-plan",
@@ -1554,14 +1552,14 @@ mod docs {
             (
                 "my-plan",
                 PLAN,
-                "`board retitle <id> \"<text>\" --local`",
+                "`board add talk \"<text>\"`",
                 "`board add backlog \"<text>\" --local`",
                 "board add backlog \"<text>\" --local",
             ),
             (
                 "my-plan",
                 PLAN,
-                "`board amend <id> --replace --local`",
+                "`board amend <id>`",
                 "`board sync --local`",
                 "board sync --local",
             ),
@@ -1653,17 +1651,12 @@ mod docs {
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
     const FRESH_READ: &str = "board review <id> --brief --source <id>";
-    const ANOTHER_READER: &str = "board review <id> --brief --source <id> --fresh";
-    /// The fresh read before a follow-up could continue it: a one-off,
-    /// which keeps no session.
-    const ONE_OFF_READ: &str = "board agent --tier deep --not-supplier <supplier>";
+    const CHAT_FRESH_READ: &str = "board review <id> --brief --note";
+    const REVIEW_HELP: &str = "board review --help";
     /// A codex run aborts its subagents and background commands at its
     /// exit (brief 63); agy waits for both (brief 64), claude -p for a
     /// background subagent (brief 132).
     const WAIT: &str = "Wait for your own subagents and background commands before you report";
-    /// How `my-run` starts a run.
-    const START: &str = "Start it: `board run`";
-
     fn names(text: &str, invocation: &str) -> bool {
         invocations(text).iter().any(|code| code == invocation)
     }
@@ -1674,26 +1667,18 @@ mod docs {
     fn missing_parts(plan: &str, run: &str) -> Vec<&'static str> {
         let mut missing = Vec::new();
         let fresh_read = section(plan, "Fresh read");
-        if !names(fresh_read, FRESH_READ) || names(fresh_read, ONE_OFF_READ) {
-            missing.push("Fresh read");
-        }
-        if !names(fresh_read, ANOTHER_READER) {
-            missing.push("Fresh read: another reader");
-        }
-        // Board's process governs the review of board work (talk t47).
-        for part in [
-            "overrides the review rules of your global instructions",
-            "continues that reader's session when it can",
-        ] {
-            if !fresh_read.contains(part) {
-                missing.push(part);
+        for command in [FRESH_READ, CHAT_FRESH_READ, REVIEW_HELP] {
+            if !names(fresh_read, command) {
+                missing.push(command);
             }
         }
-        // In `my-run`'s Loop, where a run is started and continued: the
-        // start, said as such (step 1 names `board run` in passing too), and
-        // the continue after an amendment, with board's own line (brief 129).
+        // Board's process governs the review of board work (talk t47).
+        let precedence = "overrides the review rules of your global instructions";
+        if !fresh_read.contains(precedence) {
+            missing.push(precedence);
+        }
         let run_loop = section(run, "Loop");
-        if !run_loop.contains(START) {
+        if !names(run_loop, "board run") {
             missing.push("my-run: board run");
         }
         if !names(run_loop, "board run --continue <id>") {
@@ -1744,67 +1729,32 @@ mod docs {
                         wrong.is_empty(),
                         "{kind:?} {restart} {harness:?}: {wrong:?}"
                     );
-                    assert!(names(&prompt, REVIEW), "{prompt}");
-                    assert!(names(&prompt, "board review 128 --note"), "{prompt}");
-                    assert!(names(&prompt, "board review 128 --report"), "{prompt}");
-                    assert!(
-                        names(&prompt, "board review 128 --report --prompt"),
-                        "{prompt}"
-                    );
-                    assert!(
-                        names(&prompt, "board review 128 --report --fresh"),
-                        "{prompt}"
-                    );
-                    assert!(names(&prompt, "board review 128 --prompt"), "{prompt}");
-                    assert!(
-                        names(&prompt, "board review 128 --prompt --note"),
-                        "{prompt}"
-                    );
+                    let review_commands: Vec<_> = invocations(&prompt)
+                        .into_iter()
+                        .filter(|command| command.starts_with("board review "))
+                        .collect();
+                    assert_eq!(review_commands, [REVIEW, REVIEW_HELP], "{prompt}");
                     assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
                     assert_eq!(prompt.contains(WAIT), harness == Harness::Codex, "{prompt}");
-                    assert!(
-                        prompt.contains(
-                            "A key can be rotated; an unreported leak is the real damage."
-                        ),
-                        "{prompt}"
-                    );
-                    assert!(
-                        prompt.contains("Report the secret by name and where it appeared,"),
-                        "{prompt}"
-                    );
-                    assert!(
-                        prompt.contains("stop any action that would expose it further"),
-                        "{prompt}"
-                    );
-                    assert!(
-                        prompt.contains("do not repeat or copy the value elsewhere"),
-                        "{prompt}"
-                    );
-                    assert!(names(&prompt, "board review 128 --fresh"), "{prompt}");
-                    assert!(
-                        names(&prompt, "board review 128 --fresh --note"),
-                        "{prompt}"
-                    );
-                    // The protocol stands alone and wins a conflict (talk
-                    // t53); board's review governs a board brief (talks
-                    // t47, t48): the preferred session and attribution.
+                    // The protocol stands alone (talk t53). Flag combinations
+                    // and session selection belong to board review.
                     assert!(!prompt.contains("commit loop"), "{prompt}");
                     for part in [
                         "Where this prompt and your global instructions disagree, \
                          this prompt wins.",
-                        "a follow-up continues the reviewer's session when it can",
-                        "Whenever you want another reviewer, for any reason,",
-                        "one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, \
-                         its message check included",
-                        "For the trailer use the name following `answered by`",
+                        "stop any action that would expose it further",
+                        "give the secret's name and where it appeared, never its value",
+                        "--report when there is no diff",
+                        "--note for follow-ups and the commit message claim check",
+                        "--fresh for another reviewer",
+                        "--prompt for the packet",
+                        "one `Reviewed-by: <name>` trailer per distinct reviewer, including the message check",
+                        "Use the name following `answered by`, or `subagent`",
+                        "`Brief: 128`",
                         "Name the reviewers in the report",
                     ] {
                         assert!(prompt.contains(part), "no {part:?} in {prompt}");
                     }
-                    assert!(
-                        !prompt.contains("Take names after stderr's `answered by`"),
-                        "{prompt}"
-                    );
                     // A deep review outlasts claude's 10-minute command cap
                     // (brief 115), which kills it with no output; no other
                     // harness has shown a cap (brief 132).
@@ -1894,14 +1844,20 @@ mod docs {
 
     #[test]
     fn my_run_alerts_and_files_rotation_for_exposed_secrets() {
-        assert!(RUN.contains("if its report names a secret value that reached output"));
-        assert!(RUN.contains("If its block names a secret value that reached output"));
-        assert!(RUN.contains("immediately alert the owner in a block of its own"));
-        assert!(RUN.contains("never quote the value"));
-        assert!(names(
-            RUN,
-            "board add chore \"Rotate the exposed <secret name>\" --from <id>"
-        ));
+        let rule = section(RUN, "Secret exposure");
+        assert!(rule.contains("If a report or block mentions a secret value that reached output"));
+        assert!(rule.contains("immediately alert the owner in a separate message"));
+        assert!(rule.contains("only the secret name and exposed surface"));
+        assert!(rule.contains("Never quote the value"));
+        let rotation = "board add chore \"Rotate the exposed <secret name>\" --from <id>";
+        assert!(names(rule, rotation));
+        assert_eq!(
+            invocations(RUN)
+                .iter()
+                .filter(|command| *command == rotation)
+                .count(),
+            1
+        );
     }
 
     #[test]

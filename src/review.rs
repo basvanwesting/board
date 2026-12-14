@@ -25,17 +25,6 @@ const DEFINITIONS: &str = r#"- **Prompt:** the user's verbatim words stating the
 - **Task:** holds **only** Prompt(s) and/or Finding(s), each preceded by one attribution line (e.g. `owner, 2026-12-01, talk t7:` or `a worker's finding in the report of brief 5 (backlog b3):`; for an answer that states a need, quote the question in the attribution line). Zero planner prose, context, or summaries — the worker's reviewer judges the diff against `Task` alone.
 - **Source:** what `Fresh read` checks the brief against: the Prompt with every question and answer marked by speaker, or the Finding with any user response. For talks include the source records below through the end of the chain. Exclude side remarks, blanket approval and planner summaries."#;
 
-#[test]
-fn draft_definitions_match_the_planner_skill() {
-    let skill = include_str!("../skill/my-plan.SKILL.md");
-    let (_, section) = skill
-        .split_once("## Prompt, Finding, Source, and Task\n")
-        .unwrap();
-    let (_, definitions) = section.split_once("\n- **Prompt:**").unwrap();
-    let (definitions, _) = definitions.split_once("\n\n").unwrap();
-    assert_eq!(format!("- **Prompt:**{definitions}"), DEFINITIONS);
-}
-
 /// The draft read's packet.
 pub(crate) fn draft_prompt(
     draft: &BriefFile,

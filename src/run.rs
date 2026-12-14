@@ -383,34 +383,25 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
             "",
         )
     };
+    // Keep review intent and attribution here. CLI help owns flag combinations
+    // so each change to review mechanics has only one reference to update.
     format!(
         "{opening}\n\n## Worker protocol\n\
          Where this prompt and your global instructions disagree, this prompt wins.\n\
          {start}\n\
          - Non-trivial {decisions} get a decision comment in the code.\n\
          - If a secret value reaches your output (tool output, log, file or commit), stop any \
-         action that would expose it further. Report the secret by name and where it appeared, \
-         never its value; do not repeat or copy the value elsewhere. A key can be rotated; an \
-         unreported leak is the real damage. Reporting it is the right resolution: do not hide \
-         it, silently clean it up or omit it from the report or block.\n\
-         - Review: run `board review {id}` here, even for trivial edits. \
-         For a build that leaves no change to commit, run `board review {id} --report` with \
-         the draft report on stdin. For a follow-up, send the revised report with findings and \
-         resolutions below it, using `board review {id} --report` again. \
-         It tries other suppliers at your tier or above first. For a diff review's round two or \
-         a commit message claim check, run `board review {id} --note` with findings and resolutions or \
-         the draft commit message on stdin. Within this run a follow-up continues the \
-         reviewer's session when it can, for its warm context, and selects afresh when it \
-         cannot. Whenever you want another reviewer, for any reason, ask for one with \
-         `board review {id} --fresh`, `board review {id} --fresh --note` or \
-         `board review {id} --report --fresh` as applicable. Each commit carries \
-         one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, its message \
-         check included, and no other review trailer. For the trailer use the name following \
-         `answered by`, or `subagent` for harness fallback. If your supplier answered, include \
-         stderr for agents skipped or failed. If none answered or started, give a fresh harness \
-         subagent the output of `board review {id} --prompt` or \
-         `board review {id} --prompt --note` or `board review {id} --report --prompt` \
-         and report why.{cap}{subagents}\n\
+         action that would expose it further. In your report or block give the secret's name \
+         and where it appeared, never its value.\n\
+         - Review with `board review {id}` even for trivial edits. See `board review --help` for \
+         --report when there is no diff, --note for follow-ups and the commit message claim \
+         check, --fresh for another reviewer, and --prompt for the packet to give a fresh \
+         harness subagent if no roster agent answers. Review a revised no-diff report with \
+         --report again, including findings and resolutions. Each commit carries one \
+         `Reviewed-by: <name>` trailer per distinct reviewer, including the message check, \
+         and no other review trailer. Use the name following `answered by`, or `subagent` for \
+         harness fallback and report why it was needed. If your supplier answered, include \
+         stderr for agents skipped or failed.{cap}{subagents}\n\
          - Commit when green without asking; every commit carries trailer `Brief: {id}`. Never \
          commit red. If a test also fails at `base:`, you found its cause and the fix is small \
          and touches neither the Design nor the brief's Out of scope, fix it in its own \

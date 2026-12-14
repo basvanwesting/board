@@ -1,139 +1,54 @@
 ---
 name: my-plan
-description: "Make this session a planner. Design work with the user in talks and write briefs onto the project's board, for one headless worker run per brief, which builds it, commits and exits. It starts no run: the one session per project that runs the briefs loads `my-run` on top of this skill. The planner changes nothing the worker reads."
+description: "Design with the user in talks and prepare briefs for a headless worker. The one session per project that runs briefs loads my-run on top of this skill."
 disable-model-invocation: true
 ---
 
 # Plan
 
-Design with the user. A headless worker builds one approved brief, commits without asking, reports or blocks, and exits. Only the brief, board and codebase carry over. The user pushes project code and tracks unpushed commits as their todo list. Use `board --help`, `board <command> --help` and the roster (`board agents`) for flags and output.
+Agree on what to build and why. A fresh worker builds one brief, commits when green and reports or blocks. The user owns priority and pushes project code. Use `board --help`, `board <command> --help` and `board agents` for mechanics and the roster. `board run` supplies the Worker protocol.
 
-## Read-only
+## Boundaries
 
-- Write project records through `board`; leave checkout/git alone. Run nothing writing worker shared state (specs, migrations, asset builds). This is the user's rule. The worker checks for a clean tree.
-- On the user's word, edit chezmoi source (e.g. install both `my-plan` and `my-run` from `skill/` and apply). Follow dotfiles' review and commit rules (`Reviewed-by: fresh-eyes`). User pushes.
-- For app appearance/state decisions, inspect read-only. Check port; start the project's dev server in background if needed. Asset watchers compile working tree; screen may look unfinished. Read committed code via `git show HEAD:<path>`; never seed/write shared test data.
-- Keep the server up while workers may use it; stop it when `board ls briefs` shows no started brief. The runner stops a worker's server after that worker exits; the harness may still look busy until its session notices the exit.
+- Write through `board` from the project directory and leave the checkout, Git and shared test data alone. Edit chezmoi only on the user's word, following its review and commit rules.
+- Inspect the development app read-only. Reuse an existing server or start the project's `bin/dev` if needed. Read committed code for design decisions. Clean up the server you started once no worker is using it and no brief is started.
+- On every planner-only turn, check `board ls talks --status asked` first and record any answers verbatim with `board amend <id>` before replying. Amend a queued brief when the user changes its design. Leave starting, stopping, continuing, filing reports and answering blocks or amending started work to the session with `my-run`.
+- Run board writes sequentially because they share a lock. If the harness needs sandbox approval for `$BOARD_ROOT`, request it. Follow the CLI's exit 5 guidance. If the harness backgrounds short board calls too soon, use a 10 s foreground wait.
 
-## With `my-plan` alone
+## Talks
 
-Only the session with `my-run` starts/stops/continues workers, runs `board run`, files reports with chores/spinoffs, or answers blocks. Other sessions miss worker exits; a second continuation races. Leave reported/blocked briefs to runner.
+Use `board add talk "<text>"` with the user's verbatim need on stdin. When following up on an existing item or report, use `board add talk "<text>" --from <id>` and quote the source as a question. Use `board ask <id>` to record the question and options, `board amend <id>` for the user's words, and `board file <id> "<text>"` for the outcome and resulting brief or backlog IDs.
 
-- First, on every planner-only turn, including one that only asks about this conversation, check `board ls talks --status asked`. If the harness needs approval for board-data reads, request it for this check as described below. Before replying, record answers verbatim with `board amend <id>`.
-- Record a decision on queued work with `board amend <id>` so the brief matches the build. For started or blocked work, direct the user to the runner: it amends and continues the worker. A silent amendment here could be filed without being built. After report or filing, use a new brief or backlog item.
+Every project question left at the end of a turn needs an asked talk or blocked brief. A quick clarification of a message just received can stay in chat. Treat user-created discussing talks as their TODO until they bring them up.
 
-## The board
+## Backlog and chores
 
-Run `board` from the project directory, including for sweeps. Nested projects have separate boards; one board-data clone is shared per machine. `board` pulls, commits and pushes under the board-data exception. Never run git there by hand. The user sees the TUI: resolve IDs they cite with `board show <id>`, then say what changed or needs action.
+Add backlog on the user's word or from a worker finding. Keep user items in Default or their topic group. Triage findings:
 
-Planners and runners must run board writes sequentially; concurrent writes contend on the shared lock.
+- **Decision** means outcomes differ for the user. Ask in a talk or put the finding in `Spinoff` with its source and a first body line of `Decision: <choice>`.
+- **Ready** means a concrete cost or failure with no user decision pending. Park a brief, light if simple. Batch related findings.
+- **Noise** means no concrete cost or the work is already tracked. Drop it.
 
-On exit 5 do what the message says: request approval and run the same command again. Where the harness is known to keep the board-data clone (`$BOARD_ROOT`) out, ask approval before the first attempt, reads included. An approval covers that one call. A board write or sync pushes board-data and can take about 5 s: if the harness backgrounds a command after a shorter foreground wait, raise that wait for board calls (10 s was enough for short ones). That wait only bounds the foreground; it is no limit on a run.
+Chores are additional user steps left by a build, such as installing or deploying. Record routine verification the worker could not run in the report and commit body. Give a chore a check when the title does not make completion clear.
 
-### Briefs and parked briefs
+When converting backlog into briefs, keep the item through drafting and review. Narrow its body to any remaining work. Once the covering briefs are queued or parked, retarget any waits on an exhausted item to the brief that fulfills them, then `board drop <id>`. Revisit `Spinoff` on the user's word.
 
-The planner owns Design. The worker reports through `board`. Park finished briefs for unattended builds on the user's release. Edit them like drafts. `board run` skips them. List them with `board ls briefs --status parked`.
-- On rejection, add `board add backlog "<text>" --group "Spinoff" --from <id> --body`, stdin the outstanding `Decision:` line followed by the Task. Then `board drop <id>` the parked brief.
-- Filed briefs awaiting the user's push appear with open briefs. `board ls briefs --status unpushed` selects that git label.
+## Briefs
 
-### Talks
+`Task` contains only the verbatim owner prompts or worker findings with attribution because the build reviewer judges the change against Task alone. Trace a talk or backlog item to the original owner words or report finding and include any new need the owner states. If a planner-written item has no such source, ask the owner for a sentence stating the need.
 
-Give each design question an ID. `board ls talks` shows open talks and `board ls talks --status asked` shows oldest questions first.
-- From the user's words, use `board add talk "<text>"`, stdin their verbatim need, and name the ID in your reply. A brief queued this turn is already the pointer. A plain request to add a backlog item goes straight there.
-- When the user takes up backlog, or you ask about an item/report finding/deviation, use `board add talk "<text>" --from <id>`. Stdin quotes the source as a question. It starts asked. Never enter source text as the user's words. The backlog item stays open until exhausted into briefs or dropped.
-- Before the turn ends, put each question (including a proposed design) and its options verbatim on stdin of `board ask <id>`. Record answers and further user words verbatim via `board amend <id>`. Re-ask open questions. Enter only questions as planner: a summary can look like an unmade decision. The tool attributes entries.
-- Use `board retitle <id> "<text>"` as scope changes. A user-created discussing talk you neither added nor were asked to add is their TODO. In a later session the owner entries look alike: leave discussing talks alone until raised.
-- Approved: write the briefs, then `board file <id> "<text>"` naming them. On the user's word, set aside via `board add backlog "<text>" --group "<name>" --from <id>` in a user group and file the talk naming the item. On their word, file a dropped talk with the reason or one kept as built saying so. Filed records stay in `talks/done/`.
-
-### Backlog and report findings
-
-Add backlog items only on the user's word or from a worker's out-of-scope findings. User items go to Default or a topic group (Feature is one option), even if later touched by a brief. Report findings would drown them in the same list. Sort each finding:
-1. **Decision.** Outcomes differ for the user. Ask now in a talk, or put it in `Spinoff` with first body line `Decision: <the choice>`. If you cannot name the choice, sort the finding as ready or noise below. Give implementation doubts to the brief's fresh read. Make a choice with one defensible answer in the parked Design, marked as yours for the user to read before release.
-2. **Ready.** Concrete failure or cost: park a brief (light if simple). For an unfound cause, park an investigation brief asking the worker to demonstrate the cause and fix it if small.
-3. **Noise.** Taste, already tracked or no concrete cost: drop it. The report remains the record.
-
-### Chores, groups and waits
-
-- At filing, chores are additional user steps left by the build (deploy, install, production edit, outside wait), not routine judgment that a feature works where it runs. Keep unrun checks in report/commit body. Titles fit a row. If unclear, give one-line check command/place. Long checks point to body; chores can expire unnoticed. Retitle to keep IDs: `board retitle <id> "<text>"`, `board retitle <id> --check "<check>"` or `board retitle <id> --check ""`.
-- Read `board ls backlog`. Add plain items with `board add backlog "<text>"` or `board add chore … --group …`. For Markdown bodies use stdin of `board add backlog "<text>" --body` or `board add chore … --group … --body`. Append with `board amend <id>`, rewrite with `board amend <id> --replace` and the whole body.
-- Sort the Default inbox at a pause. Choose a few lasting names by when, where or kind. Rebalance when one group dominates or singles pile up. Items list by ID within groups. Pass all moved IDs together (chores and backlog alike) to `board group <id> --to "<name>"`. Leave Spinoff and existing Spinoff-prefixed groups out of regrouping. New decisions go to `Spinoff` exactly. Changing a user's sorting or adding a topic suffix takes their word.
-- For a commit or chore dependency use `board queue <id> --after <target>`. The brief waits until the target brief is reported, the talk filed, or the chore done (`board drop <id>` refuses while a draft, queued or parked brief waits on a backlog item). On the user's word use `board queue <id> --first` (latest wins). Item waits are display only: `board add chore "<text>" --after <target>`, `board after <id> <target>`, `board after <id> --none`. Put event waits such as a push in the group or title.
-- For a few writes use plain commands. For a sweep, first `board sync` to see current edits and target IDs; then local writes such as `board retitle <id> "<text>" --local`, `board amend <id> --replace --local` or `board after <id> <target> --local`. Finish with `board sync` to publish once. Local accepts retitle, group, done, ask and non-brief amend/file/after/drop. Reads, TUI, add, new brief, next, run, sync, queue, park, block, report and brief amend/file/after/drop refuse it.
-
-## Prompt, Finding, Source, and Task
-
-Use these definitions when giving a draft its fresh read.
-
-- **Prompt:** the user's verbatim words stating the need (original request, words on a finding, or an answer adding a need not stated earlier). Bare option picks (`"1"`, `"OK"`, `"brief it"`) are **not** prompts — they are decisions for `Design`.
-- **Finding:** a worker's verbatim words as the board records them (`board show <id>` of the brief: report finding/deviation or block question under `Questions`), never a planner-written backlog title.
-- **Task:** holds **only** Prompt(s) and/or Finding(s), each preceded by one attribution line (e.g. `owner, 2026-12-01, talk t7:` or `a worker's finding in the report of brief 5 (backlog b3):`; for an answer that states a need, quote the question in the attribution line). Zero planner prose, context, or summaries — the worker's reviewer judges the diff against `Task` alone.
-- **Source:** what `Fresh read` checks the brief against: the Prompt with every question and answer marked by speaker, or the Finding with any user response. For talks include the source records below through the end of the chain. Exclude side remarks, blanket approval and planner summaries.
-
-| Origin of brief | `Task` quotes verbatim from | Attribution | `Fresh read` Source |
-|---|---|---|---|
-| Report finding without a talk | The original finding | Name the report and any backlog ID | Finding and whatever the user said to it |
-| Direct chat / plain talk | `owner` entries stating the need | `owner, <date>[, talk t7]:` | Talk (`board show <id>`) or verbatim messages + Q&A |
-| Talk with `from:` (a brief) | That brief's report finding/deviation (`board show <id>`) + any need-stating user answer | `a worker's finding in the report of brief 5, talk t9:` | Talk + full `board show <id>` of the brief |
-| Talk with `from:` (owner-authored light brief reported not built) | Carry the light brief's original `Task` verbatim + any newly stated user need from the talk | Original attribution (+ `owner, <date>, talk t9:` for any new need) | Talk + full `board show <id>` of the light brief (including its report) |
-| Talk with `from:` (a `Spinoff`) | Spinoff body verbatim + need-stating answer | `a worker's finding in report of brief 5 (backlog b3), talk t9:` | Talk + Spinoff item; source report if available |
-| Talk with `from:` (user item set aside from a talk) | That filed talk's `owner` entries (and follow its `from:` chain recursively) | Names source talk/report + current talk | Talk + every record in the `from:` chain |
-| Talk with `from:` (user item with no `from:`) | Ask user for one sentence stating the need (Loop step 1) | `owner, <date>, talk t9:` | Talk (holds the user's sentence) |
-
-## Loop
-
-1. Agree on Design before drafting, except for parked findings and light briefs. Recover the exact Prompt or Finding from the talk and its sources. If absent, ask for one sentence. A pointer to a planner-written item supplies no need.
-2. **Draft, fresh read, queue.**
-   - `board new brief <slug>` -> fill its sections (by hand, or the whole body on stdin of `board amend <id> --replace`; `board new brief <slug> --body` takes it at creation) -> Fresh read -> `board queue <id> --planner <name>`.
-   - Use your roster name from `board agents`. `BOARD_AGENT` fills a missing draft planner when the flag is omitted.
-   - **Tier** (`board agents`): `board queue <id> --tier fast` for mechanical full briefs, `board queue <id> --tier deep` or `board park <id> --tier deep` for investigations. Defaults: full standard, light fast.
-   - **Reply on queueing:** one block with marked planner choices, rebutted fresh-read findings (skip fixed ones), and the fresh reader (including a downgrade from the requested model or supplier); name light briefs as light. Without `my-run`, say when it starts: an idle runner is prompted by a message in its session; an active runner handles its run's exit in the same turn or in a new turn if its wakeup is verified. The user can amend choices. Wait only if Design contradicts their words.
-   - **Backlog conversion:** keep the item through drafting and Fresh read. If work remains, rewrite its scope with `board amend <id> --replace`. Once all covering briefs are queued or parked, retarget any waits on the item to the brief that fulfills them (check `board ls` and parked briefs; `board drop <id>` refuses while a draft, queued or parked brief waits on it), then immediately `board drop <id>`.
-   - `board done <id>` and `board file <id> "<text>"` of a talk name the briefs they free with their status (`no longer waiting: …`). If one of those or changing a wait (`board after <id> <target>`, `board after <id> --none`) frees a queued brief, tell the user without `my-run`; the runner session starts it next turn. TUI `d` is an owner action; cover freed waits when reported.
-3. **Parked briefs.**
-   - **Release (on user's word):** `board queue --parked` or `board queue <id>` (add `my-run` note as in step 2).
-   - **Ready findings** (filing or `Spinoff` cleanup): batch by code. Fresh read, then `board park <id> --planner <name>` for full briefs. Move decisions it finds to `Spinoff` and `board drop <id>` the empty draft. Overlapping files alone need no wait: workers check premises when they execute. Use an explicit wait only for a real prerequisite.
-   - **`Spinoff` cleanup (only on user's word, so parallel planners don't collide):** use the item body as Finding and its `from:` for attribution (read the source report if available). Ready -> park a brief, then `board drop <id>` per Backlog conversion. Noise -> `board drop <id>` (list ID + title). Decision -> if missing, prepend `Decision:` to the whole body via stdin of `board amend <id> --replace`. Report parked briefs with the same details as queueing: planner choices, rebutted fresh-read findings, and fresh reader (including a downgrade from the requested model or supplier); name light briefs as light. Put these details in the filing line when reporting there.
-
-## Light brief
-
-For simple changes whose design *is* the user's sentence (or a simple ready finding): no planner code read, no design talk, no premises, no fresh read. Worker handles impact analysis, remaining choices, and verification.
-
-- Choose light when the words and context settle every choice. Honor the user's choice of light or full.
-- `board new brief <slug> --light` -> paste Task verbatim, never retype -> `board queue <id> --planner <name>` or `board park <id> --planner <name>` (default tier `fast`).
-- Follow Loop step 2 for backlog conversion.
-- Put warm context under the Planner's notes lead that a light draft has in Design. The worker checks these hints against code. Task wins on disagreement.
-- **Not-built over blocking:** if the worker discovers a user decision, a change too large for focused tests to bound, or stale premise, it reports not-built (`board report <id> --not-built`) so the queue keeps moving — blocking only for dirty tree or when `board` refuses because another brief waits on it.
-- At filing the runner treats worker choices as deviations and opens a talk for an owner request reported not built. If a dependent forces a block that needs design, give the owner the design and question before amendment.
-- Reply on queueing in one line (ID, light, runner note).
+- **Full**: Agree on Design with the user, mark planner choices and use the scaffold from `board new brief <slug>`. Fresh-read before you queue or park.
+- **Light**: Use `board new brief <slug> --light` when the request or ready finding settles the design. Skip code reading, Design and fresh read. Pass any context as optional planner notes for the worker to check. The worker reports not-built if a decision, stale premise or other obstacle prevents the build, unless a dependent brief requires a block. A dirty checkout still blocks.
+- **Parked**: Park ready findings without a design talk when no user decision remains. Full briefs still get a fresh read. Keep finished briefs parked until the owner releases them. If review finds a decision in a finding-based parked brief, move it to `Spinoff` instead.
 
 ## Fresh read
 
-Before queueing or parking any non-light brief, a deep model checks the draft against committed code. When `BOARD_AGENT` is unset, read with `board review <id> --brief --source <id> --not-supplier <supplier>` naming your own supplier; `board queue <id> --planner <name>` records you. In the repo, run `board review <id> --brief --source <id>`. Board places the draft planner's supplier last, using `BOARD_AGENT` when the draft has no planner. Use `board review <id> --brief --source <id> --not-supplier <supplier>` to supply or override it. Amendments skip the fresh read.
+Board's review overrides the review rules of your global instructions for board briefs. Before queueing or parking a full brief, use `board review <id> --brief --source <id>` for the rubric and definitions. Pass the talk or other source record. Board includes its `from:` chain, and you can repeat --source for independent roots. For chat-only Source, use `board review <id> --brief --note` with the verbatim exchange on stdin.
 
-- **Board's review governs board work.** This section overrides the review rules of your global instructions for a brief: those describe a standalone session that spawns its own subagent and keeps one reviewer.
-- **Source:** repeat --source for each record the table calls for. Board follows each `from:` chain and includes the stored draft, definitions and rubric. Use --note for verbatim chat Source marked by speaker and for a worker tier other than standard before it is in the draft's header. For chat-only Source, use `board review <id> --brief --note`.
-- **Follow-ups:** a read of the same draft continues that reader's session when it can and selects afresh when it cannot. Use the same Source flags and put chat context and each earlier finding with its fix or rebuttal in the note. Whenever you want another reader, add --fresh, as in `board review <id> --brief --source <id> --fresh`. A follow-up is your call.
-- **Fallback:** if no agent answers or starts, add --prompt to print the same packet for a fresh harness subagent (remove --fresh if used) and tell the user why. If a reader of your supplier answered, include the stderr lines explaining who failed or was skipped.
-- Fix or rebut findings and queue. **Never rebut kind 5** (a user decision in a finding-based parked brief with no design talk). Move the finding to `Spinoff`. Pause and ask the user only if Design contradicts their words.
+If the draft names no planner and `BOARD_AGENT` is unset, pass --not-supplier with your supplier for the fresh read, and record your roster name with --planner when you queue or park. Fix or rebut findings. Use `board review --help` for follow-ups, a fresh reader, or the prompt for a fresh harness subagent if no roster agent answers.
 
-## Delegating
+## Communication
 
-Use subagents within your harness. Across harnesses use `board agent <name>` or `board agent --tier <tier>` (`board agent --tier <tier> --not-supplier <supplier>` for independent reads, `board agent --tier fast` for exploration). These one-offs keep no session and can read files across the filesystem, including run logs and board files. Pass one-off context on stdin. Write access depends on harness (SPEC.md). For a draft, use Fresh read above.
-
-## Talking to the user
-
-- **At a pause** (design approved/set aside, or user asks): after the turn's check give one `Since last time` line with waiting talk IDs (`board ls talks --status asked`). Keep this to pauses so questions get read.
-- **"Show me the board":** run chore checks, `board done <id>` finished chores, report changes and asked talks in one line. From a run, only a user-bound block interrupts design; filing gets one line.
-- **No orphan questions:** every question about project work ending a turn must live on a board ID (`asked` talk or blocked brief). Only clarifying a message just sent needs none.
-
-## Brief sections
-
-`board new brief <slug>` writes suggested headings below the header. The light scaffold has Task and optional planner notes. Queueing and parking require a title and Task, plus Design for a full brief. Amendments, block questions and a body on stdin must not contain a `## ` line outside a code fence that board writes itself (`## Report`, `## Amendments`, `## Questions`; use `###` in amendments and questions) or an unclosed fence (`board` refuses them). Use the Task definition above. `board run` supplies the Worker protocol at launch.
-
-- **Title** (`# `): what the brief does.
-- **Task:** per Prompt or Finding: one attribution line (quoting the question if it's a need-stating answer), then verbatim words; nothing of yours.
-- **Design:** approved decisions (user option picks marked with date), every other choice marked as planner's choice, and rejected alternatives for the commit body. A light brief: below the Planner's notes lead, referents, talk/report IDs, files and entry points already seen, dated quotes of ruled-out readings, done criteria; for findings, why ready without a user decision.
-- **Premises:** what must still hold at HEAD; entry points, files.
-- **Out of scope:** what not to touch.
-- **Verification:** focused tests, lint.
-- **Not doable by the worker:** unrun checks go in report and commit body; chores are additional user steps, not routine judgment of the built feature.
+- When queueing or parking, name the brief, planner choices, rebutted fresh-read findings and reviewer, including any downgrade. Label light briefs. Without `my-run`, say when the runner can start queued work. An idle runner needs a turn in its own session.
+- At pauses give a short `Since last time` update with asked talk IDs. For “Show me the board”, run the chore checks and use `board done <id>` for completed chores.
+- Delegate within the harness or use `board agent <name>` for one-off work across suppliers.

@@ -1,65 +1,34 @@
 ---
 name: my-run
-description: "On top of `my-plan`, make this session the one per project that runs the briefs. Start one headless worker run per brief, which builds it, commits and exits; file what it reports and answer its blocks."
+description: "On top of my-plan, make this the one runner session per project. Start headless workers, file their reports and answer their blocks."
 disable-model-invocation: true
 ---
 
 # Run
 
-Stacks on `my-plan` for the one runner session per project: starts headless worker runs, files reports, and answers blocks. If `my-plan` is not loaded in this session, ask the user to load it (in Claude Code, `/my-plan`) and wait. You cannot invoke it yourself, and its installed path varies. The user notices duplicate runner sessions. `board run` refuses a claim while a brief is started or blocked.
-
-`board --help`, `board <command> --help`, and `board agents` are the reference for flags and output. Filing lives here (never in `my-plan`) so one session owns run completions and never duplicates spinoffs or chores.
+Load this on top of `my-plan` in one session per project. If `my-plan` is missing, ask the user to load it before running. This session owns the work between runs so reports, spinoffs and chores are filed once. Use CLI help for mechanics.
 
 ## The worker run
 
-- Each `board run` call (claim/start, continue, or restart) waits for the worker to exit and prints what became of the brief. A run that ends with the brief still `started` is a stall: the same call continues it once, then restarts it once, and its last status line says what it tried. Recovering a stall is board's, not yours.
-- Model/harness/effort come solely from the roster (`board agents`) and brief tier — never hardcode harness commands or read legacy worker-command sections in project docs. Restarts prefer agents not tried yet (header `tried:`), another supplier first. `board run --restart <id>` starts a fresh run of a started brief by hand, when the user asks for one.
-- **How to run it:** Keep your turn active until the live run exits and you handle its exit (Loop step 4). If the shell yields a handle, wait on it and resume waiting whenever it yields again. This applies to every start, continue and restart. Use the maximum allowed timeout when waiting in the foreground (a timeout kills the worker and leaves a stall).
-- **Verified wakeup:** You may end the turn with a live run only if your harness documents that exit starts a new runner turn for this launch method, or a trial with that harness and launch method showed a new runner turn after exit and before any user input. A terminal completion indicator or a result available to poll is insufficient. Handle the exit in the turn it starts.
-- Ending `board run` kills its worker: the user restarts this session only when no brief is `started`. A blocked worker has exited.
+- **How to run it:** Keep your turn active until the live run exits and you handle its exit. Wait on a live handle each time the shell yields. Ending `board run` kills its worker.
+- End the turn with a live run only if the harness documents a new turn on exit for that launch method, or a trial showed one before any user input. An exit indicator or a result available to poll is insufficient. Handle the exit in the turn it starts.
+- When a fresh session finds a brief already started, leave its claim alone and tell the user. For an explicit owner-requested restart of a started brief, see `board run --restart <id>`.
 
 ## Loop
 
-1. **Start a run** when no `board run` of this session is still running.
-   - Start it: `board run` from the project directory, and act on its line (step 4). It claims the next brief that waits on nothing, or says why not (`queue empty…`, a brief already `started` or `blocked`), and records `builder:` and `run:`. Pick or record no ID yourself. Runs share the checkout and test DB.
-   - Try again after queueing, `board done <id>`, `board after <id> <target>`, `board after <id> --none`, `board file <id>`, and at the start of every turn. When filing, follow step 2's ordering for starting the next run. An idle runner needs a turn in its session.
-   - If a new session starts with a brief already `started`, start nothing and tell the user (you cannot tell if another process still owns it).
+1. **Start a run.** Call `board run` from the project directory when idle, at turn start and after freeing work. Check for reported and blocked work first.
+2. **File reports.** On run exit and turn start, check `board ls briefs --status reported` and `board ls talks --status asked`. Record talk answers per `my-plan`. Read each report with `board show <id>`. Treat light-brief worker choices as deviations. Triage findings per `my-plan`, open a talk with `board add talk "<text>" --from <id>` for decisions you need now, and add chores for additional user steps.
+   - Use `board file <id>` or `board file <id> --no-commits` for a repo-unchanging build. Finish and park ready drafts in the same turn before starting more work. With verified wakeup you may start the next run after filing and finish the drafts while it builds.
+   - Use `board file <id> --not-built` for a not-built report. Open a talk for a light brief from the owner's words and preserve its original Task in any resulting full brief. For other briefs, report if the work is already done at HEAD or put unresolved work and the decision it needs in `Spinoff`.
+3. **Handle blocks.** Read Questions with `board show <id>`. Answer when Design covers it or there is one defensible answer. Prefix your answer with `planner's answer, <date>:`. Escalate real choices, failed premises, or a light brief that needs design to unblock a dependent. Fix a startup failure before resuming, or leave it blocked if it needs the user. Record the answer with `board amend <id>`, then `board run --continue <id>`.
+4. **Handle exit.** File a reported brief or handle a blocked one, then run eligible work. Read the run log whenever the outcome is anything other than reported or is unclear. On a stall, use board's outcome and log to tell the user what happened. For a refusal, resolve the reported cause before trying again. For exit 5, get approval and retry the same command as instructed. An empty queue needs a mention only if the user is waiting.
 
-2. **File reported briefs.** Check `board ls briefs --status reported` together with `board ls talks --status asked` (record user answers via `board amend <id>` before replying) on run end (step 4), at the start of every turn, before replying or writing the next brief, and whenever the user asks for the board. This catches reports left by another session too. For each reported brief, read `board show <id>`:
-   - **Exposed secret:** if its report names a secret value that reached output, immediately alert the owner in a block of its own by secret name and exposed surface only; never quote the value. Add a rotation chore with `board add chore "Rotate the exposed <secret name>" --from <id>`. A rotation is cheap; hiding the exposure is the real damage.
-   - Treat each light-brief worker choice as a deviation because nobody approved it before the build. An inaccurate note points to something Task left unsaid. For a deviation to keep or undo, or a finding whose decision you want now, open `board add talk "<text>" --from <id>` before replying, with your question quoting the report on stdin. Name its ID in the reply. A deviation you do not ask about needs only the filing line if relevant.
-   - **Out-of-scope findings (not asked now):** triage per `my-plan` immediately while the report is in context:
-     - *Decision:* `board add backlog "<text>" --group "Spinoff" --from <id> --body` (title in report's words, stdin its `Decision: <choice>` line. A later Task quotes the report itself).
-     - *Ready:* create a draft now so the finding survives the filing turn (`board new brief <slug>`, or `board new brief <slug> --light` for simple findings, as most are. The mark is set at creation. Batch findings touching the same code. Paste each verbatim below its attribution line). Uncertainty about implementation is no reason for backlog.
-     - *Noise:* drop.
-   - **Additional user step left by the build:** add a chore with `board add chore "<text>" --group "<name>" --from <id>`. If completion is not clear from the title, use `board add chore "<text>" --group "<name>" --check "<check>" --from <id>`. Do not make a chore just to judge that the built feature works where it runs; keep checks the worker could not run in the report and commit body.
-   - **File:** `board file <id>` (or `board file <id> --no-commits` for repo-unchanging briefs like investigations). Filing verifies commits in the repo.
-   - **Finish & park ready drafts in the same turn:** after `board file <id>`, finish the drafts before starting the next run (step 1). With a verified background wakeup, start the next run first so the worker can build while you write. Follow `my-plan` Loop step 3 and Light brief: full drafts get a fresh read, light ones skip it. Keep the filing update to one line. If a turn is cut short leaving a Task-only draft, finish and park it next turn.
-   - **Not-built briefs:** run `board file <id> --not-built` (requires no commit).
-     - For a **light brief from the user's words**, open `board add talk "<text>" --from <id>` in the same turn with your question quoting the report on stdin. Carry the original `Task` verbatim into any resulting full brief.
-     - Otherwise, if already fixed at HEAD, say so in the filing line. For work still open, add a `Spinoff` item (`board add backlog "<text>" --group "Spinoff" --from <id> --body`) with the decision now needed, the Task or its finding, and the failed premise in the report's words.
+## Secret exposure
 
-3. **Handle a `blocked` brief** (from step 4 or start-of-turn check). Read Questions via `board show <id>`. If its block names a secret value that reached output, immediately alert the owner in a block of its own by secret name and exposed surface only; never quote the value. Add a rotation chore with `board add chore "Rotate the exposed <secret name>" --from <id>`. A rotation is cheap; hiding the exposure is the real damage.
-   - **A dependent brief waits on a light brief that needs a design.** Put the design to the owner with the block question and wait for approval before any amendment, even when you see only one defensible design.
-   - **Otherwise answer yourself** if the approved Design covers it or the question has one defensible answer. For example, the worker can prove a failure predates the brief and fix it under its protocol in a separate commit. Sending the user a question with one answer delays the queue. To record who decided, prefix your amendment with `planner's answer, <date>:` and mention it in the filing line.
-   - **Ask the user at once** (see Talking to the user) for real choices or anything the approved design and code cannot answer, including an unfound cause, failed premise or broken design.
-   - **Startup failure (“board run: could not start…”):** fix the cause before amending; if it needs the user or repeats on recovery, leave blocked and tell the user once.
-   - Record the answer with `board amend <id>` (moves brief to `started`), then resume with `board run --continue <id>`. Board sends its own line (read the brief, continue or block) and starts a new run instead when the old one cannot be continued (no `run:`, as after a startup failure; agent gone; harness missing).
+If a report or block mentions a secret value that reached output, immediately alert the owner in a separate message using only the secret name and exposed surface. Never quote the value. Before filing or resuming, add a rotation chore with `board add chore "Rotate the exposed <secret name>" --from <id>`.
 
-4. **Handle `board run` exit.** Act on the status line `board run` prints (ignore an exit you caused for an amendment, since its own continuation would race a second one):
-   - `<id> reported`: follow step 2 to file it, finish drafts and start the next eligible run in the stated order.
-   - `<id> blocked`: handle block (step 3).
-   - `<id> started: …; tried …`: every run `tried` names ended without a report (stderr notes say why a step was skipped). Tell the user once with the line and what the logs show; start no recovery of your own.
-   - `queue empty…`: nothing to start; say so only if the user is waiting on it.
-   - Exit 5 (this shell may not write what the run needs): request approval and run the same command again, as its message says; it is no end of the cycle.
-   - Other stderr refusal (a brief already `started` or `blocked`, missing agent, unreachable remote): tell the user once and end the cycle so a refusal cannot retrigger it. A `blocked` brief is step 3's.
-   - **Read the run log** (`board run` prints its path) whenever the outcome isn't `reported` or the report is unclear; keep the status line and give the user what the log shows alongside it. Even a clean exit may hide a denied action or harness-only explanation.
+## Communication
 
-## Talking to the user
-
-- **Filing update:** one concise line naming filed briefs, added chores/backlog/parked briefs/talks by ID, noise drop count, and any self-answered block (e.g. `Filed 14: c9, b7 added; parked 15; dropped 2 noise; t9 asks about deviation; self-answered block: fix older bug`). This shows what was dropped, what will build and which decisions await the user. For each newly parked full brief, include its planner choices, any rebutted fresh-read findings, and the fresh reader (including a downgrade from the requested model or supplier); name light briefs as light. Add a second line only for a deviation the user needs to know before the next brief builds on it. Handle any mid-turn exit in that turn and include the filing update before the final reply.
-- **Message during a live run:** answer in an interim message or do the requested work, then resume waiting on the live handle in the same turn. If the run exited while you worked, handle its exit in this turn.
-- **At a pause (`Since last time`):** at the next pause after step 2, even after a filing line, give one line per filed brief with its ID, chores, backlog items and parked briefs by ID; for each parked brief, include or point to its filing-line choices and fresh-read details. Include the `asked` talks.
-- **"Show me the board":** run step 2 before checking chores.
-- **Blocked brief needing the user:** its run has ended. Interrupt the design conversation immediately with a separate block headed `Worker blocked on <id>` containing the question, options, and recommendation.
-- **User decision on a `started` brief:** `board amend <id>` **first** (it refuses a reported brief, and `board report <id>` requires a started one) -> kill the live `board run` (check the port after stopping the worker; stop its orphaned dev server once no brief is `started`) -> resume from the worker's context and tree with `board run --continue <id>`. Follow How to run it for the continuation's handle.
+- Give a one-line filing update with IDs, choices, self-answered blocks and the number of findings dropped as noise. Include the parked-brief review details from `my-plan`. At the next pause, summarize filed briefs and follow-ups by ID under `Since last time`, including asked talks. For “Show me the board”, file reports before checking chores.
+- Interrupt immediately for a block needing the user. Give the brief ID, question, options and recommendation.
+- If the user makes a decision on a started brief, record it first with `board amend <id>`, then stop the live run and clean up its orphaned dev server if applicable. Skip normal exit handling for the run you stopped and use `board run --continue <id>`. Handle the new run's exit yourself.
