@@ -53,7 +53,7 @@ pub(crate) fn draft_prompt(
          1. Design adds beyond or contradicts Source without marking it as planner's choice.\n\
          2. A Premise fails at HEAD (verified in code).\n\
          3. Verification would pass with the change wrong.\n\
-         4. `Task` states a need Source lacks, omits a need Source states, or contains design.\n\
+         4. `Task` states a need or reason Source lacks, omits one Source states, or contains design.\n\
          5. *(Finding-based parked brief with no design talk)* A choice marked as planner's is actually a user decision (outcomes differ for the user).\n\
          6. The brief asks for a worker tier too low for the work. The requested tier is {tier}.\n\n\
          ## Definitions\n\n{DEFINITIONS}\n\n{sources}## Draft at {}\n\n{}",

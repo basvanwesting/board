@@ -902,7 +902,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
         "1. Design adds beyond or contradicts Source",
         "2. A Premise fails at HEAD",
         "3. Verification would pass with the change wrong.",
-        "4. `Task` states a need Source lacks, omits a need Source states, or contains design.",
+        "4. `Task` states a need or reason Source lacks, omits one Source states, or contains design.",
         "5. *(Finding-based parked brief with no design talk)*",
         "6. The brief asks for a worker tier too low for the work. The requested tier is deep.",
         "## Definitions\n\n- **Source:** what the owner said or a worker's report found, as board's records below or the planner's note give it, with questions and answers marked by speaker.\n",
