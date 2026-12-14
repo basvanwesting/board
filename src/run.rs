@@ -295,7 +295,7 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
         Harness::Claude => "",
     };
     // A sentence about a harness's limit goes only to the harness where it
-    // was shown (brief 132, SPEC.md "Worker prompt"): Claude Code's Bash tool
+    // was shown (brief 132; SPEC.md, Commands, Worker prompt): Claude Code's Bash tool
     // caps a command at 10 minutes, which killed a review in brief 115; a
     // headless codex run aborts its subagents and background commands at its
     // exit (brief 63); agy waits for both (brief 64), claude -p for a

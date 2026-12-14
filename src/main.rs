@@ -64,18 +64,22 @@ enum Command {
     /// Hand a draft brief to the worker, or put a queued brief first
     #[command(group(ArgGroup::new("which").required(true).args(["id", "parked"])))]
     Queue {
-        /// Like 128: a draft or a parked brief, or a queued one with --first
+        /// Like 128: a draft or a parked brief (on a parked brief only
+        /// --first applies), or a queued one with --first
         id: Option<BriefId>,
-        /// Every parked brief of the project, in one commit; no id and no
-        /// other flag
+        /// Every parked brief of the project, in one commit (all checked
+        /// first, or none queued); prints `nothing parked` when none exist
         #[arg(long, conflicts_with_all = ["id", "after", "first", "tier", "planner"])]
         parked: bool,
         /// What it waits on: `run` skips it until that brief is reported or
-        /// filed, or that chore or backlog item is gone
+        /// filed, that talk is filed, or no file with that id remains on the
+        /// board
         #[arg(long, value_name = "ID")]
         after: Option<ItemId>,
         /// First in the queue, before every brief queued; also on a brief
-        /// queued already, alone. The latest --first wins
+        /// queued already, alone. Ordered by descending `first:` counter
+        /// (ties, such as two offline promotions, fall back to `queued:`
+        /// time, then number)
         #[arg(long)]
         first: bool,
         /// The tier of agent `board run` starts it on: fast, standard or
@@ -131,17 +135,21 @@ enum Command {
         /// No `## ` line outside a code fence; use `###`
         question: Text,
     },
-    /// Append stdin under a brief's ## Amendments (a blocked brief resumes),
-    /// to a talk as the owner's words (an asked talk resumes), or to a
-    /// chore's or backlog item's body after a blank line: Markdown, stored
-    /// as given. With --replace, stdin in place of a body
+    /// Append stdin under a queued, started or blocked brief's ## Amendments
+    /// (a blocked brief resumes) or to an open talk as the owner's words (an
+    /// asked talk resumes; neither takes an unclosed fence or `## ` outside a
+    /// fence, use `###`), or to a chore's or backlog item's body after a
+    /// blank line: Markdown, stored as given. With --replace, stdin in place
+    /// of a body
     Amend {
         /// Like 128, c12, b41 or t7
         id: ItemId,
         /// Make stdin the item's body in place of the one it has; empty
         /// stdin removes it. For a draft or a parked brief, all of its file
-        /// under the header. Not for a talk or a queued or later brief: its
-        /// turns or amendments are a record of what was decided when
+        /// under the header (refusing unclosed fences and reserved
+        /// ## Questions, ## Amendments or ## Report headings). Not for a
+        /// talk or a queued or later brief: its turns or amendments are a
+        /// record of what was decided when
         #[arg(long)]
         replace: bool,
     },
@@ -229,7 +237,7 @@ enum Command {
     After {
         /// Like 128, c12 or b41
         id: ItemId,
-        /// What it waits on, like 128, c12 or b41
+        /// What it waits on, like 128, c12, b41 or t7
         target: Option<ItemId>,
         /// Wait on nothing: the `after:` line goes
         #[arg(long)]
@@ -320,7 +328,9 @@ enum NewItem {
         #[arg(long)]
         light: bool,
         /// Read the body from stdin, from the `# ` title line on, in place
-        /// of the sections to fill: Markdown, stored as given
+        /// of the sections to fill: Markdown, stored as given (refusing
+        /// unclosed fences and reserved ## Questions, ## Amendments or
+        /// ## Report headings)
         #[arg(long)]
         body: bool,
     },
@@ -1239,8 +1249,9 @@ mod local {
     }
 }
 
-/// SPEC.md: every command the planner skills name must exist as they name it,
-/// and so must every command the README names. Each `board` invocation in
+/// SPEC.md, Quality bar: every command the planner skills name must exist as
+/// they name it, and so must every command the README names. Each `board`
+/// invocation in
 /// their code is parsed by the definition above, nothing is run: a renamed
 /// command or flag breaks this test, not the first agent that follows the
 /// skill or the first reader who follows the README. The README's status

@@ -4,8 +4,8 @@
 //!
 //! A record on this machine, not on the board: a harness session lives in
 //! the harness's own state here, and a board write from `board review`
-//! would take the board-data lock and push mid-run (SPEC.md, Brief
-//! attribution). One file per project, brief and stage under the state
+//! would take the board-data lock and push mid-run (SPEC.md, Commands,
+//! Review sessions). One file per project, brief and stage under the state
 //! directory, beside the run output; it names the checkout and, for a
 //! build, the worker run it belongs to. A record of another checkout or run is not
 //! this scope's, so the read is fresh and its answer replaces the record.

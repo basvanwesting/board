@@ -38,7 +38,7 @@ pub struct Reviewing<'a> {
     pub notes: &'a dyn Fn(String),
 }
 
-/// The two stages of a brief (SPEC.md, `board review`).
+/// The two stages of a brief (SPEC.md, Commands).
 #[derive(Debug, Clone, Copy)]
 pub enum ReviewStage<'a> {
     Build(BuildReview<'a>),
@@ -691,8 +691,8 @@ impl Board {
     }
 
     /// Where the command runs, and so where a run builds: the project's
-    /// checkout, or with `--board` whatever directory that is (SPEC, `board
-    /// run`).
+    /// checkout, or with `--board` whatever directory that is (README.md,
+    /// The worker run).
     pub(crate) fn cwd(&self) -> &Path {
         &self.cwd
     }

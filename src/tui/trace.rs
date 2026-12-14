@@ -1,4 +1,4 @@
-//! Random event traces through the TUI's state (SPEC.md, TUI, Tests).
+//! Random event traces through the TUI's state (SPEC.md, Quality bar).
 //!
 //! A trace is what the runtime can send: keys, resizes, the clock, file
 //! changes, loads of files that change between them, a load that fails, a

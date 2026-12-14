@@ -2,7 +2,7 @@
 //! yank) and the real write loop: a remote and two clones, keys given up
 //! front, a screen in memory (`board::tui::run_headless`). What comes back
 //! is checked on the remote, on the other clone and in what the editor and
-//! the clipboard were handed (SPEC.md, TUI).
+//! the clipboard were handed (SPEC.md, Quality bar).
 //!
 //! The TUI is a library call, so its git and its editor inherit this
 //! process's environment, where the binary's tests clear it per process.
