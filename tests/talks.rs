@@ -551,9 +551,7 @@ fn queued(machine: &Machine, number: u32, args: &[&str]) {
     let file = format!("proj/briefs/{number}-b.md");
     machine.write_body(&file, "", SECTIONS);
     let id = number.to_string();
-    machine
-        .board(&[&["queue", &id, "--plan-reviewer", "reader"][..], args].concat())
-        .ok();
+    machine.board(&[&["queue", &id][..], args].concat()).ok();
 }
 
 #[track_caller]

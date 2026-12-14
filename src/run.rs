@@ -419,9 +419,8 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          - Out-of-scope findings: don't fix (except pre-existing failure above); list in the \
          report.\n\
          - Done: `board report {id}` (stdin: commands/results, not doable, \
-         {report_details}, fixes outside Design, out-of-scope findings). Board includes recorded \
-         reviewers. Use `board report {id} --build-reviewer subagent` if you used a harness fallback, \
-         keeping the not-built flag when applicable. Stop.\n\
+         {report_details}, fixes outside Design, out-of-scope findings). Name the reviewers in the report, \
+         using `subagent` for a harness fallback. Stop.\n\
          - Blocked: {block_reason}`board block {id} \"<question>\"` (no `## ` outside code \
          fences, use `###`), then stop."
     )

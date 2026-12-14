@@ -23,8 +23,8 @@ use crate::ops::{
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
-use crate::review::{self, Attribution, Reviewers};
-use crate::roster::{self, Asked, Input, OneOff, Pick, Roster, Sessions, Tier};
+use crate::review;
+use crate::roster::{self, Input, OneOff, Pick, Roster, Sessions, Tier};
 use crate::run::AssignWorker;
 use crate::session::{Kept, Scope, Stage};
 use crate::sync::{self, Fetched, Note};
@@ -382,30 +382,6 @@ impl Board {
         }
     }
 
-    fn reviewers(&self, id: BriefId, stage: Attribution) -> Reviewers {
-        Reviewers::new(
-            &crate::session::review_dir(&self.state, &self.project),
-            id,
-            stage,
-        )
-    }
-
-    fn record_review(
-        &self,
-        id: BriefId,
-        stage: Attribution,
-        answer: &Asked,
-        command: OneOff,
-        notes: &dyn Fn(String),
-    ) {
-        if let Err(error) = self.reviewers(id, stage).record(&answer.name) {
-            notes(format!(
-                "note: {command}: could not record reviewer {}: {error}",
-                answer.name
-            ));
-        }
-    }
-
     fn review_build(
         &self,
         id: BriefId,
@@ -494,11 +470,8 @@ impl Board {
         );
         // The session is recorded before the spill's cleanup can fail:
         // its reviewer has seen this packet either way.
-        if let Ok(answer) = &answer {
-            self.record_review(id, Attribution::Build, answer, command, asked.notes);
-            if let Some(scope) = &scope {
-                remember(scope, answer.kept.as_ref(), command, asked.notes);
-            }
+        if let (Ok(answer), Some(scope)) = (&answer, &scope) {
+            remember(scope, answer.kept.as_ref(), command, asked.notes);
         }
         if !matches!(answer, Err(Error::WriteRefused(_))) {
             let cleanup = prompt.clean_up();
@@ -587,7 +560,6 @@ impl Board {
                 another: asked.fresh,
             },
         )?;
-        self.record_review(id, Attribution::Draft, &answer, command, asked.notes);
         remember(&scope, answer.kept.as_ref(), command, asked.notes);
         Ok(answer.text)
     }
@@ -783,15 +755,7 @@ impl Board {
                 tx.require_given(&format!("queue {id}"), target)?;
             }
             let load_roster = tx.roster_loader(&self.root);
-            let load_reviewers = || self.reviewers(id, Attribution::Draft).names();
-            let queued = ops::queue(
-                &mut tx.project,
-                id,
-                asked,
-                now,
-                &load_roster,
-                &load_reviewers,
-            )?;
+            let queued = ops::queue(&mut tx.project, id, asked, now, &load_roster)?;
             Ok((queued.clone(), queued))
         })
     }
@@ -818,7 +782,6 @@ impl Board {
                 planning,
                 now,
                 &load_roster,
-                &|| self.reviewers(id, Attribution::Draft).names(),
             )?;
             Ok((parked.clone(), parked))
         })
@@ -978,18 +941,10 @@ impl Board {
 
     /// Makes the text the started brief's `## Report` and reports it. With
     /// `not_built`, refused while a draft, queued or parked brief waits on it.
-    pub fn report(
-        &self,
-        id: BriefId,
-        text: &Text,
-        build_reviewer: Option<&[Line]>,
-        not_built: bool,
-    ) -> Result<(), Error> {
+    pub fn report(&self, id: BriefId, text: &Text, not_built: bool) -> Result<(), Error> {
         let now = now()?;
-        let mut names = self.reviewers(id, Attribution::Build).names()?;
-        names.extend_from_slice(build_reviewer.unwrap_or_default());
         self.local_first("report", &|tx| {
-            let reported = ops::report(&mut tx.project, id, text, &names, not_built, now)?;
+            let reported = ops::report(&mut tx.project, id, text, not_built, now)?;
             Ok(((), reported))
         })
     }

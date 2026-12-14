@@ -218,12 +218,11 @@ fn roster(a: &Machine, harness: &str) {
     );
 }
 
-fn written_draft(a: &Machine, id: u32, light: bool) {
-    let light = if light { "light: true\n" } else { "" };
+fn written_draft(a: &Machine, id: u32) {
     a.write(
         &format!("proj/briefs/{id}-build.md"),
         format!(
-            "id: {id}\nstatus: draft\n{light}planner: planner\n\n# Build\n\n\
+            "id: {id}\nstatus: draft\nplanner: planner\n\n# Build\n\n\
              ## Task\nBuild it.\n## Design\nDesign.\n## Premises\nPremises.\n\
              ## Out of scope\nLimits.\n## Verification\nChecks.\n## Not doable by the worker\nNone.\n"
         ),
@@ -231,62 +230,44 @@ fn written_draft(a: &Machine, id: u32, light: bool) {
 }
 
 #[test]
-fn draft_attribution_orders_names_merges_flags_and_stays_out_of_the_build_list() {
+fn answered_reviews_leave_board_data_and_legacy_ledgers_alone() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
     fakes(&bin);
+    let state = a.home().join(".local/state/board/reviews/proj");
     a.write(
         "agents.md",
         "planner claude m - deep p work,agent\nreader codex m low deep r agent\n\
          builder claude m - fast p work\nbuild-reader agy m - fast b review\n",
     );
-    for (number, verb, extra) in [
-        (1, "queue", &[][..]),
-        (2, "park", &[][..]),
-        (3, "queue", &["--plan-reviewer", "subagent,reader"][..]),
-    ] {
+
+    for (number, verb) in [(1, "queue"), (2, "park")] {
         let id = number.to_string();
-        written_draft(&a, number, false);
+        written_draft(&a, number);
         a.board(&["sync"]).ok();
         let before = world.remote_main();
         let draft = a.board(&["show", &id]).ok();
-        for (flags, name) in [
-            (&[][..], "reader"),
-            (&["--fresh", "--not-supplier", "r"][..], "planner"),
-        ] {
-            let args = [&[id.as_str(), "--brief", "--note"][..], flags].concat();
-            let (code, _, notes) = review(&a, &bin, &args, "Source");
-            assert_eq!(code, 0, "{notes}");
-            assert!(
-                notes
-                    .lines()
-                    .any(|line| line == format!("board: answered by {name}"))
-            );
-            assert_eq!(a.head_of(&a.data()), before);
-            assert_eq!(world.remote_main(), before);
-            assert_eq!(a.board(&["show", &id]).ok(), draft);
-        }
-        a.board(&[&[verb, &id][..], extra].concat()).ok();
-        let expected = if extra.is_empty() {
-            "reader, planner"
-        } else {
-            "reader, planner, subagent"
-        };
-        assert!(
-            a.board(&["show", &id])
-                .ok()
-                .contains(&format!("\nplan-reviewer: {expected}\n"))
-        );
+        let (code, _, notes) = review(&a, &bin, &[&id, "--brief", "--note"], "Source");
+        assert_eq!((code, notes.as_str()), (0, "board: answered by reader\n"));
+        assert_eq!(a.head_of(&a.data()), before);
+        assert_eq!(world.remote_main(), before);
+        assert_eq!(a.board(&["show", &id]).ok(), draft);
+        let ledger = state.join(format!("{id}-brief.reviewers"));
+        assert!(!ledger.exists(), "{ledger:?}");
+        fs::write(&ledger, "legacy-reader\n").unwrap();
+
+        a.board(&[verb, &id]).ok();
+        assert!(!a.board(&["show", &id]).ok().contains("\nplan-reviewer:"));
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), "legacy-reader\n");
     }
 
     a.board(&["next"]).ok();
-    let path = "proj/briefs/1-build.md";
     let started =
         a.board(&["show", "1"])
             .ok()
             .replacen("\n\n", "\nbuilder: builder\nrun: r1\n\n", 1);
-    a.write(path, &started);
+    a.write("proj/briefs/1-build.md", &started);
     a.board(&["sync"]).ok();
     fs::write(a.proj().join("pending"), "build diff\n").unwrap();
     let before = world.remote_main();
@@ -298,115 +279,15 @@ fn draft_attribution_orders_names_merges_flags_and_stays_out_of_the_build_list()
     assert_eq!(a.head_of(&a.data()), before);
     assert_eq!(world.remote_main(), before);
     assert_eq!(a.board(&["show", "1"]).ok(), started);
+    let ledger = state.join("1-build.reviewers");
+    assert!(!ledger.exists(), "{ledger:?}");
+    fs::write(&ledger, "legacy-reviewer\n").unwrap();
+
     a.board_with_input(&["report", "1"], b"Built.\n").ok();
     let reported = a.board(&["show", "1"]).ok();
-    assert!(reported.contains("\nplan-reviewer: reader, planner\n"));
-    assert!(reported.contains("\nbuild-reviewer: build-reader\n"));
-}
-
-#[test]
-fn draft_handoff_requires_a_reviewer_for_full_briefs_only() {
-    let world = World::with_planner();
-    let a = world.a();
-    for (number, verb) in [(1, "queue"), (2, "park")] {
-        let id = number.to_string();
-        written_draft(&a, number, false);
-        let error = a.board(&[verb, &id]).failed(1);
-        assert!(error.contains(&format!("board review {id} --brief --source <id>")));
-        assert!(a.board(&["show", &id]).ok().contains("\nstatus: draft\n"));
-        written_draft(&a, number, true);
-        a.board(&[verb, &id]).ok();
-        assert!(!a.board(&["show", &id]).ok().contains("\nplan-reviewer:"));
-    }
-}
-
-#[test]
-fn build_attribution_survives_run_changes_and_a_reviewer_without_a_session() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    fakes(&bin);
-    fs::write(a.proj().join("pending"), "build diff\n").unwrap();
-    let roster = |name, harness| {
-        a.write(
-            "agents.md",
-            format!("builder claude m - fast p work\n{name} {harness} m - fast r review\n"),
-        );
-    };
-    brief(&a, 1, "builder: builder\nrun: first\n");
-    roster("first", "agy");
-    assert_eq!(review(&a, &bin, &["1"], "").2, "board: answered by first\n");
-
-    brief(&a, 1, "builder: builder\nrun: restarted\n");
-    roster("second", "codex");
-    executable(
-        &bin.join("codex"),
-        r#"#!/bin/sh
-/bin/cat >/dev/null
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"No session"}}'
-"#,
-    );
-    assert_eq!(
-        review(&a, &bin, &["1"], ""),
-        (
-            0,
-            "No session\n".to_owned(),
-            "board: answered by second\n".to_owned()
-        )
-    );
-    roster("first", "agy");
-    assert_eq!(review(&a, &bin, &["1"], "").2, "board: answered by first\n");
-    a.board_with_input(&["report", "1"], b"Built.\n").ok();
-    assert!(
-        a.board(&["show", "1"])
-            .ok()
-            .contains("\nbuild-reviewer: first, second\n")
-    );
-}
-
-#[test]
-fn not_built_reports_use_reviews_even_without_a_run_and_can_append_a_fallback() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    fakes(&bin);
-    roster(&a, "codex");
-    fs::write(a.proj().join("pending"), "build diff\n").unwrap();
-    for (number, extra, expected) in [
-        (1, &[][..], Some("rev")),
-        (
-            2,
-            &["--build-reviewer", "subagent,rev"][..],
-            Some("rev, subagent"),
-        ),
-        (3, &[][..], None),
-    ] {
-        brief(&a, number, "builder: builder\n");
-        let id = number.to_string();
-        if expected.is_some() {
-            let (code, _, notes) = review(&a, &bin, &[&id], "");
-            assert_eq!(code, 0, "{notes}");
-            assert!(notes.contains("no review session is kept"));
-            assert!(notes.ends_with("board: answered by rev\n"));
-            if number == 1 {
-                a.git(&a.proj(), ["add", "pending"]);
-                a.git(&a.proj(), ["commit", "-qm", "Partial build"]);
-                fs::write(a.proj().join("pending"), "next diff\n").unwrap();
-            }
-        }
-        a.board_with_input(
-            &[&["report", &id, "--not-built"][..], extra].concat(),
-            b"Stopped.\n",
-        )
-        .ok();
-        let reported = a.board(&["show", &id]).ok();
-        assert_eq!(
-            reported
-                .lines()
-                .find_map(|line| line.strip_prefix("build-reviewer: ")),
-            expected
-        );
-    }
+    assert!(!reported.contains("\nplan-reviewer:"));
+    assert!(!reported.contains("\nbuild-reviewer:"));
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), "legacy-reviewer\n");
 }
 
 /// Build-review calls on start and resume.
@@ -1424,7 +1305,7 @@ fn a_draft_read_follow_up_resends_a_changed_draft_only() {
     let bin = bin(&world);
     fakes(&bin);
     roster(&a, "codex");
-    written_draft(&a, 1, false);
+    written_draft(&a, 1);
     let draft = ["1", "--brief", "--note", "--not-supplier", "p"];
     assert_eq!(
         review(&a, &bin, &draft, "First."),

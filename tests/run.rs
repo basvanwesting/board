@@ -188,9 +188,6 @@ fn queued(machine: &Machine, number: u32, new: &[&str], flags: &[&str]) {
     let number = number.to_string();
     let mut args = vec!["queue", number.as_str()];
     args.extend_from_slice(flags);
-    if !new.contains(&"--light") && !flags.contains(&"--plan-reviewer") {
-        args.extend(["--plan-reviewer", "reader"]);
-    }
     machine.board(&args).ok();
 }
 
@@ -236,29 +233,10 @@ fn every_write_keeps_the_brief_header_in_its_one_order() {
         .unwrap()
     };
     let expect = |place: &str, expected: &[&str]| assert_eq!(keys(&at(place)), expected);
-    let mut want = vec!["id", "status", "base", "created", "planner"];
-
-    a.board(&[
-        "park",
-        "1",
-        "--after",
-        "c1",
-        "--tier",
-        "standard",
-        "--plan-reviewer",
-        "reader",
-    ])
-    .ok();
-    want = vec![
-        "id",
-        "status",
-        "base",
-        "after",
-        "tier",
-        "created",
-        "parked",
-        "planner",
-        "plan-reviewer",
+    a.board(&["park", "1", "--after", "c1", "--tier", "standard"])
+        .ok();
+    let mut want = vec![
+        "id", "status", "base", "after", "tier", "created", "parked", "planner",
     ];
     expect("parked/", &want);
 
@@ -295,10 +273,8 @@ fn every_write_keeps_the_brief_header_in_its_one_order() {
     a.board_with_input(&["amend", "1"], b"That.\n").ok();
     expect("", &want);
 
-    a.board_with_input(&["report", "1", "--build-reviewer", "rev"], b"Done.\n")
-        .ok();
+    a.board_with_input(&["report", "1"], b"Done.\n").ok();
     want.insert(11, "reported");
-    want.insert(want.len() - 1, "build-reviewer");
     expect("", &want);
 
     a.board(&["file", "1", "--no-commits"]).ok();
@@ -306,25 +282,8 @@ fn every_write_keeps_the_brief_header_in_its_one_order() {
     assert_eq!(
         want,
         [
-            "id",
-            "status",
-            "base",
-            "after",
-            "first",
-            "tier",
-            "created",
-            "parked",
-            "queued",
-            "started",
-            "blocked",
-            "reported",
-            "filed",
-            "planner",
-            "plan-reviewer",
-            "builder",
-            "tried",
-            "build-reviewer",
-            "run",
+            "id", "status", "base", "after", "first", "tier", "created", "parked", "queued",
+            "started", "blocked", "reported", "filed", "planner", "builder", "tried", "run",
         ]
     );
     expect("done/", &want);
@@ -393,24 +352,20 @@ fn a_migrated_worker_key_is_the_tier_run_claims_at() {
 }
 
 #[test]
-fn agent_attribution_survives_the_full_brief_lifecycle() {
+fn historical_reviewer_headers_survive_the_full_brief_lifecycle() {
     let world = World::new();
     let a = world.a();
     a.write(
         "agents.md",
         format!("{ROSTER}agy-std agy m - standard google review\n"),
     );
-    queued(
-        &a,
-        1,
-        &[],
-        &[
-            "--planner",
-            "agy-std",
-            "--plan-reviewer",
-            "codex-deep, agy-deep,codex-deep",
-        ],
+    write_draft(&a, 1, &[], SECTIONS);
+    a.write_body(
+        "proj/briefs/1-fix-it.md",
+        "build-reviewer: agy-fast, claude-fast\nplan-reviewer: codex-deep, agy-deep\n",
+        SECTIONS,
     );
+    a.board(&["queue", "1", "--planner", "agy-std"]).ok();
     let bin = bin(&world);
     fake(&bin, "codex");
     set(
@@ -426,18 +381,9 @@ fn agent_attribution_survives_the_full_brief_lifecycle() {
     // People after the stamps, then the run id: the header's one order.
     assert!(started.contains(
         "\nplanner: agy-std\nplan-reviewer: codex-deep, agy-deep\nbuilder: codex-std\n\
-         tried: codex-std\nrun: th-1\n\n"
+         tried: codex-std\nbuild-reviewer: agy-fast, claude-fast\nrun: th-1\n\n"
     ));
-    a.board_with_input(
-        &[
-            "report",
-            "1",
-            "--build-reviewer",
-            "agy-fast,claude-fast,agy-fast",
-        ],
-        b"Done.\n",
-    )
-    .ok();
+    a.board_with_input(&["report", "1"], b"Done.\n").ok();
     a.board(&["file", "1", "--no-commits"]).ok();
     let filed =
         String::from_utf8(world.remote_file("proj/briefs/done/1-fix-it.md").unwrap()).unwrap();
@@ -1949,12 +1895,10 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
         );
         let id = number.to_string();
         if parked {
-            a.board(&["park", &id, "--tier", "fast", "--plan-reviewer", "reader"])
-                .ok();
+            a.board(&["park", &id, "--tier", "fast"]).ok();
             a.board(&["queue", &id]).ok();
         } else {
-            a.board(&["queue", &id, "--tier", "fast", "--plan-reviewer", "reader"])
-                .ok();
+            a.board(&["queue", &id, "--tier", "fast"]).ok();
         }
 
         act(&bin, "claude", number, None);
@@ -1991,9 +1935,9 @@ fn start_and_restart_supply_the_protocol_for_the_claimed_kind() {
                 kind != BriefKind::Full,
                 "{prompt}"
             );
-            assert!(!prompt.contains("--build-reviewer <name>"), "{prompt}");
+            assert!(!prompt.contains("--build-reviewer"), "{prompt}");
             assert!(
-                prompt.contains(&format!("`board report {id} --build-reviewer subagent`")),
+                prompt.contains("Name the reviewers in the report"),
                 "{prompt}"
             );
             assert_eq!(
@@ -2169,17 +2113,13 @@ fn worker_is_set_at_queue_or_park_and_not_at_the_release() {
     a.board(&["new", "brief", "fix-it"]).ok();
     let file = "proj/briefs/2-fix-it.md";
     a.write_body(file, "", SECTIONS);
-    assert_eq!(
-        a.board(&["park", "2", "--tier", "fast", "--plan-reviewer", "reader"])
-            .ok(),
-        "parked 2\n"
-    );
+    assert_eq!(a.board(&["park", "2", "--tier", "fast"]).ok(), "parked 2\n");
     let parked =
         String::from_utf8(world.remote_file("proj/briefs/parked/2-fix-it.md").unwrap()).unwrap();
     assert_eq!(header(&parked, "tier").as_deref(), Some("fast"));
     assert_eq!(
         a.board(&["queue", "2", "--tier", "deep"]).failed(1),
-        "board: queue 2: it is parked: --after, --tier, --planner and --plan-reviewer belong \
+        "board: queue 2: it is parked: --after, --tier and --planner belong \
          on `park`, and `board after` changes what it waits on\n"
     );
     assert_eq!(a.board(&["queue", "--parked", "--tier", "deep"]).code, 2);

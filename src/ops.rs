@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use crate::after;
 use crate::brief::{
-    AMENDMENTS, BadStatus, Brief, BriefBody, BriefKind, QUESTIONS, SECTIONS, Stamp, Status,
-    Transition, TransitionError,
+    AMENDMENTS, BadStatus, Brief, BriefBody, BriefKind, QUESTIONS, Stamp, Status, Transition,
+    TransitionError,
 };
 use crate::doc::{EntryText, Text};
 use crate::error::Error;
@@ -21,11 +21,6 @@ use crate::list::{FindError, Line};
 use crate::project::{BoardPath, BriefFile, BriefName, Place, Project, Slug};
 use crate::roster::{self, Agent, Roster, Tier};
 use crate::talk::{Speaker, Talk, TalkFile, TalkMoveError, TalkPlace, TalkStatus, TalkTransition};
-
-/// The sections a brief needs text in before it is queued ([`SECTIONS`]).
-fn required_sections() -> impl Iterator<Item = &'static str> {
-    SECTIONS.iter().map(|(name, _)| *name)
-}
 
 /// Adds brief `number`, marked when `light` ([`Brief::light`]), with the
 /// planner's `body` or the scaffold ([`Brief::new`]); gives its path.
@@ -65,36 +60,25 @@ pub struct Queueing<'a> {
 pub struct Planning<'a> {
     pub planner: Option<&'a Line>,
     pub default_planner: Option<&'a Line>,
-    pub plan_reviewer: Option<&'a [Line]>,
 }
 
 impl Planning<'_> {
-    fn is_explicit(self) -> bool {
-        self.planner.is_some() || self.plan_reviewer.is_some()
-    }
-
     fn record(
         self,
         brief: &mut Brief,
         load_roster: &impl Fn() -> Result<Roster, Error>,
-        load_reviewers: &impl Fn() -> Result<Vec<Line>, Error>,
-        number: BriefId,
         refused: impl Fn(String) -> Error,
     ) -> Result<(), Error> {
         // The environment fills a missing draft key. Only the flag replaces one.
         let existing = brief.planner();
-        let planner = self.planner.or_else(|| {
-            if existing.is_some() {
-                None
-            } else {
-                self.default_planner
-            }
-        });
+        let planner = self
+            .planner
+            .or(self.default_planner.filter(|_| existing.is_none()));
+        // Planner attribution only steers draft-review routing. A draft can move without it.
+        let Some(effective) = planner.map(Line::as_str).or(existing.as_deref()) else {
+            return Ok(());
+        };
         let guidance = format!("use a roster name from {} (`board agents`)", roster::FILE);
-        let effective = planner
-            .map(Line::as_str)
-            .or(existing.as_deref())
-            .ok_or_else(|| refused(format!("the draft has no planner; {guidance}")))?;
         let roster = load_roster()?;
         if roster.named(effective).is_none() {
             return Err(refused(format!(
@@ -103,15 +87,6 @@ impl Planning<'_> {
         }
         if let Some(name) = planner {
             brief.set_planner(name);
-        }
-        let mut names = load_reviewers()?;
-        names.extend_from_slice(self.plan_reviewer.unwrap_or_default());
-        if !names.is_empty() {
-            brief.set_plan_reviewer(&names);
-        } else if !brief.light() {
-            return Err(refused(format!(
-                "the full brief has no plan reviewer; give it a fresh read with `board review {number} --brief --source <id>`"
-            )));
         }
         Ok(())
     }
@@ -130,7 +105,6 @@ pub(crate) fn queue(
     asked: Queueing<'_>,
     now: Stamp,
     load_roster: &impl Fn() -> Result<Roster, Error>,
-    load_reviewers: &impl Fn() -> Result<Vec<Line>, Error>,
 ) -> Result<String, Error> {
     let Queueing {
         after,
@@ -145,10 +119,10 @@ pub(crate) fn queue(
     match file.status() {
         Ok(Status::Draft) => {}
         Ok(Status::Queued) if first => {
-            if after.is_some() || tier.is_some() || planning.is_explicit() {
+            if after.is_some() || tier.is_some() || planning.planner.is_some() {
                 return Err(refused(
-                    "it is queued, so --first stands alone: --tier, --planner and \
-                     --plan-reviewer are for drafts, and `board after` changes what it waits on"
+                    "it is queued, so --first stands alone: --tier and --planner are for drafts, \
+                     and `board after` changes what it waits on"
                         .to_owned(),
                 ));
             }
@@ -180,9 +154,9 @@ pub(crate) fn queue(
             )));
         }
         Ok(Status::Parked) => {
-            if after.is_some() || tier.is_some() || planning.is_explicit() {
+            if after.is_some() || tier.is_some() || planning.planner.is_some() {
                 return Err(refused(
-                    "it is parked: --after, --tier, --planner and --plan-reviewer belong \
+                    "it is parked: --after, --tier and --planner belong \
                      on `park`, and `board after` changes what it waits on"
                         .to_owned(),
                 ));
@@ -227,13 +201,7 @@ pub(crate) fn queue(
     if let Some(counter) = counter {
         file.brief.set_first(counter);
     }
-    planning.record(
-        &mut file.brief,
-        load_roster,
-        load_reviewers,
-        number,
-        refused,
-    )?;
+    planning.record(&mut file.brief, load_roster, refused)?;
     file.transition(Transition::Queue, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(if first {
@@ -243,21 +211,27 @@ pub(crate) fn queue(
     })
 }
 
-/// A draft as `queue` and `park` take it: text in every required section,
-/// and a valid wait (the given `--after` or the file's existing wait).
+/// Check the title, required sections and wait before queueing or parking.
 fn written(project: &Project, number: BriefId, after: Option<ItemId>) -> Result<(), String> {
     let file = project
         .find_brief(number)
         .map_err(|why| no_brief(number, why))?;
-    let empty: Vec<&str> = required_sections()
+    if file.brief.title().is_none() {
+        return Err("the first non-blank body line must be a non-empty # Title".to_owned());
+    }
+    // Both kinds need the Task. Full briefs carry a Design; additional sections are guidance.
+    let required = if file.brief.light() {
+        &["Task"][..]
+    } else {
+        &["Task", "Design"][..]
+    };
+    let empty: Vec<&str> = required
+        .iter()
+        .copied()
         .filter(|name| !file.brief.section(name).is_some_and(|s| s.has_text()))
         .collect();
     if !empty.is_empty() {
-        return Err(format!(
-            "no text under ## {}; every one of {} needs a line",
-            empty.join(", ## "),
-            required_sections().collect::<Vec<_>>().join(", ")
-        ));
+        return Err(format!("no text under ## {}", empty.join(", ## ")));
     }
     let id = ItemId::Brief(number);
     if let Some(target) = after.or_else(|| after::target_of(project, id))
@@ -273,10 +247,6 @@ fn written(project: &Project, number: BriefId, after: Option<ItemId>) -> Result<
 ///
 /// The refusals of `queue`, as it is the same brief, written whole: a
 /// parked brief is built with nobody watching when released.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches the draft handoff inputs of queue"
-)]
 pub(crate) fn park(
     project: &mut Project,
     number: BriefId,
@@ -285,7 +255,6 @@ pub(crate) fn park(
     planning: Planning<'_>,
     now: Stamp,
     load_roster: &impl Fn() -> Result<Roster, Error>,
-    load_reviewers: &impl Fn() -> Result<Vec<Line>, Error>,
 ) -> Result<String, Error> {
     let refused = |why: String| Error::Refused(format!("park {number}: {why}"));
     let file = project
@@ -306,13 +275,7 @@ pub(crate) fn park(
     if after.is_some() {
         file.brief.set_after(after);
     }
-    planning.record(
-        &mut file.brief,
-        load_roster,
-        load_reviewers,
-        number,
-        refused,
-    )?;
+    planning.record(&mut file.brief, load_roster, refused)?;
     file.transition(Transition::Park, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(format!("parked {number}"))
@@ -782,7 +745,6 @@ pub(crate) fn report(
     project: &mut Project,
     number: BriefId,
     text: &Text,
-    reviewers: &[Line],
     not_built: bool,
     now: Stamp,
 ) -> Result<String, Error> {
@@ -807,10 +769,6 @@ pub(crate) fn report(
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
     file.brief.set_report(text);
-    // Record attribution with the report so review itself needs no board-data write.
-    if !reviewers.is_empty() {
-        file.brief.set_build_reviewer(reviewers);
-    }
     file.transition(Transition::Report, now)
         .map_err(|error| refused(not_moved(&error, Status::Started)))?;
     Ok(format!("reported {number}"))
@@ -1870,7 +1828,6 @@ mod tests {
                 Queueing::default(),
                 at("2026-11-20T16:40:12Z"),
                 &|| Ok(Roster::parse("planner claude m - deep x review")),
-                &|| Ok(vec!["reader".parse().unwrap()]),
             )
             .unwrap(),
             "queued 1"
@@ -1878,7 +1835,7 @@ mod tests {
         assert_eq!(
             text_of(&shop, "briefs/1-a.md"),
             format!(
-                "id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\nplanner: planner\nplan-reviewer: reader\n\n{SECTIONS}"
+                "id: 1\nstatus: queued\nqueued: 2026-11-20T16:40:12Z\nplanner: planner\n\n{SECTIONS}"
             )
         );
         assert_eq!(changed(&shop), ["shop/briefs/1-a.md"]);
@@ -1886,11 +1843,9 @@ mod tests {
 
     #[test]
     fn queue_names_every_section_without_text() {
-        // Case does not matter; a heading in a fence and blank lines are no
-        // text; Report runs to the end, so what follows it is no section.
-        let draft = "id: 1\nstatus: draft\n\n## TASK\nt\n## design\n \n\
-                     ## Premises\n```\n## Out of scope\n```\n## Verification\nv\n\
-                     ## Report\n## Not doable by the worker\nn\n## Worker protocol\nw\n";
+        // Case does not matter; text in Report cannot supply a missing section.
+        let draft = "id: 1\nstatus: draft\n\n# Title\n## TASK\nt\n## design\n \n\
+                     ## Report\n## Design\nnot part of Design\n";
         let mut shop = with_briefs(&[("briefs/1-a.md", draft)], &[]);
         assert_eq!(
             refused(queue(
@@ -1899,11 +1854,8 @@ mod tests {
                 Queueing::default(),
                 at("2026-11-20T16:40:12Z"),
                 &|| panic!("an incomplete draft needs no roster"),
-                &|| panic!("an incomplete draft needs no review"),
             )),
-            "queue 1: no text under ## Design, ## Out of scope, ## Not doable by the worker; \
-             every one of Task, Design, Premises, Out of scope, Verification, \
-             Not doable by the worker needs a line"
+            "queue 1: no text under ## Design"
         );
         assert_eq!(text_of(&shop, "briefs/1-a.md"), draft);
     }
@@ -1930,7 +1882,6 @@ mod tests {
                 Queueing::default(),
                 now,
                 &|| panic!("an ineligible brief needs no roster"),
-                &|| panic!("an ineligible brief needs no review"),
             ))
         };
         assert_eq!(queue_one(1), "queue 1: it is queued, not draft or parked");
@@ -1971,7 +1922,7 @@ mod tests {
                     "status: started\nqueued: 2026-11-20T16:40:12Z\nstarted: 2026-11-20T17:00:00Z\n"
                 );
             }
-            report(&mut shop, number, &"r".parse().unwrap(), &[], false, now).unwrap();
+            report(&mut shop, number, &"r".parse().unwrap(), false, now).unwrap();
         }
         assert_eq!(
             order,
@@ -2054,7 +2005,6 @@ mod tests {
             &mut shop,
             BriefId::new(1),
             &"r".parse().unwrap(),
-            &[],
             false,
             now,
         )
@@ -2156,7 +2106,7 @@ mod tests {
         let mut shop = with_briefs(&[("briefs/1-a.md", "status: started\n\n## Task\nt\n")], &[]);
         let text: Text = "Ran:\n## Checks\nall green\n".parse().unwrap();
         assert_eq!(
-            report(&mut shop, BriefId::new(1), &text, &[], false, at(T)).unwrap(),
+            report(&mut shop, BriefId::new(1), &text, false, at(T)).unwrap(),
             "reported 1"
         );
         assert_eq!(
@@ -2178,7 +2128,7 @@ mod tests {
         );
         let text: Text = "Not built.\n".parse().unwrap();
         assert_eq!(
-            refusal(report(&mut shop, BriefId::new(1), &text, &[], true, at(T))),
+            refusal(report(&mut shop, BriefId::new(1), &text, true, at(T))),
             "report 1: it is queued, not started"
         );
 
@@ -2193,7 +2143,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            report(&mut shop, BriefId::new(1), &text, &[], true, at(T)).unwrap(),
+            report(&mut shop, BriefId::new(1), &text, true, at(T)).unwrap(),
             "reported 1"
         );
     }
@@ -2263,7 +2213,7 @@ mod tests {
                 let result = match command {
                     0 => block(&mut shop, id, &entry("x"), at(T)),
                     1 => amend(&mut shop, id, &entry("x"), at(T)),
-                    _ => report(&mut shop, id, &text, &[], false, at(T)),
+                    _ => report(&mut shop, id, &text, false, at(T)),
                 };
                 if let Err(Error::Refused(why)) = result {
                     refusals.push(why);
@@ -2302,7 +2252,7 @@ mod tests {
             let id = BriefId::new(number);
             let _ = block(&mut shop, id, &entry("x"), at(T));
             let _ = amend(&mut shop, id, &entry("x"), at(T));
-            let _ = report(&mut shop, id, &text, &[], false, at(T));
+            let _ = report(&mut shop, id, &text, false, at(T));
         }
         assert_eq!(changed(&shop), Vec::<String>::new());
     }

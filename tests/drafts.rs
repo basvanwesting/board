@@ -39,11 +39,11 @@ fn new_with_body(machine: &Machine, number: u32, args: &[&str], body: &str) {
 }
 
 fn queue(machine: &Machine, number: u32) -> common::Ran {
-    machine.board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
+    machine.board(&["queue", &number.to_string()])
 }
 
 fn park(machine: &Machine, number: u32) -> common::Ran {
-    machine.board(&["park", &number.to_string(), "--plan-reviewer", "reader"])
+    machine.board(&["park", &number.to_string()])
 }
 
 // ---- new brief ----
@@ -61,30 +61,77 @@ fn a_new_brief_has_the_sections_to_fill_and_is_refused_until_written() {
     assert!(
         queue(&a, 1)
             .failed(1)
-            .starts_with("board: queue 1: no text under ## Task, ## Design, ## Premises, ")
+            .starts_with("board: queue 1: the first non-blank body line")
     );
     a.board(&["new", "brief", "c", "--light"]).ok();
-    let light = body_of(&world, "proj/briefs/2-c.md");
-    for fixed in [
-        "## Design\nLight brief: no planner design or fresh read.",
-        "Planner's notes (unreviewed hints, not premises; where one disagrees with Task, \
-         Task wins):\n",
-        "## Premises\nNone checked by the planner.\n",
-        "## Out of scope\nNothing named by the planner.\n",
-        "## Verification\nThe worker's: focused tests for touched code plus the project's \
-         green checks.\n",
-    ] {
-        assert!(light.contains(fixed), "{fixed:?} in {light}");
-    }
     assert_eq!(
-        queue(&a, 2).failed(1),
-        "board: queue 2: no text under ## Task, ## Not doable by the worker; every one of \
-         Task, Design, Premises, Out of scope, Verification, Not doable by the worker needs a \
-         line\n"
+        body_of(&world, "proj/briefs/2-c.md"),
+        "# \n\n## Task\n\n## Design\nPlanner's notes (unreviewed hints; Task wins on disagreement):\n"
+    );
+    assert!(
+        queue(&a, 2)
+            .failed(1)
+            .starts_with("board: queue 2: the first non-blank body line")
     );
     // Written by hand, as before: nothing depends on `--body`.
     a.write_body("proj/briefs/1-b.md", "", SECTIONS);
     assert_eq!(queue(&a, 1).ok(), "queued 1\n");
+}
+
+#[test]
+fn written_briefs_only_need_a_title_task_and_design_for_full() {
+    let world = World::new();
+    let a = world.a();
+    let full = "# Title\n\n## Task\nTask.\n\n## Design\nDesign.\n";
+    let light = "# Title\n\n## Task\nTask.\n";
+    let optional =
+        "\n## Premises\n\n## Out of scope\n\n## Verification\n\n## Not doable by the worker\n";
+    for (number, flags, body) in [
+        (1, &["--body"][..], full.to_owned()),
+        (2, &["--body"][..], format!("\n \n{full}{optional}")),
+        (3, &["--light", "--body"][..], light.to_owned()),
+    ] {
+        new_with_body(&a, number, flags, &body);
+        assert_eq!(queue(&a, number).ok(), format!("queued {number}\n"));
+    }
+
+    let mut number = 4;
+    for (flags, body) in [(&["--body"][..], full), (&["--light", "--body"][..], light)] {
+        for (invalid, expected) in [
+            (
+                body.replacen("# Title\n", "", 1),
+                "first non-blank body line",
+            ),
+            (
+                body.replacen("# Title", "# \t", 1),
+                "first non-blank body line",
+            ),
+            (format!("intro\n{body}"), "first non-blank body line"),
+            (
+                body.replacen("## Task\nTask.\n", "", 1),
+                "no text under ## Task",
+            ),
+            (
+                body.replacen("Task.\n", " \t\n", 1),
+                "no text under ## Task",
+            ),
+        ] {
+            new_with_body(&a, number, flags, &invalid);
+            let error = queue(&a, number).failed(1);
+            assert!(error.contains(expected), "{invalid:?}: {error}");
+            number += 1;
+        }
+    }
+
+    for body in [light.to_owned(), full.replace("Design.\n", " \t\n")] {
+        new_with_body(&a, number, &["--body"], &body);
+        let error = queue(&a, number).failed(1);
+        assert!(
+            error.contains("no text under ## Design"),
+            "{body:?}: {error}"
+        );
+        number += 1;
+    }
 }
 
 #[test]

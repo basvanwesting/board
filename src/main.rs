@@ -68,7 +68,7 @@ enum Command {
         id: Option<BriefId>,
         /// Every parked brief of the project, in one commit; no id and no
         /// other flag
-        #[arg(long, conflicts_with_all = ["id", "after", "first", "tier", "planner", "plan_reviewer"])]
+        #[arg(long, conflicts_with_all = ["id", "after", "first", "tier", "planner"])]
         parked: bool,
         /// What it waits on: `next` skips it until that brief is reported or
         /// filed, or that chore or backlog item is gone
@@ -150,9 +150,6 @@ enum Command {
     Report {
         /// Like 128
         id: BriefId,
-        /// Extra build reviewers, appended to recorded names in comma-separated order
-        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-        build_reviewer: Option<Vec<Line>>,
         /// Refuse if a draft, queued or parked brief waits on this brief
         #[arg(long)]
         not_built: bool,
@@ -312,9 +309,6 @@ struct PlanningArgs {
     /// Roster name of the planner (defaults to BOARD_AGENT for a missing planner)
     #[arg(long, value_name = "NAME")]
     planner: Option<Line>,
-    /// Extra draft reviewers, appended to recorded names in comma-separated order
-    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-    plan_reviewer: Option<Vec<Line>>,
 }
 
 impl PlanningArgs {
@@ -322,7 +316,6 @@ impl PlanningArgs {
         Planning {
             planner: self.planner.as_ref(),
             default_planner,
-            plan_reviewer: self.plan_reviewer.as_deref(),
         }
     }
 }
@@ -333,9 +326,8 @@ enum NewItem {
     Brief {
         /// Like fix-login: a-z and 0-9, words joined by dashes
         slug: Slug,
-        /// A light brief: no design of the planner's and no fresh read;
-        /// `light: true` in its header, `(light)` on its row, and the fixed
-        /// lines of a light brief in its sections
+        /// A light brief: the planner supplies the Task, with optional hints
+        /// and without a fresh read
         #[arg(long)]
         light: bool,
         /// Read the body from stdin, from the `# ` title line on, in place
@@ -546,16 +538,9 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Some(Command::Block { id, question }) => Run::Block(id, question),
         Some(Command::Amend { id, replace }) => amend(id, replace)?,
         Some(Command::Ask { id }) => Run::Ask(id, stdin_text(&format!("ask {id}"))?),
-        Some(Command::Report {
-            id,
-            build_reviewer,
-            not_built,
-        }) => Run::Report(
-            id,
-            stdin_text(&format!("report {id}"))?,
-            build_reviewer,
-            not_built,
-        ),
+        Some(Command::Report { id, not_built }) => {
+            Run::Report(id, stdin_text(&format!("report {id}"))?, not_built)
+        }
         Some(Command::File {
             id,
             outcome,
@@ -785,8 +770,8 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
         Run::Amend(id, text) => line(board.amend(id, &text)?),
         Run::ReplaceBrief(id, text) => line(board.replace_brief(id, &text)?),
         Run::AmendItem(id, body, replace) => line(board.amend_item(id, &body, replace)?),
-        Run::Report(id, text, build_reviewer, not_built) => {
-            board.report(id, &text, build_reviewer.as_deref(), not_built)?;
+        Run::Report(id, text, not_built) => {
+            board.report(id, &text, not_built)?;
             line(format!("reported {id}"))
         }
         Run::File(id, check) => line(board.file(id, check)?.to_string()),
@@ -965,7 +950,7 @@ enum Run {
     AmendItem(ListId, Body, bool),
     AmendTalk(TalkId, Text),
     Ask(TalkId, Text),
-    Report(BriefId, Text, Option<Vec<Line>>, bool),
+    Report(BriefId, Text, bool),
     File(BriefId, CommitCheck),
     FileTalk(TalkId, Text),
     AddChore(NewChore),
@@ -1835,7 +1820,7 @@ mod docs {
                         "one `Reviewed-by: <name>` trailer per distinct reviewer of that commit, \
                          its message check included",
                         "For the trailer use the name following `answered by`",
-                        "Board includes recorded reviewers.",
+                        "Name the reviewers in the report",
                     ] {
                         assert!(prompt.contains(part), "no {part:?} in {prompt}");
                     }
@@ -1870,16 +1855,12 @@ mod docs {
                         "{prompt}"
                     );
                     assert!(names(&prompt, "board report 128"), "{prompt}");
-                    assert!(
-                        names(&prompt, "board report 128 --build-reviewer subagent"),
-                        "{prompt}"
-                    );
                     assert_eq!(
                         names(&prompt, "board report 128 --not-built"),
                         kind != BriefKind::Full,
                         "{prompt}"
                     );
-                    assert!(!prompt.contains("--build-reviewer <name>"), "{prompt}");
+                    assert!(!prompt.contains("--build-reviewer"), "{prompt}");
                     assert!(!prompt.contains("board ls briefs"), "{prompt}");
                     for command in HARNESS_COMMANDS {
                         assert!(!prompt.contains(command), "{prompt}");

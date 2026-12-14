@@ -33,9 +33,6 @@ fn parked(machine: &Machine, number: u32, args: &[&str]) {
     let id = number.to_string();
     let mut command = vec!["park", &id];
     command.extend_from_slice(args);
-    if !args.contains(&"--plan-reviewer") {
-        command.extend(["--plan-reviewer", "reader"]);
-    }
     assert_eq!(machine.board(&command).ok(), format!("parked {number}\n"));
 }
 
@@ -48,7 +45,7 @@ fn legacy_worker_protocol_is_accepted_by_park_and_queue() {
     let mut legacy = a.file(path).unwrap();
     legacy.extend_from_slice(b"\n## Worker protocol\nLegacy instructions.\n");
     a.write(path, &legacy);
-    a.board(&["park", "1", "--plan-reviewer", "reader"]).ok();
+    a.board(&["park", "1"]).ok();
     a.board(&["queue", "1"]).ok();
     assert!(text(world.remote_file(path)).ends_with("## Worker protocol\nLegacy instructions.\n"));
 }
@@ -82,17 +79,8 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
     let world = World::with_planner();
     let a = world.a();
     for (number, release) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
-        parked(
-            &a,
-            number,
-            &[
-                "--planner",
-                "planner",
-                "--plan-reviewer",
-                "subagent,subagent",
-            ],
-        );
-        let attribution = "\nplanner: planner\nplan-reviewer: subagent\n\n";
+        parked(&a, number, &["--planner", "planner"]);
+        let attribution = "\nplanner: planner\n\n";
         let path = format!("proj/briefs/{number}-b.md");
         assert!(
             text(world.remote_file(&format!("proj/briefs/parked/{number}-b.md")))
@@ -109,24 +97,8 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
     }
 
     a.board(&["next"]).ok();
-    a.board_with_input(&["report", "2", "--build-reviewer", "subagent"], b"Done.\n")
-        .ok();
-    assert_eq!(
-        header(
-            &text(world.remote_file("proj/briefs/2-b.md")),
-            "build-reviewer"
-        )
-        .as_deref(),
-        Some("subagent")
-    );
+    a.board_with_input(&["report", "2"], b"Done.\n").ok();
     assert_eq!(take(&a), "1-b.md");
-    assert_eq!(
-        header(
-            &text(world.remote_file("proj/briefs/1-b.md")),
-            "build-reviewer"
-        ),
-        None
-    );
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
 }
 
@@ -140,11 +112,16 @@ fn queue_and_park_validate_the_effective_planner() {
     );
     for (i, verb) in ["queue", "park"].into_iter().enumerate() {
         let cases = [
-            (" planner ", "", None, Ok("planner")),
-            ("retired", "planner: other\n", None, Ok("other")),
-            ("retired", "planner: by-hand\n", Some("other"), Ok("other")),
-            ("", "", None, Err("the draft has no planner")),
-            ("   ", "", None, Err("the draft has no planner")),
+            (" planner ", "", None, Ok(Some("planner"))),
+            ("retired", "planner: other\n", None, Ok(Some("other"))),
+            (
+                "retired",
+                "planner: by-hand\n",
+                Some("other"),
+                Ok(Some("other")),
+            ),
+            ("", "", None, Ok(None)),
+            ("   ", "", None, Ok(None)),
             (
                 "planner",
                 "",
@@ -169,12 +146,9 @@ fn queue_and_park_validate_the_effective_planner() {
                 a.write(&path, &file);
             }
             let mut command = a.command();
-            command.env("BOARD_AGENT", env).args([
-                verb,
-                &number.to_string(),
-                "--plan-reviewer",
-                "reader",
-            ]);
+            command
+                .env("BOARD_AGENT", env)
+                .args([verb, &number.to_string()]);
             if let Some(name) = explicit {
                 command.args(["--planner", name]);
             }
@@ -201,7 +175,7 @@ fn queue_and_park_validate_the_effective_planner() {
             };
             assert_eq!(
                 header(&text(world.remote_file(&path)), "planner").as_deref(),
-                Some(expected),
+                expected,
                 "{verb} {number}"
             );
         }
@@ -209,14 +183,14 @@ fn queue_and_park_validate_the_effective_planner() {
 }
 
 #[test]
-fn legacy_parked_briefs_release_and_reprioritize_without_a_roster() {
+fn minimal_parked_briefs_release_and_reprioritize_without_a_roster() {
     let world = World::new();
     let a = world.a();
     for (number, args) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
         let name = format!("{number}-b.md");
         a.write(
             &format!("proj/briefs/parked/{name}"),
-            format!("id: {number}\nstatus: parked\n\n{SECTIONS}"),
+            format!("id: {number}\nstatus: parked\n\n# Title\n## Task\nt\n## Design\nd\n"),
         );
         a.board(args).ok();
         a.board(&["queue", &number.to_string(), "--first"]).ok();
@@ -243,15 +217,7 @@ fn draft_handoff_validates_the_roster_that_will_be_published() {
             .contains("planner `planner` is unknown")
     );
     assert_eq!(
-        a.board(&[
-            "park",
-            "2",
-            "--planner",
-            "replacement",
-            "--plan-reviewer",
-            "reader"
-        ])
-        .ok(),
+        a.board(&["park", "2", "--planner", "replacement"]).ok(),
         "parked 2\n"
     );
 }
@@ -262,36 +228,41 @@ fn planner_flags_are_for_drafts_and_agent_values_are_single_lines() {
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
-    a.board(&["queue", "2", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "2"]).ok();
     let before = world.remote_main();
-    for flag in ["--planner", "--plan-reviewer"] {
-        a.board(&["queue", "--parked", flag, "codex-deep"])
-            .failed(2);
-        assert!(
-            a.board(&["queue", "1", flag, "codex-deep"])
-                .failed(1)
-                .contains(flag)
-        );
-        assert!(
-            a.board(&["queue", "2", "--first", flag, "codex-deep"])
-                .failed(1)
-                .contains(flag)
-        );
-    }
+    let flag = "--planner";
+    a.board(&["queue", "--parked", flag, "codex-deep"])
+        .failed(2);
+    assert!(
+        a.board(&["queue", "1", flag, "codex-deep"])
+            .failed(1)
+            .contains(flag)
+    );
+    assert!(
+        a.board(&["queue", "2", "--first", flag, "codex-deep"])
+            .failed(1)
+            .contains(flag)
+    );
     for (verb, flag, value) in [
         ("queue", "--planner", ""),
         ("park", "--planner", "   "),
         ("queue", "--planner", "a\nb"),
-        ("park", "--plan-reviewer", ""),
-        ("queue", "--plan-reviewer", "a\rb"),
-        ("report", "--build-reviewer", "a,,b"),
-        ("report", "--build-reviewer", "a,   ,b"),
-        ("report", "--build-reviewer", "a\nb"),
     ] {
         assert!(
             a.board(&[verb, "1", flag, value])
                 .failed(2)
                 .contains("invalid value")
+        );
+    }
+    for (verb, removed) in [
+        ("queue", "--plan-reviewer"),
+        ("park", "--plan-reviewer"),
+        ("report", "--build-reviewer"),
+    ] {
+        let error = a.board(&[verb, "1", removed, "reader"]).failed(2);
+        assert!(
+            error.contains(&format!("unexpected argument '{removed}'")),
+            "{error}"
         );
     }
     for verb in ["queue", "park"] {
@@ -314,11 +285,7 @@ fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
     draft(&a, 1);
     let before = text(world.remote_file("proj/briefs/1-b.md"));
     let commits = world.remote_log().len();
-    assert_eq!(
-        a.board(&["park", "1", "--after", "c1", "--plan-reviewer", "reader"])
-            .ok(),
-        "parked 1\n"
-    );
+    assert_eq!(a.board(&["park", "1", "--after", "c1"]).ok(), "parked 1\n");
     assert_eq!(world.remote_log().len(), commits + 1);
     assert_eq!(world.remote_file("proj/briefs/1-b.md"), None);
     assert_eq!(
@@ -336,15 +303,9 @@ fn park_moves_a_written_draft_to_the_parked_folder_in_one_commit() {
     let rest = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|line| {
-                ![
-                    "status: ",
-                    "parked: ",
-                    "after: ",
-                    "planner: ",
-                    "plan-reviewer: ",
-                ]
-                .iter()
-                .any(|key| line.starts_with(key))
+                !["status: ", "parked: ", "after: ", "planner: "]
+                    .iter()
+                    .any(|key| line.starts_with(key))
             })
             .map(str::to_owned)
             .collect()
@@ -357,7 +318,7 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
     let world = World::with_planner();
     let a = world.a();
     draft(&a, 1);
-    a.board(&["queue", "1", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "1"]).ok();
     // An empty draft: no sections.
     a.board(&["new", "brief", "empty"]).ok();
     draft(&a, 3);
@@ -369,9 +330,7 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
         ),
         (
             &["park", "2"],
-            "board: park 2: no text under ## Task, ## Design, ## Premises, ## Out of scope, \
-             ## Verification, ## Not doable by the worker; every one of Task, Design, Premises, \
-             Out of scope, Verification, Not doable by the worker needs a line\n",
+            "board: park 2: the first non-blank body line must be a non-empty # Title\n",
         ),
         (
             &["park", "3", "--after", "3"],
@@ -394,7 +353,7 @@ fn next_never_takes_a_parked_brief() {
     assert_eq!(take(&a), "queue empty");
     assert_eq!(world.remote_main(), before);
     draft(&a, 2);
-    a.board(&["queue", "2", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "2"]).ok();
     assert_eq!(take(&a), "2-b.md");
     assert_eq!(take(&a), "queue empty");
 }
@@ -406,7 +365,7 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
     parked(&a, 1, &[]);
     parked(&a, 2, &[]);
     draft(&a, 3);
-    a.board(&["queue", "3", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "3"]).ok();
     assert_eq!(a.board(&["queue", "1"]).ok(), "queued 1\n");
     assert_eq!(world.remote_file("proj/briefs/parked/1-b.md"), None);
     let file = text(world.remote_file("proj/briefs/1-b.md"));
@@ -535,8 +494,7 @@ fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
-    a.board(&["queue", "2", "--after", "1", "--plan-reviewer", "reader"])
-        .ok();
+    a.board(&["queue", "2", "--after", "1"]).ok();
     assert_eq!(take(&a), "queue empty, 1 waiting on 1");
 }
 
@@ -546,8 +504,7 @@ fn file_not_built_has_its_own_outcome_and_conflicts_with_no_commits() {
     let a = world.a();
     for number in [1, 2] {
         draft(&a, number);
-        a.board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
-            .ok();
+        a.board(&["queue", &number.to_string()]).ok();
         a.board(&["next"]).ok();
         a.board_with_input(&["report", &number.to_string()], b"Not built: p failed.\n")
             .ok();
@@ -608,7 +565,7 @@ fn a_park_met_by_a_hand_edit_on_the_other_clone_keeps_one_file() {
     draft(&a, 1);
     let b = world.b();
     b.board(&["sync"]).ok();
-    a.board(&["park", "1", "--plan-reviewer", "reader"]).ok();
+    a.board(&["park", "1"]).ok();
     let file = "proj/briefs/1-b.md";
     let edited = text(b.file(file)).replace("## Task\nt\n", "## Task\nt, edited\n");
     b.write(file, edited);

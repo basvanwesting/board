@@ -41,9 +41,7 @@ fn queued(machine: &Machine, number: u32, slug: &str) {
     new_brief(machine, slug);
     write_sections(machine, &format!("proj/briefs/{number}-{slug}.md"));
     assert_eq!(
-        machine
-            .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
-            .ok(),
+        machine.board(&["queue", &number.to_string()]).ok(),
         format!("queued {number}\n")
     );
 }
@@ -259,10 +257,7 @@ fn queue_stamps_the_draft() {
     let a = world.a();
     new_brief(&a, "x");
     write_sections(&a, "proj/briefs/1-x.md");
-    assert_eq!(
-        a.board(&["queue", "1", "--plan-reviewer", "reader"]).ok(),
-        "queued 1\n"
-    );
+    assert_eq!(a.board(&["queue", "1"]).ok(), "queued 1\n");
     let file = "proj/briefs/1-x.md";
     assert_eq!(header(&world, file, "status").as_deref(), Some("queued"));
     a_stamp(header(&world, file, "queued"));
@@ -282,12 +277,10 @@ fn queue_refuses_what_is_not_a_written_draft() {
     new_brief(&a, "x");
     assert_eq!(
         a.board(&["queue", "1"]).failed(1),
-        "board: queue 1: no text under ## Task, ## Design, ## Premises, ## Out of scope, \
-         ## Verification, ## Not doable by the worker; every one of Task, Design, Premises, \
-         Out of scope, Verification, Not doable by the worker needs a line\n"
+        "board: queue 1: the first non-blank body line must be a non-empty # Title\n"
     );
     write_sections(&a, "proj/briefs/1-x.md");
-    a.board(&["queue", "1", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "1"]).ok();
     assert_eq!(
         a.board(&["queue", "1"]).failed(1),
         "board: queue 1: it is queued, not draft or parked\n"
@@ -324,7 +317,7 @@ fn queue_offline_waits_on_the_clone() {
     new_brief(&a, "x");
     write_sections(&a, "proj/briefs/1-x.md");
     a.set_online(false);
-    let ran = a.board(&["queue", "1", "--plan-reviewer", "reader"]);
+    let ran = a.board(&["queue", "1"]);
     assert_eq!((ran.code, ran.stdout.as_slice()), (0, &b"queued 1\n"[..]));
     assert!(
         ran.stderr.starts_with("board: not pushed: 2 commits ("),
@@ -789,13 +782,7 @@ fn reported(machine: &Machine, number: u32, slug: &str, queue_args: &[&str]) {
     write_sections(machine, &format!("proj/briefs/{number}-{slug}.md"));
     let number = number.to_string();
     machine
-        .board(
-            &[
-                &["queue", &number, "--plan-reviewer", "reader"][..],
-                queue_args,
-            ]
-            .concat(),
-        )
+        .board(&[&["queue", &number][..], queue_args].concat())
         .ok();
     machine.board(&["next"]).ok();
     machine

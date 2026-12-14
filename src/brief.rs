@@ -12,7 +12,6 @@
 //! ## Task
 //! ```
 
-use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::doc::{BodyLine, Doc, EntryText, REPORT, Section, Text};
 use crate::id::{BriefId, ItemId};
 use crate::list::Line;
+use crate::raw;
 use crate::roster::Tier;
 
 /// The header keys of a brief's run: the tier it asks for, and the
@@ -35,6 +35,7 @@ const RUN: &str = "run";
 /// people, then the run id. A key it does not know (a hand's addition)
 /// follows, in the order found. One table, so a new key is placed by
 /// putting it here, not by a list of the keys it goes after at each writer.
+/// Historical reviewer keys keep their positions on ordinary writes and migration.
 const ORDER: [&str; 20] = [
     "id",
     "status",
@@ -65,30 +66,6 @@ const RENAMED: [(&str, &str); 3] = [
     ("agent", BUILDER),
     ("reviewer", BUILD_REVIEWER),
     ("worker", TIER),
-];
-
-/// The sections a brief needs text in before it is queued or parked: what
-/// the worker works from. Each with what `new brief --light` writes under
-/// it, the lines every light brief has the same; empty where the planner
-/// writes it (Task, the notes, Not doable), so that `queue` still refuses
-/// a light draft nobody wrote. One list for the check and the scaffold, so
-/// the scaffold has every section the check asks for. `board run` supplies
-/// the Worker protocol at launch.
-pub(crate) const SECTIONS: [(&str, &str); 6] = [
-    ("Task", ""),
-    (
-        "Design",
-        "Light brief: no planner design or fresh read. Impact analysis and remaining choices \
-         are the worker's.\n\nPlanner's notes (unreviewed hints, not premises; where one \
-         disagrees with Task, Task wins):\n",
-    ),
-    ("Premises", "None checked by the planner.\n"),
-    ("Out of scope", "Nothing named by the planner.\n"),
-    (
-        "Verification",
-        "The worker's: focused tests for touched code plus the project's green checks.\n",
-    ),
-    ("Not doable by the worker", ""),
 ];
 
 /// The sections the tool writes entries into, each the place of one
@@ -164,15 +141,14 @@ impl BriefBody {
         Ok(BriefBody(text))
     }
 
-    /// The headings of [`SECTIONS`] under a `# ` title line for the
-    /// planner to fill, and nothing under them; for a light brief with
-    /// their fixed lines.
-    fn scaffold(light: bool) -> String {
-        let sections: Vec<String> = SECTIONS
-            .iter()
-            .map(|(name, fixed)| format!("## {name}\n{}", if light { fixed } else { "" }))
-            .collect();
-        format!("# \n\n{}", sections.join("\n"))
+    /// Full drafts suggest optional headings. Light drafts leave room for warm hints.
+    fn scaffold(light: bool) -> &'static str {
+        if light {
+            "# \n\n## Task\n\n## Design\nPlanner's notes (unreviewed hints; Task wins on disagreement):\n"
+        } else {
+            "# \n\n## Task\n\n## Design\n\n## Premises\n\n## Out of scope\n\n\
+             ## Verification\n\n## Not doable by the worker\n"
+        }
     }
 }
 const PLANNER: &str = "planner";
@@ -613,25 +589,6 @@ impl Brief {
         self.set(PLANNER, name.as_str());
     }
 
-    pub(crate) fn set_plan_reviewer(&mut self, names: &[Line]) {
-        self.set_reviewers(PLAN_REVIEWER, names);
-    }
-
-    pub(crate) fn set_build_reviewer(&mut self, names: &[Line]) {
-        self.set_reviewers(BUILD_REVIEWER, names);
-    }
-
-    fn set_reviewers(&mut self, key: &str, names: &[Line]) {
-        // Keep the order reviewers answered, including fallbacks across rounds.
-        let mut seen = HashSet::new();
-        let names: Vec<_> = names
-            .iter()
-            .map(Line::as_str)
-            .filter(|name| seen.insert(*name))
-            .collect();
-        self.set(key, &names.join(", "));
-    }
-
     /// A header value as text; an empty one is none.
     fn text(&self, key: &str) -> Option<String> {
         self.get(key)
@@ -653,6 +610,15 @@ impl Brief {
 
     pub fn body(&self) -> &[u8] {
         &self.doc.body
+    }
+
+    /// Use the first non-blank line so a later heading cannot pass for the title.
+    pub(crate) fn title(&self) -> Option<&[u8]> {
+        raw::lines(self.body())
+            .find(|line| !raw::is_blank(line))
+            .and_then(|line| line.strip_prefix(b"# "))
+            .map(<[u8]>::trim_ascii)
+            .filter(|title| !title.is_empty())
     }
 
     /// The trimmed value of the first header line with this key. A key
@@ -1247,34 +1213,19 @@ mod tests {
              ## Verification\n\n## Not doable by the worker\n"
         );
         assert_eq!(brief.status(), Ok(Status::Draft));
-        let names: Vec<&str> = brief.sections().iter().map(|s| utf8(s.name)).collect();
-        assert_eq!(names, SECTIONS.map(|(name, _)| name));
         assert!(brief.sections().iter().all(|section| !section.has_text()));
         assert!(!brief.light());
     }
 
     #[test]
-    fn a_new_light_brief_has_the_fixed_lines_and_leaves_the_planner_s_empty() {
+    fn a_new_light_brief_leaves_space_for_task_and_planner_notes() {
         let created = stamp("2026-11-20T16:31:07Z");
         let brief = Brief::new(BriefId::new(129), "86743aa8", created, true, None);
         assert_eq!(
             utf8(&brief.to_bytes()),
             "id: 129\nstatus: draft\nlight: true\nbase: 86743aa8\ncreated: 2026-11-20T16:31:07Z\n\n\
-             # \n\n## Task\n\n## Design\nLight brief: no planner design or fresh read. Impact \
-             analysis and remaining choices are the worker's.\n\nPlanner's notes (unreviewed \
-             hints, not premises; where one disagrees with Task, Task wins):\n\n\
-             ## Premises\nNone checked by the planner.\n\n\
-             ## Out of scope\nNothing named by the planner.\n\n\
-             ## Verification\nThe worker's: focused tests for touched code plus the project's \
-             green checks.\n\n## Not doable by the worker\n"
+             # \n\n## Task\n\n## Design\nPlanner's notes (unreviewed hints; Task wins on disagreement):\n"
         );
-        let empty: Vec<&str> = brief
-            .sections()
-            .iter()
-            .filter(|section| !section.has_text())
-            .map(|section| utf8(section.name))
-            .collect();
-        assert_eq!(empty, ["Task", "Not doable by the worker"]);
     }
 
     #[test]

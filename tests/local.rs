@@ -21,9 +21,7 @@ fn queued(machine: &Machine, number: u32, slug: &str) {
     machine.board(&["new", "brief", slug]).ok();
     let file = format!("proj/briefs/{number}-{slug}.md");
     machine.write_body(&file, "", SECTIONS);
-    machine
-        .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
-        .ok();
+    machine.board(&["queue", &number.to_string()]).ok();
 }
 
 /// A chore `c1` and a started brief `1` on `a`, and a commit on the

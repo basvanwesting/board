@@ -393,8 +393,6 @@ fn queued(machine: &Machine, slug: &str) -> u32 {
          ## Out of scope\no\n## Verification\nv\n\
          ## Not doable by the worker\nn\n",
     );
-    machine
-        .board(&["queue", &number.to_string(), "--plan-reviewer", "reader"])
-        .ok();
+    machine.board(&["queue", &number.to_string()]).ok();
     number
 }

@@ -28,9 +28,7 @@ fn draft(machine: &Machine, number: u32) {
 fn queued(machine: &Machine, number: u32, args: &[&str]) {
     draft(machine, number);
     let id = number.to_string();
-    machine
-        .board(&[&["queue", &id, "--plan-reviewer", "reader"][..], args].concat())
-        .ok();
+    machine.board(&[&["queue", &id][..], args].concat()).ok();
 }
 
 #[track_caller]
@@ -68,7 +66,7 @@ fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
     assert_eq!(next(&a), "queue empty, 1 waiting on 1");
     // 1 queued, then started: 2 still waits (a started 1 holds up every
     // claim, `next` included).
-    a.board(&["queue", "1", "--plan-reviewer", "reader"]).ok();
+    a.board(&["queue", "1"]).ok();
     assert_eq!(next(&a), "1-b.md");
     assert_eq!(
         a.board(&["ls", "briefs"]).ok(),
@@ -211,24 +209,13 @@ fn first_on_a_draft_queues_it_and_on_a_queued_brief_stands_alone() {
     queued(&a, 1, &[]);
     draft(&a, 2);
     assert_eq!(
-        a.board(&["queue", "2", "--first", "--plan-reviewer", "reader"])
-            .ok(),
+        a.board(&["queue", "2", "--first"]).ok(),
         "queued 2, first\n"
     );
     assert!(brief_file(&world, 2).contains("\nfirst: 1\n"));
     draft(&a, 3);
-    a.board(&[
-        "queue",
-        "3",
-        "--first",
-        "--tier",
-        "fast",
-        "--after",
-        "c1",
-        "--plan-reviewer",
-        "reader",
-    ])
-    .ok();
+    a.board(&["queue", "3", "--first", "--tier", "fast", "--after", "c1"])
+        .ok();
     let three = brief_file(&world, 3);
     assert!(
         three.contains("\nafter: c1\nfirst: 2\ntier: fast\n"),
@@ -545,21 +532,11 @@ fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
     a.board(&["after", "2", "1"]).ok();
     queued(&a, 3, &["--after", "1"]);
     draft(&a, 4);
-    a.board(&["park", "4", "--after", "1", "--plan-reviewer", "reader"])
-        .ok();
+    a.board(&["park", "4", "--after", "1"]).ok();
 
     let before = world.remote_blobs("proj");
     let said = a
-        .board_with_input(
-            &[
-                "report",
-                "1",
-                "--not-built",
-                "--build-reviewer",
-                "claude-std",
-            ],
-            b"Not built.\n",
-        )
+        .board_with_input(&["report", "1", "--not-built"], b"Not built.\n")
         .failed(1);
     assert_eq!(
         said,
@@ -599,24 +576,17 @@ fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
         "{reported}"
     );
 
-    // `--not-built` with `--build-reviewer` records the reviewer when no brief waits.
+    // With no dependent brief, the report completes.
     assert_eq!(next(&a), "3-b.md");
     assert_eq!(
         a.board_with_input(
-            &[
-                "report",
-                "3",
-                "--not-built",
-                "--build-reviewer",
-                "claude-std"
-            ],
+            &["report", "3", "--not-built",],
             b"Not built after one commit.\n",
         )
         .ok(),
         "reported 3\n"
     );
     let three = brief_file(&world, 3);
-    assert!(three.contains("\nbuild-reviewer: claude-std\n"), "{three}");
     assert!(three.contains("\nstatus: reported\n"), "{three}");
     assert!(!three.contains("not-built"), "{three}");
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
@@ -634,8 +604,7 @@ fn drop_refuses_while_draft_queued_or_parked_brief_waits_and_allows_others() {
     a.board(&["after", "1", "b1"]).ok();
     queued(&a, 2, &["--after", "b1"]);
     draft(&a, 3);
-    a.board(&["park", "3", "--after", "b1", "--plan-reviewer", "reader"])
-        .ok();
+    a.board(&["park", "3", "--after", "b1"]).ok();
 
     let before = world.remote_blobs("proj");
     assert_eq!(

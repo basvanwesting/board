@@ -674,7 +674,6 @@ impl Roster {
                     }
                     return Ok(Asked {
                         text,
-                        name: agent.name.clone(),
                         kept: session.map(|session| Kept {
                             agent: agent.name.clone(),
                             session,
@@ -742,7 +741,6 @@ pub(crate) enum Sessions<'a> {
 /// An answer, and the session its reviewer kept for a follow-up.
 pub(crate) struct Asked {
     pub(crate) text: String,
-    pub(crate) name: String,
     pub(crate) kept: Option<Kept>,
 }
 
