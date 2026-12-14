@@ -74,7 +74,7 @@ const LOCAL_ROUNDS: u8 = 2;
 /// it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// The remote decides: an id (`add`, `new brief`) or a claim (`next`)
+    /// The remote decides: an id (`add`, `new brief`) or a claim (`run`)
     /// is good only once pushed, so it is refused when [`ROUNDS`] pushes
     /// fail.
     Refereed,
@@ -360,7 +360,7 @@ impl<'a> Tx<'a> {
 
     /// Refuses a command that has to act on what the remote has. Where an id
     /// is allocated this is checked for every command; a command that
-    /// allocates none but claims something shared (`next`) asks for it.
+    /// allocates none but claims something shared (`run`) asks for it.
     ///
     /// In a local-first write it is always refused: such a write ends
     /// unpushed after two rounds as a success, so an id or a claim from it
@@ -531,7 +531,7 @@ struct Ctx<'a> {
 /// clones of one user running the same command on the same remote tip in
 /// the same second build the same commit. The landed check would then take
 /// the other clone's push for its own, and both would print its result:
-/// two workers told `next` gave each of them the same brief. The mark makes
+/// two runs claiming at once would each start a worker on the same brief. The mark makes
 /// "my commit is on the remote" mean this write's. Rejected: a committer per
 /// clone, which is configuration every clone would have to get right.
 fn run_mark() -> String {
@@ -1039,7 +1039,7 @@ fn build<T>(
                 kind: ctx.kind,
             };
             match apply(&mut tx) {
-                // A command that changed nothing (`next` on an empty queue)
+                // A command that changed nothing (`run` on an empty queue)
                 // makes no commit: an empty one would be pushed and logged
                 // for every look at the queue.
                 Ok((value, _)) if !tx.project.has_changes() => (base, Some(Ok(value))),
@@ -1503,7 +1503,7 @@ mod tests {
             ("add chore", |tx| tx.alloc_chore().map(drop)),
             ("add backlog", |tx| tx.alloc_backlog().map(drop)),
             ("new brief", |tx| tx.alloc_brief().map(drop)),
-            ("next", |tx| tx.require_remote()),
+            ("run", |tx| tx.require_remote()),
         ];
         for (what, ask) in asks {
             let apply = |tx: &mut Tx| ask(tx).map(|()| ((), "x".to_owned()));
@@ -1550,7 +1550,7 @@ mod tests {
             ("add chore", |tx| tx.alloc_chore().map(drop)),
             ("add backlog", |tx| tx.alloc_backlog().map(drop)),
             ("new brief", |tx| tx.alloc_brief().map(drop)),
-            ("next", |tx| tx.require_remote()),
+            ("run", |tx| tx.require_remote()),
         ];
         for (what, ask) in asks {
             let apply = |tx: &mut Tx| ask(tx).map(|()| ((), "x".to_owned()));

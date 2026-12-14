@@ -563,8 +563,8 @@ pub struct BriefFile {
 /// Where a queued brief stands in the queue, first to last: the briefs
 /// put first by `queue --first` (a `first:` counter), the highest counter
 /// first; then the rest by their `queued:` time, one without a readable time
-/// last; ties by number, which the caller adds. One order for `next`, `ls`
-/// and the TUI.
+/// last; ties by number, which the caller adds. One order for `run`'s
+/// claim, `ls` and the TUI.
 ///
 /// A counter and not a time (planner, 2026-11-26): a stamp is whole
 /// seconds, so two `F` presses in one second would tie and the earlier

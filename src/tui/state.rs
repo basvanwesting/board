@@ -1107,7 +1107,7 @@ impl State {
     ///
     /// A sync owed goes first, and the quit waits for it as for a write:
     /// the chores checked off would otherwise sit on the clone until the
-    /// next write, and a brief queued `--after` one stays skipped by `next`
+    /// next write, and a brief queued `--after` one stays skipped by `run`
     /// on every other machine until then.
     fn quit(&mut self) -> Vec<Command> {
         if self.quitting {

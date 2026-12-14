@@ -1,5 +1,5 @@
 //! Parked briefs through the binary: `park` puts a finished draft in
-//! `briefs/parked/`, where `next` never looks; `queue` releases one, `queue
+//! `briefs/parked/`, where `run` never claims; `queue` releases one, `queue
 //! --parked` all; `file --not-built` files a brief that built nothing.
 
 mod common;
@@ -38,7 +38,7 @@ fn parked(machine: &Machine, number: u32, args: &[&str]) {
 
 #[test]
 fn legacy_worker_protocol_is_accepted_by_park_and_queue() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     draft(&a, 1);
     let path = "proj/briefs/1-b.md";
@@ -50,22 +50,20 @@ fn legacy_worker_protocol_is_accepted_by_park_and_queue() {
     assert!(text(world.remote_file(path)).ends_with("## Worker protocol\nLegacy instructions.\n"));
 }
 
-/// `next`, and the brief it claims reported, as a run does, so the next
-/// claim is not refused while it is started. Gives the claimed file's name,
-/// or what `next` said.
+/// `run`'s claim, and the brief it claims reported, as a worker would, so
+/// the next claim is not refused while it is started. Gives the claimed
+/// file's name, or what `run` said.
 #[track_caller]
 fn take(machine: &Machine) -> String {
-    let said = machine.board(&["next"]).ok();
-    match said.rsplit_once('/') {
-        Some((_, file)) => {
-            let number = file.split('-').next().unwrap();
-            machine
-                .board_with_input(&["report", number], b"Done.\n")
-                .ok();
-            file.trim_end().to_owned()
-        }
-        None => said.trim_end().to_owned(),
+    let ran = machine.board(&["run"]);
+    if ran.code == 0 {
+        return ran.ok().trim_end().to_owned();
     }
+    let number = ran.claimed().to_string();
+    machine
+        .board_with_input(&["report", &number], b"Done.\n")
+        .ok();
+    format!("{number}-b.md")
 }
 
 fn header(file: &str, key: &str) -> Option<String> {
@@ -76,7 +74,7 @@ fn header(file: &str, key: &str) -> Option<String> {
 
 #[test]
 fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for (number, release) in [(1, &["queue", "1"][..]), (2, &["queue", "--parked"])] {
         parked(&a, number, &["--planner", "planner"]);
@@ -96,7 +94,7 @@ fn releasing_and_reprioritizing_briefs_preserves_planning_attribution() {
         assert!(text(world.remote_file(&path)).contains(attribution));
     }
 
-    a.board(&["next"]).ok();
+    assert_eq!(a.claim(), 2);
     a.board_with_input(&["report", "2"], b"Done.\n").ok();
     assert_eq!(take(&a), "1-b.md");
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
@@ -345,8 +343,8 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
 }
 
 #[test]
-fn next_never_takes_a_parked_brief() {
-    let world = World::with_planner();
+fn run_never_claims_a_parked_brief() {
+    let world = World::with_worker();
     let a = world.a();
     parked(&a, 1, &[]);
     let before = world.remote_main();
@@ -360,7 +358,7 @@ fn next_never_takes_a_parked_brief() {
 
 #[test]
 fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     parked(&a, 1, &[]);
     parked(&a, 2, &[]);
@@ -397,7 +395,7 @@ fn queue_releases_a_parked_brief_and_keeps_its_parked_line() {
 
 #[test]
 fn queue_parked_releases_all_in_one_commit() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for number in 1..=3 {
         parked(&a, number, &[]);
@@ -490,7 +488,7 @@ fn a_parked_brief_is_out_of_the_lists_and_of_the_worker_s_commands() {
 
 #[test]
 fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     parked(&a, 1, &[]);
     draft(&a, 2);
@@ -500,12 +498,12 @@ fn a_queued_brief_waiting_on_a_parked_one_is_not_claimed() {
 
 #[test]
 fn file_not_built_has_its_own_outcome_and_conflicts_with_no_commits() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for number in [1, 2] {
         draft(&a, number);
         a.board(&["queue", &number.to_string()]).ok();
-        a.board(&["next"]).ok();
+        assert_eq!(a.claim(), number);
         a.board_with_input(&["report", &number.to_string()], b"Not built: p failed.\n")
             .ok();
     }

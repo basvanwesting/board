@@ -282,7 +282,7 @@ pub(crate) fn park(
 }
 
 /// Queues every parked brief of the project, in one commit, all with one
-/// `queued:` time, so `next` takes them by number; refused, none released,
+/// `queued:` time, so `run` claims them by number; refused, none released,
 /// when one has an empty required section or a wait a write would refuse. Gives what `queue
 /// --parked` prints: `queued 31, 32`, or `nothing parked` with no change.
 pub(crate) fn queue_parked(project: &mut Project, now: Stamp) -> Result<String, Error> {
@@ -325,11 +325,11 @@ fn next_first(project: &Project) -> u64 {
         .map_or(1, |highest| highest.saturating_add(1))
 }
 
-/// What `next` found.
+/// What a claim found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Claim {
-    /// The brief it claimed, at its path.
-    Claimed(BriefId, BoardPath),
+    /// The brief it claimed.
+    Claimed(BriefId),
     /// Nothing queued.
     Empty,
     /// Briefs queued, each waiting on an unsatisfied target: how many, and
@@ -338,10 +338,10 @@ pub(crate) enum Claim {
 }
 
 impl fmt::Display for Claim {
-    /// What `next` prints when it claims nothing; a claim prints its path.
+    /// What `run` prints when it claims nothing.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Claim::Claimed(number, _) => write!(f, "started {number}"),
+            Claim::Claimed(number) => write!(f, "started {number}"),
             Claim::Empty => f.write_str("queue empty"),
             Claim::Waiting(count, targets) => {
                 let targets: Vec<String> = targets.iter().map(ItemId::to_string).collect();
@@ -367,23 +367,18 @@ impl fmt::Display for Claim {
 /// Refused while a brief is `started` or `blocked` (owner, 2026-12-03),
 /// naming the lowest such number, and with an empty queue too: one rule.
 /// Premise: one checkout per project, shared by every run, so a second run
-/// would build in the first one's tree. A second session handed the worker's
-/// prompt by mistake does not know of the first one's run; this refusal is
-/// what it meets. Deliberately this one check and nothing more ("don't
+/// would build in the first one's tree. A second planner session does not
+/// know of the first one's run; this refusal is what its `run` meets. Deliberately this one check and nothing more ("don't
 /// overdo it"): no lock, no record of which run holds the checkout. A
 /// project that builds in worktrees (the owner: possible, "not leaning
 /// towards that") reopens it. The check reads the project the claim
 /// applies to (after the fetch), as the claim does, and the status the
 /// place decides: a filed brief whose header says `started` holds nothing.
-/// A refusal, not a third answer beside `queue empty`: a run that reads
-/// a line on stdout with exit 0 could take it for a claim.
-pub(crate) fn next(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
-    claim(project, now, "next")
-}
-
-/// [`next`], its refusals said as `what`'s.
-fn claim(project: &mut Project, now: Stamp, what: &str) -> Result<Claim, Error> {
-    let refused = |why: String| Error::Refused(format!("{what}: {why}"));
+/// A refusal, not a third answer beside `queue empty`: a runner reads exit
+/// 0 as the queue's answer, nothing to claim or a run that reported or
+/// blocked.
+fn claim(project: &mut Project, now: Stamp) -> Result<Claim, Error> {
+    let refused = |why: String| Error::Refused(format!("run: {why}"));
     if let Some((number, status)) = project
         .briefs()
         .iter()
@@ -421,13 +416,12 @@ fn claim(project: &mut Project, now: Stamp, what: &str) -> Result<Claim, Error> 
         }
         return Ok(Claim::Waiting(queued.len(), targets));
     };
-    let name = project.name().clone();
     let file = project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?;
     file.transition(Transition::Claim, now)
         .map_err(|error| refused(not_moved(&error, Status::Queued)))?;
-    Ok(Claim::Claimed(number, file.path(&name)))
+    Ok(Claim::Claimed(number))
 }
 
 /// The entry picked in the round that published the claim, with the run id
@@ -448,7 +442,7 @@ pub(crate) enum RunClaim {
     Nothing(String),
 }
 
-/// `board run`'s claim: [`next`]'s, every refusal and answer of it
+/// `board run`'s claim: [`claim`]'s, every refusal and answer of it
 /// included, and in the same write the agent `assign` picks for the tier
 /// the brief asks for ([`Brief::tier`]), as `builder:`, with `run:` when
 /// the run id is known before the start. Refused, nothing claimed, when
@@ -460,8 +454,8 @@ pub(crate) fn claim_run(
     now: Stamp,
     assign: &Assign<'_>,
 ) -> Result<(RunClaim, String), Error> {
-    let claim = claim(project, now, "run")?;
-    let Claim::Claimed(number, _) = &claim else {
+    let claim = claim(project, now)?;
+    let Claim::Claimed(number) = &claim else {
         return Ok((RunClaim::Nothing(claim.to_string()), String::new()));
     };
     let what = format!("run: brief {number}");
@@ -1897,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn next_claims_the_brief_queued_longest() {
+    fn the_claim_takes_the_brief_queued_longest() {
         let queued = |stamp: &str| format!("status: queued\nqueued: {stamp}\n");
         let mut shop = with_briefs(
             &[
@@ -1913,8 +1907,8 @@ mod tests {
         );
         let now = at("2026-11-20T17:00:00Z");
         let mut order = Vec::new();
-        while let Claim::Claimed(number, path) = next(&mut shop, now).unwrap() {
-            order.push((number.get(), path.to_string()));
+        while let Claim::Claimed(number) = claim(&mut shop, now).unwrap() {
+            order.push(number.get());
             if number.get() == 4 {
                 // The claim as it stands, before the report moves it on.
                 assert_eq!(
@@ -1924,19 +1918,11 @@ mod tests {
             }
             report(&mut shop, number, &"r".parse().unwrap(), false, now).unwrap();
         }
-        assert_eq!(
-            order,
-            [
-                (4, "shop/briefs/4-first.md".to_owned()),
-                (5, "shop/briefs/5-tie.md".to_owned()),
-                (2, "shop/briefs/2-later.md".to_owned()),
-                (3, "shop/briefs/3-by-hand.md".to_owned()),
-            ]
-        );
+        assert_eq!(order, [4, 5, 2, 3]);
     }
 
     #[test]
-    fn next_is_refused_while_a_brief_is_in_flight_naming_it() {
+    fn the_claim_is_refused_while_a_brief_is_in_flight_naming_it() {
         for status in ["started", "blocked"] {
             for queue in [true, false] {
                 let mut files = vec![
@@ -1950,8 +1936,8 @@ mod tests {
                     files.iter().map(|(p, t)| (*p, t.as_str())).collect();
                 let mut shop = with_briefs(&files, &[]);
                 assert_eq!(
-                    refused(next(&mut shop, at("2026-11-20T17:00:00Z"))),
-                    format!("next: brief 2 is {status}: one run at a time in a checkout"),
+                    refused(claim(&mut shop, at("2026-11-20T17:00:00Z"))),
+                    format!("run: brief 2 is {status}: one run at a time in a checkout"),
                     "{status}, queue: {queue}"
                 );
                 assert_eq!(changed(&shop), Vec::<String>::new());
@@ -1963,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn next_is_held_up_by_no_other_status_nor_by_a_filed_brief_s_header() {
+    fn the_claim_is_held_up_by_no_other_status_nor_by_a_filed_brief_s_header() {
         let mut shop = with_briefs(
             &[
                 ("briefs/1-draft.md", "status: draft\n"),
@@ -1976,11 +1962,8 @@ mod tests {
             &[],
         );
         assert_eq!(
-            next(&mut shop, at("2026-11-20T17:00:00Z")).unwrap(),
-            Claim::Claimed(
-                BriefId::new(6),
-                BoardPath::parse("shop/briefs/6-queued.md").unwrap()
-            )
+            claim(&mut shop, at("2026-11-20T17:00:00Z")).unwrap(),
+            Claim::Claimed(BriefId::new(6))
         );
     }
 
@@ -1994,11 +1977,11 @@ mod tests {
             &[],
         );
         let now = at("2026-11-20T17:00:00Z");
-        assert!(matches!(next(&mut shop, now).unwrap(), Claim::Claimed(n, _) if n.get() == 1));
+        assert!(matches!(claim(&mut shop, now).unwrap(), Claim::Claimed(n) if n.get() == 1));
         let before = text_of(&shop, "briefs/2-b.md");
         assert_eq!(
-            refused(next(&mut shop, now)),
-            "next: brief 1 is started: one run at a time in a checkout"
+            refused(claim(&mut shop, now)),
+            "run: brief 1 is started: one run at a time in a checkout"
         );
         assert_eq!(text_of(&shop, "briefs/2-b.md"), before);
         report(
@@ -2009,21 +1992,21 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(matches!(next(&mut shop, now).unwrap(), Claim::Claimed(n, _) if n.get() == 2));
+        assert!(matches!(claim(&mut shop, now).unwrap(), Claim::Claimed(n) if n.get() == 2));
     }
 
     #[test]
-    fn next_on_an_empty_queue_changes_nothing() {
+    fn the_claim_on_an_empty_queue_changes_nothing() {
         let mut shop = with_briefs(&[("briefs/1-a.md", "status: draft\n")], &[]);
         assert_eq!(
-            next(&mut shop, at("2026-11-20T17:00:00Z")).unwrap(),
+            claim(&mut shop, at("2026-11-20T17:00:00Z")).unwrap(),
             Claim::Empty
         );
         assert_eq!(changed(&shop), Vec::<String>::new());
     }
 
     #[test]
-    fn next_refuses_a_number_on_two_files() {
+    fn the_claim_refuses_a_number_on_two_files() {
         let mut shop = with_briefs(
             &[
                 ("briefs/1-a.md", "status: queued\n"),
@@ -2032,8 +2015,8 @@ mod tests {
             &[],
         );
         assert_eq!(
-            refused(next(&mut shop, at("2026-11-20T17:00:00Z"))),
-            "next: 1 is on 2 files; fix the duplicate first"
+            refused(claim(&mut shop, at("2026-11-20T17:00:00Z"))),
+            "run: 1 is on 2 files; fix the duplicate first"
         );
     }
 

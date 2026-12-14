@@ -26,7 +26,7 @@ pub mod talk;
 pub mod tui;
 
 pub use board::{
-    Board, BriefRow, CommitCheck, Fetcher, ListRow, Next, Shown, Snapshot, TalkRow, UnknownShown,
+    Board, BriefRow, CommitCheck, Fetcher, ListRow, Shown, Snapshot, TalkRow, UnknownShown,
 };
 pub use brief::{BadStatus, Brief, Stamp, Status, Transition, TransitionError};
 pub use doc::{EmptyText, EntryText, Section, SplitsSection, Text};

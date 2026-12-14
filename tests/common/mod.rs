@@ -41,6 +41,9 @@ pub struct World {
     /// compares `GIT_CEILING_DIRECTORIES` with.
     root: PathBuf,
     planner: Option<&'static str>,
+    /// Whether the roster names a worker and every command's `PATH` finds
+    /// its harness: see [`World::with_worker`].
+    worker: bool,
 }
 
 impl World {
@@ -60,20 +63,33 @@ impl World {
     }
 
     pub fn new() -> World {
-        Self::setup(None)
+        Self::setup(None, false)
     }
 
     pub fn with_planner() -> World {
-        Self::setup(Some("planner"))
+        Self::setup(Some("planner"), false)
     }
 
-    fn setup(planner: Option<&'static str>) -> World {
+    /// [`World::with_planner`], with a worker for `board run` to claim
+    /// with: a roster line of the deep tier, and a fake `codex` first on
+    /// every command's `PATH` that ends at once without a word, so the run
+    /// leaves its brief `started`.
+    ///
+    /// `codex`, not `claude`: board picks no run id for it, so two clones
+    /// claiming in one second write the same tree, and only `Board-Run:`
+    /// tells their commits apart (`briefs.rs`, two clones claiming at once).
+    pub fn with_worker() -> World {
+        Self::setup(Some("planner"), true)
+    }
+
+    fn setup(planner: Option<&'static str>, worker: bool) -> World {
         let tmp = tempfile::tempdir().expect("a temp dir");
         let root = fs::canonicalize(tmp.path()).expect("the temp dir's path");
         let world = World {
             _tmp: tmp,
             root,
             planner,
+            worker,
         };
         fs::write(
             world.root.join("gitconfig"),
@@ -97,7 +113,17 @@ impl World {
             ["init", "-q", "-b", "main", "board-data"],
         );
         if let Some(name) = planner {
-            a.write("agents.md", format!("{name} claude m - deep x review\n"));
+            let mut roster = format!("{name} claude m - deep x review\n");
+            if worker {
+                roster.push_str("worker codex m low deep x work\n");
+                let bin = world.worker_bin();
+                fs::create_dir_all(&bin).expect("mkdir");
+                let codex = bin.join("codex");
+                fs::write(&codex, "#!/bin/sh\nexit 0\n").expect("write the fake");
+                fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))
+                    .expect("chmod the fake");
+            }
+            a.write("agents.md", roster);
             world.git(&a.data(), ["add", "agents.md"]);
         }
         world.git(&a.data(), ["commit", "-q", "--allow-empty", "-m", "start"]);
@@ -144,12 +170,24 @@ impl World {
         }
     }
 
+    /// The directory of [`World::with_worker`]'s fake `codex`.
+    fn worker_bin(&self) -> PathBuf {
+        self.root.join("worker")
+    }
+
     /// The environment of every process of the world, on machine `home`.
     fn surroundings(&self, command: &mut Command, home: &Path) {
+        let path = std::env::var_os("PATH").expect("PATH");
+        let path = if self.worker {
+            let dirs = std::iter::once(self.worker_bin()).chain(std::env::split_paths(&path));
+            std::env::join_paths(dirs).expect("a PATH")
+        } else {
+            path
+        };
         command
             .env_clear()
             .env("HOME", home)
-            .env("PATH", std::env::var_os("PATH").expect("PATH"))
+            .env("PATH", path)
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             // A temp dir inside some repository must not make every
@@ -521,6 +559,14 @@ impl Machine<'_> {
         run(self.command().args(args))
     }
 
+    /// Claims the first brief of the queue with `board run`, whose worker
+    /// ([`World::with_worker`]) ends at once without a word and leaves it
+    /// `started`; gives its number.
+    #[track_caller]
+    pub fn claim(&self) -> u32 {
+        self.board(&["run"]).claimed()
+    }
+
     /// Runs `board <args>` in the project's repository with `input` on
     /// stdin.
     pub fn board_with_input(&self, args: &[&str], input: &[u8]) -> Ran {
@@ -742,6 +788,21 @@ impl Ran {
     #[track_caller]
     pub fn ok(self) -> String {
         self.out(0)
+    }
+
+    /// The number of the brief a `board run` on [`World::with_worker`]'s
+    /// fake claimed, which it left `started`: `<id> started: the run ended
+    /// without a report …`, exit 1.
+    #[track_caller]
+    pub fn claimed(self) -> u32 {
+        assert_eq!(self.code, 1, "{self:?}");
+        let said = String::from_utf8(self.stdout).expect("stdout is UTF-8");
+        let (number, rest) = said.split_once(' ').expect("`<id> started: …`");
+        assert!(
+            rest.starts_with("started: the run ended without a report"),
+            "{said}"
+        );
+        number.parse().expect("a brief number")
     }
 
     /// The stdout of a run that ended with `code` and nothing on stderr.

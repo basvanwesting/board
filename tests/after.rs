@@ -1,5 +1,5 @@
 //! `after:` and `queue --first` through the binary: a brief, a chore or a
-//! backlog item waits on another item of the board; `next` skips a brief
+//! backlog item waits on another item of the board; `run` skips a brief
 //! whose wait is not over, and `--first` puts a queued brief first.
 
 mod common;
@@ -31,13 +31,15 @@ fn queued(machine: &Machine, number: u32, args: &[&str]) {
     machine.board(&[&["queue", &id][..], args].concat()).ok();
 }
 
+/// `board run`'s claim: the file of the brief it claimed, or what it said
+/// when it claimed nothing.
 #[track_caller]
-fn next(machine: &Machine) -> String {
-    let said = machine.board(&["next"]).ok();
-    match said.rsplit_once('/') {
-        Some((_, file)) => file.trim_end().to_owned(),
-        None => said.trim_end().to_owned(),
+fn run_claim(machine: &Machine) -> String {
+    let ran = machine.board(&["run"]);
+    if ran.code == 0 {
+        return ran.ok().trim_end().to_owned();
     }
+    format!("{}-b.md", ran.claimed())
 }
 
 #[track_caller]
@@ -51,23 +53,23 @@ fn brief_file(world: &World, number: u32) -> String {
     text(world.remote_file(&format!("proj/briefs/{number}-b.md")))
 }
 
-// ---- next ----
+// ---- the claim ----
 
 #[test]
-fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
-    let world = World::with_planner();
+fn the_claim_skips_a_brief_that_waits_until_its_target_is_reported() {
+    let world = World::with_worker();
     let a = world.a();
     // 2 is queued before 3, and waits on 1, a draft.
     draft(&a, 1);
     queued(&a, 2, &["--after", "1"]);
     queued(&a, 3, &[]);
-    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(run_claim(&a), "3-b.md");
     report(&a, 3);
-    assert_eq!(next(&a), "queue empty, 1 waiting on 1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on 1");
     // 1 queued, then started: 2 still waits (a started 1 holds up every
-    // claim, `next` included).
+    // claim).
     a.board(&["queue", "1"]).ok();
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
     assert_eq!(
         a.board(&["ls", "briefs"]).ok(),
         "1 started b\n3 reported b\n2 queued b  after 1\n"
@@ -78,18 +80,18 @@ fn next_skips_a_brief_that_waits_until_its_target_is_reported() {
         a.board(&["ls", "briefs"]).ok(),
         "1 reported b\n3 reported b\n2 queued b\n"
     );
-    assert_eq!(next(&a), "2-b.md");
+    assert_eq!(run_claim(&a), "2-b.md");
 }
 
 #[test]
 fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &["--after", "c1"]);
-    assert_eq!(next(&a), "queue empty, 1 waiting on c1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on c1");
     a.board(&["done", "c1"]).ok();
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
 
     // A backlog item cannot be dropped while a brief waits on it; deleting its
     // file by hand still satisfies the wait (`after::satisfied`).
@@ -98,20 +100,20 @@ fn a_chore_or_a_backlog_item_as_target_is_waited_on_while_its_file_is_there() {
     queued(&a, 3, &["--after", "b1"]);
     report(&a, 1);
     a.board(&["file", "1", "--no-commits"]).ok();
-    assert_eq!(next(&a), "2-b.md");
+    assert_eq!(run_claim(&a), "2-b.md");
     report(&a, 2);
-    assert_eq!(next(&a), "queue empty, 1 waiting on b1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on b1");
     let refused = a.board(&["drop", "b1"]).failed(1);
     assert!(refused.contains("brief 3 waits on it"), "{refused}");
     std::fs::remove_file(a.data().join("proj/backlog/b1.md")).unwrap();
     a.board(&["sync"]).ok();
     assert_eq!(world.remote_files("proj/backlog"), Vec::<String>::new());
-    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(run_claim(&a), "3-b.md");
 }
 
 #[test]
 fn a_queue_of_waiting_briefs_says_what_they_wait_on_and_changes_nothing() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for chore in ["one", "two"] {
         a.board(&["add", "chore", chore]).ok();
@@ -119,7 +121,7 @@ fn a_queue_of_waiting_briefs_says_what_they_wait_on_and_changes_nothing() {
     queued(&a, 1, &["--after", "c2"]);
     queued(&a, 2, &["--after", "c2"]);
     let before = world.remote_main();
-    let ran = a.board(&["next"]);
+    let ran = a.board(&["run"]);
     assert_eq!(
         (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
         (0, &b"queue empty, 2 waiting on c2\n"[..], "")
@@ -128,35 +130,35 @@ fn a_queue_of_waiting_briefs_says_what_they_wait_on_and_changes_nothing() {
     // A third, on a draft brief.
     draft(&a, 3);
     queued(&a, 4, &["--after", "3"]);
-    assert_eq!(next(&a), "queue empty, 3 waiting on c2, 3");
+    assert_eq!(run_claim(&a), "queue empty, 3 waiting on c2, 3");
 }
 
 #[test]
 fn a_chain_is_taken_link_by_link() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &["--after", "c1"]);
     queued(&a, 2, &["--after", "1"]);
     queued(&a, 3, &["--after", "2"]);
-    assert_eq!(next(&a), "queue empty, 3 waiting on c1, 1, 2");
+    assert_eq!(run_claim(&a), "queue empty, 3 waiting on c1, 1, 2");
     a.board(&["done", "c1"]).ok();
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
     assert_eq!(
         a.board(&["ls", "briefs"]).ok(),
         "1 started b\n2 queued b  after 1\n3 queued b  after 2\n"
     );
     report(&a, 1);
-    assert_eq!(next(&a), "2-b.md");
+    assert_eq!(run_claim(&a), "2-b.md");
     report(&a, 2);
-    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(run_claim(&a), "3-b.md");
 }
 
 // ---- queue --first ----
 
 #[test]
 fn first_puts_a_queued_brief_first_and_the_latest_wins() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for number in 1..=3 {
         queued(&a, number, &[]);
@@ -176,7 +178,7 @@ fn first_puts_a_queued_brief_first_and_the_latest_wins() {
     a.board(&["queue", "1", "--first"]).ok();
     a.board(&["queue", "2", "--first"]).ok();
     for number in [2, 1, 3] {
-        assert_eq!(next(&a), format!("{number}-b.md"));
+        assert_eq!(run_claim(&a), format!("{number}-b.md"));
         report(&a, number);
     }
     // Without --first a queued brief is still refused.
@@ -189,7 +191,7 @@ fn first_puts_a_queued_brief_first_and_the_latest_wins() {
 
 #[test]
 fn a_first_brief_that_waits_is_skipped() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &[]);
@@ -198,7 +200,7 @@ fn a_first_brief_that_waits_is_skipped() {
         a.board(&["ls", "briefs"]).ok(),
         "2 queued b  after c1\n1 queued b\n"
     );
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
 }
 
 #[test]
@@ -273,13 +275,13 @@ fn a_wait_on_an_id_never_given_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_wait_on_itself_a_loop_or_by_a_started_brief_is_refused() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     for chore in ["one", "two", "three"] {
         a.board(&["add", "chore", chore]).ok();
     }
     queued(&a, 1, &[]);
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
     a.board(&["after", "c2", "c1"]).ok();
     a.board(&["after", "c3", "c2"]).ok();
     let before = world.remote_blobs("proj");
@@ -474,7 +476,7 @@ fn ls_lists_the_queued_briefs_in_queue_order() {
 
 #[test]
 fn a_legacy_closes_header_does_not_prevent_a_wait() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a.board(&["add", "backlog", "Search"]).ok();
     queued(&a, 1, &[]);
@@ -483,7 +485,7 @@ fn a_legacy_closes_header_does_not_prevent_a_wait() {
     a.write(path, format!("closes: b1\n{brief}"));
     a.board(&["after", "1", "b1"]).ok();
     assert_eq!(a.board(&["lint"]).ok(), "ok\n");
-    assert_eq!(next(&a), "queue empty, 1 waiting on b1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on b1");
     assert_eq!(
         a.board(&["queue", "1", "--after", "b1"]).failed(1),
         "board: queue 1: it is queued; `board after 1 <id>` changes what it waits on\n"
@@ -493,7 +495,7 @@ fn a_legacy_closes_header_does_not_prevent_a_wait() {
 /// `--first` on the brief that is first already, alone: no commit.
 #[test]
 fn first_on_the_first_brief_changes_nothing() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     queued(&a, 1, &[]);
     queued(&a, 2, &["--first"]);
@@ -512,7 +514,7 @@ fn first_on_the_first_brief_changes_nothing() {
     assert_eq!(world.remote_log().len(), log.len() + 1);
     assert!(brief_file(&world, 2).contains("\nfirst: 2\n"));
     assert_eq!(a.board(&["queue", "2", "--first"]).ok(), "2 first\n");
-    assert_eq!(a.board(&["next"]).ok().rsplit('/').next(), Some("2-b.md\n"));
+    assert_eq!(a.claim(), 2);
     assert_eq!(
         a.board(&["queue", "2", "--first"]).failed(1),
         "board: queue 2: it is started; --first is for a draft, a parked or a queued brief\n"
@@ -521,11 +523,11 @@ fn first_on_the_first_brief_changes_nothing() {
 
 #[test]
 fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a.board(&["add", "chore", "Deploy"]).ok();
     queued(&a, 1, &[]);
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
 
     // Draft 2, queued 3, and parked 4 all wait on brief 1.
     draft(&a, 2);
@@ -577,7 +579,7 @@ fn report_not_built_refuses_while_draft_queued_or_parked_brief_waits() {
     );
 
     // With no dependent brief, the report completes.
-    assert_eq!(next(&a), "3-b.md");
+    assert_eq!(run_claim(&a), "3-b.md");
     assert_eq!(
         a.board_with_input(
             &["report", "3", "--not-built",],

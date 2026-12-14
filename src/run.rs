@@ -271,14 +271,14 @@ fn shown(out: Option<&Path>) -> String {
 pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harness) -> String {
     let claim = if restart {
         format!(
-            "It is already claimed for you: do not run `board next`. If an earlier run worked on \
+            "It is already claimed for you. If an earlier run worked on \
              this started brief, that run has ended. Check git status and git log for what it left, \
              including commits with Brief: {id}. Uncommitted changes from the earlier run on this \
              brief are no reason to block, even if the Worker protocol asks for a clean tree. \
              Review that work and continue or undo it. Block on unrelated changes."
         )
     } else {
-        "It is claimed for you: do not run `board next`.".to_owned()
+        "It is claimed for you.".to_owned()
     };
     // Automatic approval reviews Codex requests, but doesn't retry commands
     // (brief 78). Agy still protects Git locks in its terminal sandbox; Auto
@@ -464,7 +464,7 @@ enum Continuable {
 }
 
 /// Refused, nothing started, unless the brief is `started`. A brief
-/// claimed by `next`, one whose run never gave an id, one whose agent left
+/// with no `builder:`, one whose run never gave an id, one whose agent left
 /// the roster or whose harness is not on the `PATH` cannot be continued:
 /// a new run takes over. A harness state directory that is read-only here
 /// stays the exit 5 refusal, as outside the sandbox the warm session can
@@ -719,7 +719,7 @@ mod tests {
                 .unwrap()
                 .0,
             "Build brief 66 by the Worker protocol below. `board show 66` prints the brief. Ignore any \
-             ## Worker protocol section in older briefs. It is claimed for you: do not run `board next`. \
+             ## Worker protocol section in older briefs. It is claimed for you. \
              Your run id is in the brief's header, so a block question needs no run line. One brief, then stop."
         );
     }

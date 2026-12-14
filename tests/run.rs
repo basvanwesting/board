@@ -1062,10 +1062,10 @@ fn work_uses_the_lowest_tier_with_an_installed_worker() {
     }
 }
 
-/// What `next` refuses or answers, `run` does too, and a brief no agent
-/// can run is not claimed; nothing is written.
+/// `run` refuses a brief no agent can run, and claims nothing while a
+/// brief is in flight; nothing is written.
 #[test]
-fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
+fn run_refuses_a_brief_no_agent_can_run_and_one_in_flight() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -1123,11 +1123,11 @@ fn run_refuses_what_next_refuses_and_a_brief_no_agent_can_run() {
         ))
     );
     assert_eq!(board_run(&a, &bin, &[]).ok(), "queue empty\n");
-    // A brief in flight holds the next one up, as for `next`.
+    // A brief in flight holds the next one up.
     a.board(&["file", "1", "--no-commits"]).ok();
     queued(&a, 2, &[], &[]);
     queued(&a, 3, &[], &[]);
-    a.board(&["next"]).ok();
+    started_by_hand(&a, 2);
     let before = world.remote_log();
     assert_eq!(
         board_run(&a, &bin, &[]).failed(1),
@@ -1169,8 +1169,8 @@ fn continue_refuses_what_is_not_started_and_restarts_what_it_cannot_continue() {
         "board: run --continue 1: the line is empty; it is what the run is continued with\n"
     );
     assert!(launches(&bin, "codex").is_empty());
-    // Claimed by `next`: no `builder:`, no `run:`.
-    a.board(&["next"]).ok();
+    // Started by hand: no `builder:`, no `run:`.
+    started_by_hand(&a, 1);
     let file = "proj/briefs/1-fix-it.md";
     let text = String::from_utf8(a.file(file).unwrap()).unwrap();
     let with =
@@ -1276,7 +1276,7 @@ fn continue_refuses_a_read_only_state_directory_though_another_harness_could_sta
     fake(&bin, "claude");
     fake(&bin, "codex");
     queued(&a, 1, &[], &[]);
-    a.board(&["next"]).ok();
+    started_by_hand(&a, 1);
     started_with_agent(&a, "claude-std", Some("session-1"));
     a.board(&["sync"]).ok();
     let before = brief(&world, 1);
@@ -1576,7 +1576,7 @@ fn restarts_go_round_the_agents_least_recently_tried_first() {
             fake(&bin, harness);
         }
         queued(&a, 1, &[], &[]);
-        a.board(&["next"]).ok();
+        started_by_hand(&a, 1);
         started_with_agent(&a, "a", None);
         let mut ran_on = vec!["a".to_owned()];
         for _ in 0..4 {
@@ -1613,6 +1613,19 @@ above agy gemini-4-hydrogen low deep google work,review,agent
 below codex gpt-6-luna low fast openai work,review,agent
 ";
 
+/// Brief `number` started by hand and published, with no `builder:` and
+/// no `run:`: a started brief whose run never wrote them.
+fn started_by_hand(machine: &Machine, number: u32) {
+    let path = format!("proj/briefs/{number}-fix-it.md");
+    let text = String::from_utf8(machine.file(&path).unwrap()).unwrap();
+    assert!(text.contains("status: queued\n"), "{text}");
+    machine.write(
+        &path,
+        text.replacen("status: queued\n", "status: started\n", 1),
+    );
+    machine.board(&["sync"]).ok();
+}
+
 fn started_with_agent(machine: &Machine, agent: &str, run: Option<&str>) {
     let path = "proj/briefs/1-fix-it.md";
     let text = String::from_utf8(machine.file(path).unwrap()).unwrap();
@@ -1647,7 +1660,7 @@ fn restart_prefers_a_different_supplier_then_a_sibling_then_the_previous_agent()
             act(&bin, harness, 1, Some("report"));
         }
         queued(&a, 1, &[], &[]);
-        a.board(&["next"]).ok();
+        started_by_hand(&a, 1);
         started_with_agent(&a, previous, None);
 
         let ran = board_run(&a, &bin, &["--restart", "1"]);
@@ -1668,7 +1681,7 @@ fn losing_the_work_role_prevents_restart_but_allows_continue() {
     a.write("agents.md", "codex-std codex m - standard openai work\n");
     fake(&bin, "codex");
     queued(&a, 1, &[], &[]);
-    a.board(&["next"]).ok();
+    started_by_hand(&a, 1);
     started_with_agent(&a, "codex-std", Some("th-original"));
     a.board(&["sync"]).ok();
     // The restart's fetch brings in the role change while its local
@@ -1697,7 +1710,7 @@ fn losing_the_work_role_prevents_restart_but_allows_continue() {
 }
 
 #[test]
-fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
+fn restart_of_a_brief_with_no_builder_uses_start_rules_and_a_recovery_prompt() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -1709,7 +1722,7 @@ fn restart_of_a_brief_claimed_by_next_uses_start_rules_and_a_recovery_prompt() {
     fake(&bin, "codex");
     act(&bin, "claude", 1, Some("block"));
     queued(&a, 1, &[], &[]);
-    a.board(&["next"]).ok();
+    started_by_hand(&a, 1);
     assert_eq!(header(&brief(&world, 1), "builder"), None);
 
     let ran = board_run(&a, &bin, &["--restart", "1"]);
@@ -1859,7 +1872,7 @@ fn restart_publishes_the_new_agent_without_the_old_id_before_starting_it() {
         a.write("agents.md", RESTART_ROSTER);
         fake(&bin, "codex");
         queued(&a, 1, &[], &[]);
-        a.board(&["next"]).ok();
+        started_by_hand(&a, 1);
         started_with_agent(&a, "old", Some("run-old"));
         set(&bin, "codex", "code", "7");
         let gate = bin.join("codex.first");

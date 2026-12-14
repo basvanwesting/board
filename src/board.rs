@@ -15,9 +15,7 @@ use crate::id::{BacklogId, BriefId, ChoreId, ItemId, ListId, ListKind, TalkFrom,
 use crate::item::{Body, Row};
 use crate::lint::{Finding, lint};
 use crate::list::{FindError, Line};
-use crate::ops::{
-    self, CheckChange, Claim, Commits, Filed, NewBacklog, NewChore, Planning, Queueing,
-};
+use crate::ops::{self, CheckChange, Commits, Filed, NewBacklog, NewChore, Planning, Queueing};
 use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
@@ -639,30 +637,12 @@ impl Board {
         })
     }
 
-    /// Claims the first brief of the queue that waits on nothing.
+    /// `board run`'s claim ([`ops::claim_run`]): the first brief of the
+    /// queue that waits on nothing, with the agent `assign` picks for the
+    /// brief's tier written in the same commit.
     ///
     /// Only with the remote: a claim is shared like an id, and two clones
     /// claiming one brief offline would each hand it to a worker.
-    pub fn next(&self) -> Result<Next, Error> {
-        let now = now()?;
-        let claim = self.refereed("next", &|tx| {
-            tx.require_remote()?;
-            let claim = ops::next(&mut tx.project, now)?;
-            let subject = match &claim {
-                Claim::Claimed(..) => claim.to_string(),
-                // Nothing changed, so nothing is committed under a subject.
-                Claim::Empty | Claim::Waiting(..) => String::new(),
-            };
-            Ok((claim, subject))
-        })?;
-        Ok(match claim {
-            Claim::Claimed(_, path) => Next::Claimed(self.path(&path)),
-            other => Next::Nothing(other.to_string()),
-        })
-    }
-
-    /// `board run`'s claim ([`ops::claim_run`]): `next`'s, with the agent
-    /// `assign` picks for the brief's tier written in the same commit.
     pub(crate) fn claim_run(&self, assign: &AssignWorker<'_>) -> Result<ops::RunClaim, Error> {
         let now = now()?;
         self.refereed("run", &|tx| {
@@ -1086,16 +1066,6 @@ fn source_records(project: &Project, roots: &[ItemId]) -> Result<String, String>
         }
     }
     Ok(text)
-}
-
-/// What `next` did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Next {
-    /// The path of the brief it claimed.
-    Claimed(PathBuf),
-    /// Nothing claimed, as said: `queue empty`, or `queue empty, 2 waiting
-    /// on c9` when the queued briefs all wait.
-    Nothing(String),
 }
 
 /// What the board shows of a project: the talks, the briefs, the chores

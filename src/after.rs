@@ -4,12 +4,12 @@
 //!
 //! One predecessor, as a chain says a sequence and a row can show one ID;
 //! a brief that needs two goes after the later one. Enforced on briefs by
-//! `next` (skips a brief whose target is unsatisfied), `report --not-built`
-//! (refuses while a draft, queued or parked brief waits on the brief) and
-//! `drop` (refuses while a draft, queued or parked brief waits on the backlog
-//! item); on chores and backlog items it is shown, never enforced. So no order
-//! of the queue can break a dependency, and `queue --first` needs no check of
-//! its own.
+//! `run`'s claim (skips a brief whose target is unsatisfied), `report
+//! --not-built` (refuses while a draft, queued or parked brief waits on the
+//! brief) and `drop` (refuses while a draft, queued or parked brief waits on
+//! the backlog item); on chores and backlog items it is shown, never
+//! enforced. So no order of the queue can break a dependency, and `queue
+//! --first` needs no check of its own.
 //!
 //! A talk can be waited on (a brief that needs a decision still being
 //! talked over) and waits on nothing itself: a talk is the owner's and the
@@ -82,7 +82,7 @@ pub(crate) fn satisfied(project: &Project, target: ItemId) -> bool {
 
 /// What `id` still waits on: its target while that is unsatisfied; `None`
 /// when it waits on nothing. What `ls` and the rows show (`  after <id>`),
-/// and what holds a brief back from `next`.
+/// and what holds a brief back from `run`'s claim.
 pub(crate) fn waits_on(project: &Project, id: ItemId) -> Option<ItemId> {
     target_of(project, id).filter(|target| !satisfied(project, *target))
 }

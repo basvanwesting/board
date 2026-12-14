@@ -30,7 +30,7 @@ fn a_board_behind(world: &World) {
     let (a, b) = (world.a(), world.b());
     a.board(&["add", "chore", "x", "--group", "g"]).ok();
     queued(&a, 1, "s");
-    a.board(&["next"]).ok();
+    assert_eq!(a.claim(), 1);
     assert_eq!(b.board(&["add", "backlog", "from b"]).ok(), "b1\n");
     assert_ne!(a.origin_main(), world.remote_main());
 }
@@ -43,7 +43,7 @@ fn remote_and_fetched(world: &World, machine: &Machine) -> (String, String) {
 
 #[test]
 fn a_flagged_write_commits_on_the_clone_and_sync_publishes_it() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a_board_behind(&world);
     let before = remote_and_fetched(&world, &a);
@@ -123,7 +123,7 @@ fn a_sweep_of_flagged_writes_goes_out_in_one_push() {
 /// read, fetched or committed.
 #[test]
 fn the_flag_is_refused_where_it_does_not_fit() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a_board_behind(&world);
     let before = (world.remote_main(), a.origin_main(), a.main());
@@ -174,7 +174,7 @@ fn the_flag_is_refused_where_it_does_not_fit() {
             .contains("status: started")
     );
 
-    // `next` with a brief queued: it stays queued.
+    // `run` with a brief queued: it stays queued.
     queued(&world.b(), 2, "t");
     a.board(&["sync"]).ok();
     let before = (world.remote_main(), a.origin_main(), a.main());
@@ -186,11 +186,11 @@ fn the_flag_is_refused_where_it_does_not_fit() {
         );
     };
     assert!(
-        a.board(&["next", "--local"])
+        a.board(&["run", "--local"])
             .failed(2)
-            .starts_with("board: next --local: ")
+            .starts_with("board: run --local: ")
     );
-    unchanged("next");
+    unchanged("run");
     let brief = a.file("proj/briefs/2-t.md").expect("brief 2");
     assert!(String::from_utf8(brief).unwrap().contains("status: queued"));
 
@@ -239,7 +239,7 @@ fn the_flag_is_refused_where_it_does_not_fit() {
 /// Guard: without the flag the same commands fetch and push.
 #[test]
 fn without_the_flag_the_same_writes_push() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     a_board_behind(&world);
     let ran = a.board(&["retitle", "c1", "y"]);

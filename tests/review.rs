@@ -262,11 +262,12 @@ fn answered_reviews_leave_board_data_and_legacy_ledgers_alone() {
         assert_eq!(fs::read_to_string(&ledger).unwrap(), "legacy-reader\n");
     }
 
-    a.board(&["next"]).ok();
-    let started =
-        a.board(&["show", "1"])
-            .ok()
-            .replacen("\n\n", "\nbuilder: builder\nrun: r1\n\n", 1);
+    // Started by hand, as `board run` would leave it.
+    let started = a
+        .board(&["show", "1"])
+        .ok()
+        .replacen("status: queued\n", "status: started\n", 1)
+        .replacen("\n\n", "\nbuilder: builder\nrun: r1\n\n", 1);
     a.write("proj/briefs/1-build.md", &started);
     a.board(&["sync"]).ok();
     fs::write(a.proj().join("pending"), "build diff\n").unwrap();

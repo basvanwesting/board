@@ -9,8 +9,8 @@ use board::run::{Asked, Setting};
 use board::talk::TalkStatus;
 use board::{
     Board, Body, BriefId, BriefRow, CheckChange, ChoreId, CommitCheck, DEFAULT_GROUP, EmptyText,
-    Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore, Next,
-    Planning, Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
+    Env, Error, Exit, ItemId, Line, ListId, ListKind, ListRow, NewBacklog, NewChore, Planning,
+    Queueing, Shown, Slug, Snapshot, TalkFrom, TalkId, TalkRow, Text,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
@@ -25,10 +25,10 @@ struct Cli {
     board: Option<String>,
     /// Commit on the board-data clone only, no fetch and no push: for a
     /// sweep of many writes, published by one `board sync` after. Not for
-    /// `add`, `new brief`, `next` and `sync`, which need the remote, nor for
-    /// a brief's commands (`queue`, `park`, `block`, `report`, and `amend`,
-    /// `file`, `after` and `drop` of a brief), whose status another session
-    /// reads
+    /// `add`, `new brief`, `run` and `sync`, which need the remote, nor for
+    /// a brief's commands (`queue`, `park`, `block`, `report`, `run
+    /// --continue`, and `amend`, `file`, `after` and `drop` of a brief),
+    /// whose status another session reads
     #[arg(long, global = true)]
     local: bool,
     #[command(subcommand)]
@@ -70,7 +70,7 @@ enum Command {
         /// other flag
         #[arg(long, conflicts_with_all = ["id", "after", "first", "tier", "planner"])]
         parked: bool,
-        /// What it waits on: `next` skips it until that brief is reported or
+        /// What it waits on: `run` skips it until that brief is reported or
         /// filed, or that chore or backlog item is gone
         #[arg(long, value_name = "ID")]
         after: Option<ItemId>,
@@ -99,14 +99,13 @@ enum Command {
         #[command(flatten)]
         planning: PlanningArgs,
     },
-    /// Claim the first queued brief that waits on nothing; prints its path,
-    /// or `queue empty` (with what the queued briefs wait on, if any).
-    /// Refused while a brief is started or blocked: one run at a time
-    Next,
-    /// Claim as `next` does and start the brief's worker on the first
-    /// installed agent of the roster of the tier it asks for, or above; wait
-    /// for the run to end. A run that ends with the brief still started is
-    /// continued once, then restarted once, in this call. Then print
+    /// Claim the first queued brief that waits on nothing (else print
+    /// `queue empty`, with what the queued briefs wait on, if any; refused
+    /// while a brief is started or blocked: one run at a time) and start the
+    /// brief's worker on the first installed agent of the roster of the tier
+    /// it asks for, or above; wait for the run to end. A run that ends with
+    /// the brief still started is continued once, then restarted once, in
+    /// this call. Then print
     /// `<id> reported`, `<id> blocked` or `<id> started: the run ended
     /// without a report (exit <n>); tried <runs>`, and the file the last
     /// run's output went to. The run ends with this command
@@ -506,7 +505,6 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             tier,
             planning,
         }) => Run::Park(id, after, tier, planning),
-        Some(Command::Next) => Run::Next,
         Some(Command::Run {
             resume,
             restart,
@@ -744,10 +742,6 @@ fn run(cli: Cli) -> Result<(Vec<u8>, Exit), Error> {
             let (said, exit) = board::run::run(&board, &setting, asked)?;
             Ok((format!("{said}\n").into_bytes(), exit))
         }
-        Run::Next => match board.next()? {
-            Next::Claimed(path) => Ok((path_line(&path), Exit::Ok)),
-            Next::Nothing(said) => line(said),
-        },
         Run::Block(id, question) => {
             board.block(id, &question)?;
             line(format!("blocked {id}"))
@@ -861,7 +855,6 @@ fn refuse_local(cli: &Cli) -> Result<(), Error> {
         Some(Command::Add {
             item: AddItem::Talk { .. },
         }) => needs_remote("add talk"),
-        Some(Command::Next) => needs_remote("next"),
         Some(Command::Run { resume: None, .. }) => needs_remote("run"),
         Some(Command::Run { .. }) => hands_off("run --continue"),
         Some(Command::Sync) => Err(Error::Usage(
@@ -922,7 +915,6 @@ enum Run {
     Queue(BriefId, Option<ItemId>, bool, Option<Tier>, PlanningArgs),
     QueueParked,
     Park(BriefId, Option<ItemId>, Option<Tier>, PlanningArgs),
-    Next,
     Worker(Asked),
     Block(BriefId, Text),
     Amend(BriefId, Text),
@@ -1662,9 +1654,9 @@ mod docs {
     fn a_misnamed_command_in_the_readme_fails_the_check() {
         for (from, to, wrong) in [
             (
-                "`board next`, `board run`, `board amend <id>`",
-                "`board nxt`, `board run`, `board amend <id>`",
-                "board nxt",
+                "`board run`, `board amend <id>`",
+                "`board rn`, `board amend <id>`",
+                "board rn",
             ),
             (
                 "| board amend 1",

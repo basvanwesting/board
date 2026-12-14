@@ -554,35 +554,37 @@ fn queued(machine: &Machine, number: u32, args: &[&str]) {
     machine.board(&[&["queue", &id][..], args].concat()).ok();
 }
 
+/// `board run`'s claim: the file of the brief it claimed, or what it said
+/// when it claimed nothing.
 #[track_caller]
-fn next(machine: &Machine) -> String {
-    let said = machine.board(&["next"]).ok();
-    match said.rsplit_once('/') {
-        Some((_, file)) => file.trim_end().to_owned(),
-        None => said.trim_end().to_owned(),
+fn run_claim(machine: &Machine) -> String {
+    let ran = machine.board(&["run"]);
+    if ran.code == 0 {
+        return ran.ok().trim_end().to_owned();
     }
+    format!("{}-b.md", ran.claimed())
 }
 
 #[test]
 fn a_brief_after_a_talk_waits_until_the_talk_is_filed_or_gone() {
-    let world = World::with_planner();
+    let world = World::with_worker();
     let a = world.a();
     add_talk(&a, "Decide", "words\n");
     add_talk(&a, "Other", "words\n");
     queued(&a, 1, &["--after", "t1"]);
-    assert_eq!(next(&a), "queue empty, 1 waiting on t1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on t1");
     with_input(&a, &["ask", "t1"], "q");
-    assert_eq!(next(&a), "queue empty, 1 waiting on t1");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on t1");
     assert_eq!(a.board(&["ls", "briefs"]).ok(), "1 queued b  after t1\n");
     a.board(&["file", "t1", "became 1"]).ok();
-    assert_eq!(next(&a), "1-b.md");
+    assert_eq!(run_claim(&a), "1-b.md");
     // Reported, as a run does: a started brief holds up every claim.
     with_input(&a, &["report", "1"], "Done.");
 
     queued(&a, 2, &["--after", "t2"]);
-    assert_eq!(next(&a), "queue empty, 1 waiting on t2");
+    assert_eq!(run_claim(&a), "queue empty, 1 waiting on t2");
     std::fs::remove_file(a.data().join("proj/talks/t2.md")).unwrap();
-    assert_eq!(next(&a), "2-b.md");
+    assert_eq!(run_claim(&a), "2-b.md");
     // A talk never given is refused as a target.
     assert_eq!(
         a.board(&["add", "chore", "x", "--after", "t9"]).failed(1),
