@@ -133,15 +133,13 @@ impl Agent {
 /// The launch check of one selection (brief 133). Every entry of a
 /// harness shares its state directory, so it is probed once per harness,
 /// and a failed probe's `passed over` note names every entry of the
-/// selection it covers, once. A harness whose launch failed with its
-/// sign-in failure passes its other entries over the same way.
+/// selection it covers, once.
 struct Launch<'a> {
     path: Option<&'a OsStr>,
     notes: &'a dyn Fn(String),
     /// The selection, in order, an entry possibly twice.
     entries: Vec<&'a Agent>,
     checked: Vec<(Harness, Result<PathBuf, Unavailable>)>,
-    signed_out: Vec<Harness>,
 }
 
 impl<'a> Launch<'a> {
@@ -151,7 +149,6 @@ impl<'a> Launch<'a> {
             notes,
             entries,
             checked: Vec::new(),
-            signed_out: Vec::new(),
         }
     }
 
@@ -166,47 +163,18 @@ impl<'a> Launch<'a> {
         }
         let checked = agent.harness.launchable(self.path);
         if let Err(why @ Unavailable::State(_)) = &checked {
-            let names = self.names(agent.harness, |_| true);
+            let names = self.names(agent.harness);
             (self.notes)(format!("note: {names} passed over: {why}"));
         }
         self.checked.push((agent.harness, checked.clone()));
         checked
     }
 
-    /// After the launch of the entry `at` in the selection failed: whether
-    /// that was its harness's sign-in failure, which passes the harness's
-    /// later entries over.
-    fn failed(&mut self, at: usize, failed: &Failed) {
-        let agent = self.entries[at];
-        if self.signed_out.contains(&agent.harness) || !agent.harness.signed_out(failed) {
-            return;
-        }
-        self.signed_out.push(agent.harness);
-        let launched: Vec<&str> = self.entries[..=at]
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        let names = self.names(agent.harness, |other| {
-            !launched.contains(&other.name.as_str())
-        });
-        if !names.is_empty() {
-            (self.notes)(format!(
-                "note: {names} passed over: {} failed to sign in for {}",
-                agent.harness.command(),
-                agent.name
-            ));
-        }
-    }
-
-    fn is_signed_out(&self, agent: &Agent) -> bool {
-        self.signed_out.contains(&agent.harness)
-    }
-
-    /// The selection's entries of `harness` that `keep` keeps, each once.
-    fn names(&self, harness: Harness, keep: impl Fn(&Agent) -> bool) -> String {
+    /// The selection's entries of `harness`, each once.
+    fn names(&self, harness: Harness) -> String {
         let mut names: Vec<&str> = Vec::new();
         for agent in &self.entries {
-            if agent.harness == harness && keep(agent) && !names.contains(&agent.name.as_str()) {
+            if agent.harness == harness && !names.contains(&agent.name.as_str()) {
                 names.push(&agent.name);
             }
         }
@@ -558,15 +526,8 @@ impl Roster {
         // over: the same check would pass over its fresh try, so that try
         // is left out and the entry is noted and counted once.
         let mut passed_over = None;
-        for (at, (Try { agent, fallback }, continued)) in tries.into_iter().enumerate() {
+        for (Try { agent, fallback }, continued) in tries {
             if passed_over == Some(agent.name.as_str()) {
-                continue;
-            }
-            if launch.is_signed_out(agent) {
-                failures.push(format!("{}: signed out", agent.name));
-                if continued.is_some() {
-                    passed_over = Some(agent.name.as_str());
-                }
                 continue;
             }
             let program = match launch.check(agent) {
@@ -613,9 +574,7 @@ impl Roster {
                     session,
                     access: match &input {
                         Input::Plain(_) => Access::Read,
-                        Input::Review {
-                            board_root, state, ..
-                        } => Access::Write { board_root, state },
+                        Input::Review { board_root, .. } => Access::Write { board_root },
                     },
                 },
             ) {
@@ -661,11 +620,6 @@ impl Roster {
                         agent.name
                     ));
                     failures.push(format!("{}{continuing}: {}", agent.name, brief(&failed)));
-                    launch.failed(at, &failed);
-                    // Its fresh try would fail to sign in the same way.
-                    if continued.is_some() && launch.is_signed_out(agent) {
-                        passed_over = Some(agent.name.as_str());
-                    }
                 }
             }
         }
@@ -705,11 +659,7 @@ pub(crate) struct Asked {
 
 pub(crate) enum Input<'a> {
     Plain(&'a str),
-    Review {
-        text: &'a str,
-        board_root: &'a Path,
-        state: &'a Path,
-    },
+    Review { text: &'a str, board_root: &'a Path },
 }
 
 impl Input<'_> {

@@ -291,12 +291,7 @@ fn answered_reviews_leave_board_data_and_legacy_ledgers_alone() {
 }
 
 /// Build-review calls on start and resume.
-fn expected(
-    harness: &str,
-    session: &str,
-    a: &Machine<'_>,
-    has_state: bool,
-) -> (Vec<String>, Vec<String>) {
+fn expected(harness: &str, session: &str, a: &Machine<'_>) -> (Vec<String>, Vec<String>) {
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     let board_root = a.data();
     match harness {
@@ -318,55 +313,36 @@ fn expected(
             };
             (call("--session-id"), call("--resume"))
         }
-        "codex" => {
-            let mut root_list = vec![board_root.clone(), board_root.join(".git")];
-            if has_state {
-                root_list.push(a.home().join(".local/state/board"));
-            }
-            root_list.push(a.proj().join(".git"));
-            let roots = format!(
-                "sandbox_workspace_write.writable_roots=[{}]",
-                root_list
-                    .iter()
-                    .map(|p| format!("\"{}\"", p.display()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            (
-                words(&[
-                    "exec",
-                    "--approve-for-me",
-                    "-c",
-                    "sandbox_workspace_write.network_access=true",
-                    "-c",
-                    &roots,
-                    "-m",
-                    "m",
-                    "-c",
-                    "model_reasoning_effort=low",
-                    "--skip-git-repo-check",
-                    "--json",
-                    "-",
-                ]),
-                words(&[
-                    "exec",
-                    "--approve-for-me",
-                    "-c",
-                    "sandbox_workspace_write.network_access=true",
-                    "-c",
-                    &roots,
-                    "--skip-git-repo-check",
-                    "resume",
-                    "-m",
-                    "m",
-                    "-c",
-                    "model_reasoning_effort=low",
-                    "--json",
-                    session,
-                    "-",
-                ]),
-            )
-        }
+        "codex" => (
+            words(&[
+                "exec",
+                "--approve-for-me",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "-m",
+                "m",
+                "-c",
+                "model_reasoning_effort=low",
+                "--skip-git-repo-check",
+                "--json",
+                "-",
+            ]),
+            words(&[
+                "exec",
+                "--approve-for-me",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "--skip-git-repo-check",
+                "resume",
+                "-m",
+                "m",
+                "-c",
+                "model_reasoning_effort=low",
+                "--json",
+                session,
+                "-",
+            ]),
+        ),
         "agy" => {
             let settings = [
                 "--add-dir",
@@ -427,12 +403,8 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             "{harness}"
         );
         let session = session_of(&bin, harness, 1);
-        let expected = |session: &str, has_state: bool| expected(harness, session, &a, has_state);
-        assert_eq!(
-            args(&bin, harness, 1),
-            expected(&session, false).0,
-            "{harness}"
-        );
+        let expected = |session: &str| expected(harness, session, &a);
+        assert_eq!(args(&bin, harness, 1), expected(&session).0, "{harness}");
         let first = prompt(&bin, harness, 1);
         assert!(first.contains("+first"), "{first}");
         assert!(!first.contains("continues your earlier review"), "{first}");
@@ -444,11 +416,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(
-            args(&bin, harness, 2),
-            expected(&session, true).1,
-            "{harness}"
-        );
+        assert_eq!(args(&bin, harness, 2), expected(&session).1, "{harness}");
         let second = prompt(&bin, harness, 2);
         for part in [
             "This continues your earlier review in this session.",
@@ -474,7 +442,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             "{harness}"
         );
         let renewed = session_of(&bin, harness, 3);
-        assert_eq!(args(&bin, harness, 3), expected(&renewed, true).0);
+        assert_eq!(args(&bin, harness, 3), expected(&renewed).0);
         if harness != "agy" {
             assert_ne!(renewed, session, "{harness}");
         }
@@ -483,7 +451,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 4), expected(&renewed, true).1);
+        assert_eq!(args(&bin, harness, 4), expected(&renewed).1);
 
         // The harness no longer has the session: the continue fails, the
         // selection starts over and its answer is the review.
@@ -507,9 +475,9 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
         );
         assert_eq!(answered_by, "board: answered by rev\n");
         assert_eq!(calls(&bin, harness), 6, "{harness}");
-        assert_eq!(args(&bin, harness, 5), expected(&renewed, true).1);
+        assert_eq!(args(&bin, harness, 5), expected(&renewed).1);
         let last = session_of(&bin, harness, 6);
-        assert_eq!(args(&bin, harness, 6), expected(&last, true).0);
+        assert_eq!(args(&bin, harness, 6), expected(&last).0);
         let fresh = prompt(&bin, harness, 6);
         assert!(!fresh.contains("continues your earlier review"), "{fresh}");
 
@@ -525,7 +493,7 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             answered(harness, "continued", CONTINUED),
             "{harness}"
         );
-        assert_eq!(args(&bin, harness, 7), expected(&last, true).1);
+        assert_eq!(args(&bin, harness, 7), expected(&last).1);
         let large_prompt = prompt(&bin, harness, 7);
         assert!(
             large_prompt.contains("git diff --cached HEAD")
@@ -653,20 +621,11 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
     assert_eq!(review(&a, &bin, &["1"], ""), answered("codex", "fresh", ""));
 
     brief(&a, 1, "builder: builder\n");
-    let roots = format!(
-        "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\",\"{}\"]",
-        a.data().display(),
-        a.data().join(".git").display(),
-        a.home().join(".local/state/board").display(),
-        a.proj().join(".git").display(),
-    );
     let plain = [
         "exec",
         "--approve-for-me",
         "-c",
         "sandbox_workspace_write.network_access=true",
-        "-c",
-        &roots,
         "-m",
         "m",
         "-c",

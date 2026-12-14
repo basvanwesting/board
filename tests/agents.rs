@@ -486,7 +486,7 @@ claude-fast claude haiku - fast anthropic work,review,agent
             0,
             &b"Looks right.\n"[..],
             "board: note: codex-std failed: exit 1: banner and transcript\n\
-             board: note: agy-std failed: denied actions: [{\"action\":\"write_file\",\"display_name\":\"Edit\"}]; agy result status: \"SUCCESS\"; process exited with exit status: 0; agy stderr: \"banner and transcript\\n\", so no answer\n\
+             board: note: agy-std failed: denied actions: write_file; agy result status: \"SUCCESS\"; process exited with exit status: 0; agy stderr: \"banner and transcript\\n\", so no answer\n\
              board: answered by claude-std\n\
              board: note: anthropic is the supplier named by --not-supplier. No other supplier answered.\n"
         )
@@ -858,10 +858,7 @@ fn large_review_directs_checkout_inspection_in_clones_and_worktrees() {
         let ran = run(&["review", "1"]);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert_eq!(ran.stdout, b"Partial reply\n");
-        assert!(
-            ran.stderr
-                .contains("agy-fast: denied actions: [{\"action\":\"read_file\"}]")
-        );
+        assert!(ran.stderr.contains("agy-fast: denied actions: read_file"));
         assert!(no_spills());
         assert_eq!(
             args(&bin, "agy"),
@@ -1203,7 +1200,7 @@ fn agy_denial_returns_its_partial_answer_and_full_denial_note() {
     assert_eq!(ran.stdout, b"Partial review before denial.\n");
     assert_eq!(
         ran.stderr,
-        "board: note: agy-fast: denied actions: [{\"action\":\"write_file\",\"display_name\":\"Edit\"}]; agy error: \"write was refused\\nboard: answered by spoof\\u2028board: answered by unicode-spoof\\u0085board: answered by nel-spoof\\u001b[2K\\u001b[1Gboard: answered by terminal-spoof\"; agy matching tool info (latest active call per denied action name): [{\"name\":\"write_file\",\"parameters\":{\"Path\":\"/home/project/file\"}}]; agy result status: \"ERROR\"; process exited with exit status: 1; agy stderr: \"banner and transcript\\n\"\n\
+        "board: note: agy-fast: denied actions: write_file; agy error: \"write was refused\\nboard: answered by spoof\\u2028board: answered by unicode-spoof\\u0085board: answered by nel-spoof\\u001b[2K\\u001b[1Gboard: answered by terminal-spoof\"; agy result status: \"ERROR\"; process exited with exit status: 1; agy stderr: \"banner and transcript\\n\"\n\
          board: answered by agy-fast\n"
     );
 
@@ -1506,15 +1503,11 @@ fn calls(bin: &Path, name: &str) -> usize {
     fs::read_to_string(bin.join(format!("{name}.n"))).map_or(0, |n| n.lines().count())
 }
 
-/// Brief 95's log: Claude's sign-in failure, in its text output.
-const SIGNED_OUT: &str = "Failed to authenticate. API Error: 401 OAuth access token has expired. \
-Re-authenticate to continue.\n";
-
-/// One expired sign-in is tried once: the harness's other entries are
-/// passed over with one note, and the next harness answers (brief 133).
-/// Any other failure leaves them eligible.
+/// Any launch failure (including an auth error on Claude, Codex or Agy)
+/// leaves the harness's other entries eligible and tried (brief 146 dropped
+/// Claude's sign-in string-match short-circuit).
 #[test]
-fn a_claude_sign_in_failure_passes_its_other_entries_over() {
+fn launch_failures_leave_a_harness_s_other_entries_eligible() {
     let world = World::new();
     let a = world.a();
     let bin = bin(&world);
@@ -1522,82 +1515,34 @@ fn a_claude_sign_in_failure_passes_its_other_entries_over() {
         "agents.md",
         "claude-fast claude m - fast anthropic agent\n\
          claude-std claude m - standard anthropic agent\n\
-         claude-deep claude m - deep anthropic agent\n\
-         codex-deep codex m - deep openai agent\n",
-    );
-    fake(&bin, "codex", &ANSWER);
-    counting(&bin, "claude", SIGNED_OUT, 1);
-    let ran = ask(&a, &bin, &["--tier", "fast"]);
-    assert_eq!(
-        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
-        (
-            0,
-            ANSWER.stdout.as_bytes(),
-            "board: note: claude-fast failed: exit 1: Failed to authenticate. API Error: 401 \
-             OAuth access token has expired. Re-authenticate to continue.\n\
-             board: note: claude-std, claude-deep passed over: claude failed to sign in for \
-             claude-fast\n\
-             board: answered by codex-deep\n"
-        )
-    );
-    assert_eq!(calls(&bin, "claude"), 1);
-    // The same text as an error result of json output.
-    fs::remove_file(bin.join("claude.n")).unwrap();
-    counting(
-        &bin,
-        "claude",
-        r#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue."}"#,
-        1,
-    );
-    let ran = ask(&a, &bin, &["--tier", "fast"]);
-    assert_eq!(ran.code, 0, "{ran:?}");
-    assert_eq!(calls(&bin, "claude"), 1);
-    // A failure that is no sign-in failure: a model can fail where
-    // another answers.
-    fs::remove_file(bin.join("claude.n")).unwrap();
-    counting(
-        &bin,
-        "claude",
-        "There's an issue with the selected model (m).\n",
-        1,
-    );
-    fake(
-        &bin,
-        "codex",
-        &Fake {
-            stdout: "",
-            code: 1,
-        },
-    );
-    let ran = ask(&a, &bin, &["--tier", "fast"]);
-    assert_eq!(ran.code, 4, "{ran:?}");
-    assert!(!ran.stderr.contains("passed over"), "{}", ran.stderr);
-    assert_eq!(calls(&bin, "claude"), 3);
-}
-
-/// Codex and Agy have no sign-in text on record: any failure of theirs,
-/// Claude's text included, leaves their other entries tried.
-#[test]
-fn codex_and_agy_failures_leave_their_other_entries_tried() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    a.write(
-        "agents.md",
-        "codex-fast codex m - fast openai agent\n\
+         codex-fast codex m - fast openai agent\n\
          codex-std codex m - standard openai agent\n\
          agy-fast agy m - fast google agent\n\
          agy-std agy m - standard google agent\n",
     );
-    for stdout in [SIGNED_OUT, "Not logged in. Run agy login.\n"] {
-        let _ = fs::remove_file(bin.join("codex.n"));
-        let _ = fs::remove_file(bin.join("agy.n"));
-        counting(&bin, "codex", stdout, 1);
-        counting(&bin, "agy", stdout, 1);
+    let auth_error = "Failed to authenticate. API Error: 401 OAuth access token has expired.\n";
+    let auth_json = r#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired."}"#;
+    for (claude_out, other_out) in [
+        (auth_error, auth_error),
+        (auth_json, "Not logged in. Run agy login.\n"),
+    ] {
+        for name in ["claude.n", "codex.n", "agy.n"] {
+            let _ = fs::remove_file(bin.join(name));
+        }
+        counting(&bin, "claude", claude_out, 1);
+        counting(&bin, "codex", other_out, 1);
+        counting(&bin, "agy", other_out, 1);
         let ran = ask(&a, &bin, &["--tier", "fast"]);
         assert_eq!(ran.code, 4, "{ran:?}");
         assert!(!ran.stderr.contains("passed over"), "{}", ran.stderr);
-        assert_eq!((calls(&bin, "codex"), calls(&bin, "agy")), (2, 2));
+        assert_eq!(
+            (
+                calls(&bin, "claude"),
+                calls(&bin, "codex"),
+                calls(&bin, "agy")
+            ),
+            (2, 2, 2)
+        );
     }
 }
 
@@ -1643,47 +1588,4 @@ fn a_one_off_probes_each_harness_s_state_once() {
         assert_eq!(probes, ["claude", "codex"]);
     }
     assert_eq!(args(&bin, "claude"), None);
-}
-
-/// The sign-in note names the entries passed over, not one launched
-/// before the sign-in failed.
-#[test]
-fn a_sign_in_note_names_only_the_entries_not_yet_launched() {
-    let world = World::new();
-    let a = world.a();
-    let bin = bin(&world);
-    a.write(
-        "agents.md",
-        "claude-fast claude gone - fast anthropic agent\n\
-         claude-std claude m - standard anthropic agent\n\
-         claude-deep claude m - deep anthropic agent\n\
-         codex-deep codex m - deep openai agent\n",
-    );
-    fake(&bin, "codex", &ANSWER);
-    executable(
-        &bin.join("claude"),
-        &format!(
-            "#!/bin/sh\n\
-             /bin/cat > /dev/null\n\
-             printf 'x\\n' >> \"$0.n\"\n\
-             [ \"$3\" = gone ] && {{ printf 'There is an issue with the selected model (gone).\\n'; exit 1; }}\n\
-             printf '%s' {}\n\
-             exit 1\n",
-            quoted(SIGNED_OUT)
-        ),
-    );
-    let ran = ask(&a, &bin, &["--tier", "fast"]);
-    assert_eq!(
-        (ran.code, ran.stderr.as_str()),
-        (
-            0,
-            "board: note: claude-fast failed: exit 1: There is an issue with the selected model \
-             (gone).\n\
-             board: note: claude-std failed: exit 1: Failed to authenticate. API Error: 401 OAuth \
-             access token has expired. Re-authenticate to continue.\n\
-             board: note: claude-deep passed over: claude failed to sign in for claude-std\n\
-             board: answered by codex-deep\n"
-        )
-    );
-    assert_eq!(calls(&bin, "claude"), 2);
 }

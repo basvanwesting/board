@@ -401,7 +401,6 @@ impl Board {
             Input::Review {
                 text: &prompt,
                 board_root: &self.root,
-                state: &self.state,
             },
             &checkout.root,
             asked.path,

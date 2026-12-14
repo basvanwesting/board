@@ -678,13 +678,6 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
         let prompt = |harness| worker_prompt(BriefId::new(1), BriefKind::Full, false, harness);
         let agy_settings =
             r#"{"permissions":{"allow":["command(board)","read_file(/)","write_file(/)"]}}"#;
-        let codex_roots = format!(
-            "sandbox_workspace_write.writable_roots=[\"{}\",\"{}\",\"{}\",\"{}\"]",
-            a.data().display(),
-            a.data().join(".git").display(),
-            a.home().join(".local/state/board").display(),
-            a.proj().join(".git").display(),
-        );
         let expected = match harness {
             "claude" => [
                 words(&[
@@ -709,8 +702,6 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--approve-for-me",
                     "-c",
                     "sandbox_workspace_write.network_access=true",
-                    "-c",
-                    &codex_roots,
                     "-m",
                     "gpt-6-luna",
                     "-c",
@@ -770,8 +761,6 @@ fn each_harness_is_started_and_continued_with_its_run_id_in_the_header() {
                     "--approve-for-me",
                     "-c",
                     "sandbox_workspace_write.network_access=true",
-                    "-c",
-                    &codex_roots,
                     "resume",
                     "-m",
                     "gpt-6-luna",
@@ -883,11 +872,12 @@ fn agy_run_names_denied_actions_in_the_status_line_or_stderr_note() {
         r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"}]}}"#,
         "\n",
     );
-    let denial = "denied: read_file(/outside/secret), command(git push origin main)";
+    let denial = "denied: read_file, command";
 
-    // Still started: both denied actions, with path and command, on one status
-    // line; exit 1. Result lines without denied_actions, empty denied_actions,
-    // unparsable output, or no result line leave the status line as before.
+    // Still started: both denied action names on one status line (without
+    // scraping `step_update` events); exit 1. Result lines without denied_actions,
+    // empty denied_actions, unparsable output, or no result line leave the status
+    // line as before.
     {
         let world = World::new();
         let a = world.a();
