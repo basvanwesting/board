@@ -879,6 +879,16 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
     );
     let packet = prompt(&bin, "codex", 1);
     assert_eq!(packet.strip_prefix(READ_PREFIX), Some(preview.as_str()));
+    // Task is no longer a verbatim copy with attribution lines.
+    for gone in [
+        "attribution",
+        "Prompt",
+        "**Finding:**",
+        "the Finding",
+        "Zero planner prose",
+    ] {
+        assert!(!packet.contains(gone), "{gone} in packet:\n{packet}");
+    }
     let mut remaining = packet.as_str();
     let mut after = |part: &str| {
         remaining = remaining
@@ -892,13 +902,11 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
         "1. Design adds beyond or contradicts Source",
         "2. A Premise fails at HEAD",
         "3. Verification would pass with the change wrong.",
-        "4. `Task` contains anything other than Prompt/Finding",
+        "4. `Task` states a need Source lacks, omits a need Source states, or contains design.",
         "5. *(Finding-based parked brief with no design talk)*",
         "6. The brief asks for a worker tier too low for the work. The requested tier is deep.",
-        "## Definitions\n\n- **Prompt:**",
-        "- **Finding:**",
-        "- **Task:**",
-        "- **Source:**",
+        "## Definitions\n\n- **Source:** what the owner said or a worker's report found, as board's records below or the planner's note give it, with questions and answers marked by speaker.\n",
+        "- **Task:** the need and its reason in the planner's words, with no design; a light brief's Task is pasted from Source as it is.\n\n",
     ] {
         after(part);
     }

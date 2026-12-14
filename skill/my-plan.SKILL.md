@@ -35,10 +35,10 @@ When converting backlog into briefs, keep the item through drafting and review. 
 
 ## Briefs
 
-`Task` contains only the verbatim owner prompts or worker findings with attribution because the build reviewer judges the change against Task alone. Trace a talk or backlog item to the original owner words or report finding and include any new need the owner states. If a planner-written item has no such source, ask the owner for a sentence stating the need.
+`Task` states the intention in your words: what is needed and why, with no design, because the build reviewer judges the change against Task alone and the fresh read checks Task against Source. Trace a talk or backlog item to the owner's words or report finding and include any new need the owner states. If a planner-written item has no such source, ask the owner for a sentence stating the need.
 
 - **Full**: Agree on Design with the user, mark planner choices and use the scaffold from `board new brief <slug>`. Fresh-read before you queue or park.
-- **Light**: Use `board new brief <slug> --light` when the request or ready finding settles the design. Skip code reading, Design and fresh read. Pass any context as optional planner notes for the worker to check. The worker reports not-built if a decision, stale premise or other obstacle prevents the build, unless a dependent brief requires a block. A dirty checkout still blocks.
+- **Light**: Use `board new brief <slug> --light` when the request or ready finding settles the design. Paste the owner's sentence or the finding as Task, as it is. Skip code reading, Design and fresh read. Pass any context as optional planner notes for the worker to check. The worker reports not-built if a decision, stale premise or other obstacle prevents the build, unless a dependent brief requires a block. A dirty checkout still blocks.
 - **Parked**: Park ready findings without a design talk when no user decision remains. Full briefs still get a fresh read. Keep finished briefs parked until the owner releases them. If review finds a decision in a finding-based parked brief, move it to `Spinoff` instead.
 
 ## Fresh read

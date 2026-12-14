@@ -20,10 +20,12 @@ const BUILD_INSTRUCTIONS: &str = concat!(
     "Report concrete failures or costs, no taste."
 );
 
-const DEFINITIONS: &str = r#"- **Prompt:** the user's verbatim words stating the need (original request, words on a finding, or an answer adding a need not stated earlier). Bare option picks (`"1"`, `"OK"`, `"brief it"`) are **not** prompts — they are decisions for `Design`.
-- **Finding:** a worker's verbatim words as the board records them (`board show <id>` of the brief: report finding/deviation or block question under `Questions`), never a planner-written backlog title.
-- **Task:** holds **only** Prompt(s) and/or Finding(s), each preceded by one attribution line (e.g. `owner, 2026-12-01, talk t7:` or `a worker's finding in the report of brief 5 (backlog b3):`; for an answer that states a need, quote the question in the attribution line). Zero planner prose, context, or summaries — the worker's reviewer judges the diff against `Task` alone.
-- **Source:** what `Fresh read` checks the brief against: the Prompt with every question and answer marked by speaker, or the Finding with any user response. For talks include the source records below through the end of the chain. Exclude side remarks, blanket approval and planner summaries."#;
+// Task is the intention in the planner's words, not a copy of the owner's (owner,
+// 2026-12-14, talk t61: "it is not the words I care about, it is the
+// intention"). The summary is the one place the intention can skew, so the
+// fresh read checks it once against Source (rubric kind 4).
+const DEFINITIONS: &str = r#"- **Source:** what the owner said or a worker's report found, as board's records below or the planner's note give it, with questions and answers marked by speaker.
+- **Task:** the need and its reason in the planner's words, with no design; a light brief's Task is pasted from Source as it is."#;
 
 /// The draft read's packet.
 pub(crate) fn draft_prompt(
@@ -51,7 +53,7 @@ pub(crate) fn draft_prompt(
          1. Design adds beyond or contradicts Source without marking it as planner's choice.\n\
          2. A Premise fails at HEAD (verified in code).\n\
          3. Verification would pass with the change wrong.\n\
-         4. `Task` contains anything other than Prompt/Finding + attribution lines, or omits a need stated in Source.\n\
+         4. `Task` states a need Source lacks, omits a need Source states, or contains design.\n\
          5. *(Finding-based parked brief with no design talk)* A choice marked as planner's is actually a user decision (outcomes differ for the user).\n\
          6. The brief asks for a worker tier too low for the work. The requested tier is {tier}.\n\n\
          ## Definitions\n\n{DEFINITIONS}\n\n{sources}## Draft at {}\n\n{}",
