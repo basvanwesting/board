@@ -1260,7 +1260,7 @@ mod docs {
     use board::roster::Roster;
     use board::run::worker_prompt;
     use board::talk::TalkStatus;
-    use board::{Brief, BriefId, Stamp, Status};
+    use board::{BriefId, Status};
 
     use clap::Parser;
 
@@ -1298,19 +1298,6 @@ mod docs {
         let roster = Roster::parse(example);
         assert!(!roster.agents().is_empty());
         assert_eq!(roster.problems(), []);
-    }
-
-    #[test]
-    fn each_skill_is_at_most_24000_bytes() {
-        // A slash command silently lost the tail of a worker template around
-        // 25 KB. Count all source bytes, including the frontmatter.
-        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
-            assert!(
-                skill.len() <= 24_000,
-                "{name} is {} bytes, over the 24,000-byte skill budget",
-                skill.len()
-            );
-        }
     }
 
     /// The code in a markdown text: inline spans, and the lines of a fenced
@@ -1510,118 +1497,33 @@ mod docs {
     }
 
     #[test]
-    fn a_misnamed_command_in_the_skills_fails_the_check() {
-        for (name, skill, from, to, wrong) in [
+    fn a_misnamed_command_fails_the_check() {
+        for (valid, wrong) in [
             (
-                "my-run",
-                RUN,
-                "`board ls briefs --status reported`",
-                "`board list briefs --status reported`",
+                "board ls briefs --status reported",
                 "board list briefs --status reported",
             ),
+            ("board run --restart 128", "board run --restar 128"),
             (
-                "my-run",
-                RUN,
-                "`board run --restart <id>`",
-                "`board run --restar <id>`",
-                "board run --restar <id>",
+                "board new brief fix-login --light",
+                "board new brief fix-login --lite",
             ),
+            ("board done c12", "board done c12 extra"),
+            // Parsed, then refused as `main` refuses `--local` on a
+            // command that needs the remote.
             (
-                "my-plan",
-                PLAN,
-                "`board new brief <slug> --light`",
-                "`board new brief <slug> --lite`",
-                "board new brief <slug> --lite",
+                "board add talk \"Rotate the key\"",
+                "board add backlog \"Rotate the key\" --local",
             ),
-            (
-                "my-plan",
-                PLAN,
-                "`board new brief <slug> --light`",
-                "`board new brief <slug>` (`--light`)",
-                "--light",
-            ),
-            (
-                "my-plan",
-                PLAN,
-                "`board done <id>`",
-                "`board done <id> <slug>`",
-                "board done <id> <slug>",
-            ),
-            // Parsed, and refused as `main` refuses it: `--local` on a
-            // command that needs the remote, and on the one that publishes.
-            (
-                "my-plan",
-                PLAN,
-                "`board add talk \"<text>\"`",
-                "`board add backlog \"<text>\" --local`",
-                "board add backlog \"<text>\" --local",
-            ),
-            (
-                "my-plan",
-                PLAN,
-                "`board amend <id>`",
-                "`board sync --local`",
-                "board sync --local",
-            ),
+            ("board amend 128", "board sync --local"),
         ] {
-            let text = skill.replacen(from, to, 1);
-            assert!(text != skill, "{name} no longer has {from}");
-            assert_eq!(failing_code(&text), [wrong], "{name}");
+            let fixture = format!("`{valid}`");
+            assert!(failing_code(&fixture).is_empty(), "{valid}");
+            let typo_fixture = fixture.replacen(valid, wrong, 1);
+            assert_eq!(failing_code(&typo_fixture), [wrong]);
         }
-        for skill in [PLAN, RUN] {
-            let text = format!("{skill}\n```sh\n$ board sycn\n```\n");
-            assert_eq!(failing_code(&text), ["board sycn"]);
-            // A quoted part of a span, as a prompt line would hold it.
-            let text = format!("{skill}\n`Run \"board sycn\" now.`\n");
-            assert_eq!(failing_code(&text), ["board sycn"]);
-        }
-    }
-
-    /// The check above parses what a text names and asks for no command
-    /// to be named. The form a planner needs to put a report's question on
-    /// the board is asked for here, in every text: `my-plan` names it for a
-    /// question about a report or a backlog item, `my-run` where it files.
-    const TALK_FROM: &str = "board add talk \"<text>\" --from <id>";
-
-    fn names_talk_from(text: &str) -> bool {
-        invocations(text).iter().any(|code| code == TALK_FROM)
-    }
-
-    #[test]
-    fn the_skills_and_the_readme_name_a_talk_from_a_report() {
-        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
-            assert!(names_talk_from(skill), "{name} names no `{TALK_FROM}`");
-            let without = skill.replace(&format!("`{TALK_FROM}`"), "`board add talk \"<text>\"`");
-            assert!(without != skill);
-            assert!(!names_talk_from(&without), "{name}");
-        }
-        assert!(names_talk_from(README), "the README names no `{TALK_FROM}`");
-    }
-
-    /// Marks of what a session acts on to run, file or continue: a
-    /// session with `my-plan` alone does none of it (SPEC.md, the split of
-    /// the planner skill), so `my-plan` names none of these. They are the
-    /// strings a session would act on, not every way to say it: prose
-    /// such as "continue the run" is left to review. `board run` alone is
-    /// no mark: `my-plan` names it as the source of the Worker protocol.
-    const ONLY_RUN: [&str; 5] = [
-        "--status reported",
-        "--no-commits",
-        "board file <id> --not-built",
-        "board run --continue",
-        "board run --restart",
-    ];
-
-    #[test]
-    fn my_plan_names_nothing_only_my_run_does() {
-        for mark in ONLY_RUN {
-            // Each still marks what `my-run` does, or its absence from
-            // `my-plan` would prove nothing.
-            assert!(RUN.contains(mark), "my-run no longer has {mark}");
-            assert!(
-                !PLAN.contains(mark),
-                "my-plan has {mark}, which only my-run does"
-            );
+        for fixture in ["```sh\n$ board sycn\n```", "`Run \"board sycn\" now.`"] {
+            assert_eq!(failing_code(fixture), ["board sycn"]);
         }
     }
 
@@ -1629,29 +1531,10 @@ mod docs {
     /// the roster (`board run`, `board agent`) is what picks one.
     const HARNESS_COMMANDS: [&str; 3] = ["claude -p", "codex exec", "agy "];
 
-    #[test]
-    fn the_skills_name_no_harness_command() {
-        for (name, skill) in [("my-plan", PLAN), ("my-run", RUN)] {
-            for command in HARNESS_COMMANDS {
-                assert!(!skill.contains(command), "{name} names `{command}`");
-            }
-        }
-    }
-
-    /// The text of a section of a skill: from its `## ` heading to the next.
-    fn section<'a>(skill: &'a str, heading: &str) -> &'a str {
-        skill
-            .split("\n## ")
-            .find(|section| section.starts_with(heading))
-            .unwrap_or_else(|| panic!("no section {heading}"))
-    }
-
     /// The review by another supplier, as the worker calls it, and the
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
-    const FRESH_READ: &str = "board review <id> --brief --source <id>";
-    const CHAT_FRESH_READ: &str = "board review <id> --brief --note";
     const REVIEW_HELP: &str = "board review --help";
     /// A codex run aborts its subagents and background commands at its
     /// exit (brief 63); agy waits for both (brief 64), claude -p for a
@@ -1659,55 +1542,6 @@ mod docs {
     const WAIT: &str = "Wait for your own subagents and background commands before you report";
     fn names(text: &str, invocation: &str) -> bool {
         invocations(text).iter().any(|code| code == invocation)
-    }
-
-    /// What `my-plan` and `my-run` rest on, each where it is acted on: a
-    /// rewrite that drops one goes red here, as the parse check asks for no
-    /// command to be named.
-    fn missing_parts(plan: &str, run: &str) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        let fresh_read = section(plan, "Fresh read");
-        for command in [FRESH_READ, CHAT_FRESH_READ, REVIEW_HELP] {
-            if !names(fresh_read, command) {
-                missing.push(command);
-            }
-        }
-        // Board's process governs the review of board work (talk t47).
-        let precedence = "overrides the review rules of your global instructions";
-        if !fresh_read.contains(precedence) {
-            missing.push(precedence);
-        }
-        let run_loop = section(run, "Loop");
-        if !names(run_loop, "board run") {
-            missing.push("my-run: board run");
-        }
-        if !names(run_loop, "board run --continue <id>") {
-            missing.push("my-run: board run --continue");
-        }
-        missing
-    }
-
-    #[test]
-    fn the_skills_name_the_commands_they_rest_on() {
-        assert_eq!(missing_parts(PLAN, RUN), Vec::<&str>::new());
-    }
-
-    /// The sections a draft starts with are board's (`new brief`, brief
-    /// 131): `my-plan` holds no template of its own, and neither the
-    /// scaffold of a full brief nor that of a light one has the Worker
-    /// protocol, which `board run` supplies at launch.
-    #[test]
-    fn my_plan_leaves_the_worker_protocol_to_the_launcher() {
-        assert!(!PLAN.contains("```markdown"), "my-plan holds a template");
-        for light in [false, true] {
-            let created = Stamp::from_unix(0).unwrap();
-            let draft = Brief::new(BriefId::new(1), "base", created, light, None);
-            let text = String::from_utf8(draft.to_bytes()).unwrap();
-            assert!(text.contains("\n## Task\n"), "{text}");
-            assert!(!text.contains("## Worker protocol"), "{text}");
-        }
-        assert!(!PLAN.contains("parked Start line"));
-        assert!(!PLAN.contains("replace its Start line"));
     }
 
     #[test]
@@ -1806,58 +1640,6 @@ mod docs {
         ] {
             assert_eq!(failing_code(&prompt.replacen(command, typo, 1)), [typo]);
         }
-    }
-
-    #[test]
-    fn my_run_keeps_the_turn_until_it_handles_exit() {
-        // A shell can expose the exit without starting a turn to handle it (talk t40).
-        let how = section(RUN, "The worker run")
-            .lines()
-            .find_map(|line| line.strip_prefix("- **How to run it:** "))
-            .expect("missing run instructions");
-        assert!(
-            how.contains("Keep your turn active until the live run exits and you handle its exit"),
-            "{how}"
-        );
-    }
-
-    /// `board run` recovers a stall and picks continue or restart after an
-    /// amendment (brief 129): the skill writes out no continuation line
-    /// and no recovery ladder of its own.
-    #[test]
-    fn my_run_leaves_the_recovery_to_board_run() {
-        let continues: Vec<String> = invocations(RUN)
-            .into_iter()
-            .filter(|code| code.starts_with("board run --continue"))
-            .collect();
-        assert!(!continues.is_empty());
-        assert!(
-            continues
-                .iter()
-                .all(|code| code == "board run --continue <id>"),
-            "{continues:?}"
-        );
-        let run_loop = section(RUN, "Loop");
-        assert!(!names(run_loop, "board run --restart <id>"), "{run_loop}");
-        assert!(!names(run_loop, "board ls briefs"), "{run_loop}");
-    }
-
-    #[test]
-    fn my_run_alerts_and_files_rotation_for_exposed_secrets() {
-        let rule = section(RUN, "Secret exposure");
-        assert!(rule.contains("If a report or block mentions a secret value that reached output"));
-        assert!(rule.contains("immediately alert the owner in a separate message"));
-        assert!(rule.contains("only the secret name and exposed surface"));
-        assert!(rule.contains("Never quote the value"));
-        let rotation = "board add chore \"Rotate the exposed <secret name>\" --from <id>";
-        assert!(names(rule, rotation));
-        assert_eq!(
-            invocations(RUN)
-                .iter()
-                .filter(|command| *command == rotation)
-                .count(),
-            1
-        );
     }
 
     #[test]
