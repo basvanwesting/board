@@ -43,9 +43,9 @@ When converting backlog into briefs, keep the item through drafting and review. 
 
 ## Fresh read
 
-Board's review overrides the review rules of your global instructions for board briefs. Before queueing or parking a full brief, use `board review <id> --brief --source <id>` for the rubric and definitions. Pass the talk or other source record. Board includes its `from:` chain, and you can repeat --source for independent roots. For chat-only Source, use `board review <id> --brief --note` with the verbatim exchange on stdin.
+Board's review overrides the review rules of your global instructions for board briefs. Before queueing or parking a full brief, run the fresh read in the background by default with `board review <id> --brief --source <id>`. Pass the talk or other source record. Board includes its `from:` chain, and you can repeat --source for independent roots. For chat-only Source, use `board review <id> --brief --note` with the verbatim exchange on stdin.
 
-If the draft names no planner and `BOARD_AGENT` is unset, pass --not-supplier with your supplier for the fresh read, and record your roster name with --planner when you queue or park. Fix or rebut findings. Use `board review --help` for follow-ups, a fresh reader, or the prompt for a fresh harness subagent if no roster agent answers.
+If the draft names no planner and `BOARD_AGENT` is unset, pass --not-supplier with your supplier for the fresh read, and record your roster name with --planner when you queue or park. Collect the result, fix or rebut routine feedback, send design choices or decisions to the owner, and finish review before queueing or parking. Use `board review --help` for follow-ups, a fresh reader, or the prompt for a fresh harness subagent if no roster agent answers.
 
 ## Communication
 
