@@ -805,10 +805,11 @@ const SECTIONS: &str = "# By hand\n\n## Task\nt\n## Design\nd\n## Premises\np\n\
 
 /// The legal moves of a brief's status, as README.md draws them; written out
 /// here rather than taken from the tool.
-const EDGES: [(&str, &str); 8] = [
+const EDGES: [(&str, &str); 9] = [
     ("draft", "queued"),
     ("draft", "parked"),
     ("parked", "queued"),
+    ("queued", "parked"),
     ("queued", "started"),
     ("started", "blocked"),
     ("blocked", "started"),
@@ -2103,11 +2104,15 @@ impl<'w> Oracle<'w> {
                 (args, Subject::Queue(number, *first))
             }
             Op::Park(draft) => {
-                let drafts = self.drafts(who);
-                let number = if drafts.is_empty() {
+                // A draft, or a queued brief: park parks both.
+                let mut candidates = self.drafts(who);
+                candidates.extend(self.open_with(who, &["queued"]));
+                candidates.sort_unstable();
+                candidates.dedup();
+                let number = if candidates.is_empty() {
                     999_999
                 } else {
-                    *draft.get(&drafts)
+                    *draft.get(&candidates)
                 };
                 (owned(&["park", &number.to_string()]), Subject::Park(number))
             }

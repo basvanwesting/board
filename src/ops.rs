@@ -242,11 +242,14 @@ fn written(project: &Project, number: BriefId, after: Option<ItemId>) -> Result<
     Ok(())
 }
 
-/// Parks a draft whose required sections hold text: `briefs/parked/`,
-/// `status: parked`, with its wait and worker tier, until the owner's word queues it. Gives what `park` prints.
+/// Parks a draft or a queued brief whose required sections hold text:
+/// `briefs/parked/`, `status: parked`, with its wait and worker tier, until
+/// the owner's word queues it. Gives what `park` prints.
 ///
-/// The refusals of `queue`, as it is the same brief, written whole: a
-/// parked brief is built with nobody watching when released.
+/// A queued brief parks again with its `first:` dropped, so its release
+/// does not bring an old priority back. The refusals of `queue`, as it is
+/// the same brief, written whole: a parked brief is built with nobody
+/// watching when released.
 pub(crate) fn park(
     project: &mut Project,
     number: BriefId,
@@ -261,8 +264,8 @@ pub(crate) fn park(
         .find_brief(number)
         .map_err(|why| refused(no_brief(number, why)))?;
     match file.status() {
-        Ok(Status::Draft) => {}
-        Ok(status) => return Err(refused(format!("it is {status}, not draft"))),
+        Ok(Status::Draft | Status::Queued) => {}
+        Ok(status) => return Err(refused(format!("it is {status}, not draft or queued"))),
         Err(bad) => return Err(refused(bad_status(&bad))),
     }
     written(project, number, after).map_err(refused)?;
@@ -276,6 +279,7 @@ pub(crate) fn park(
         file.brief.set_after(after);
     }
     planning.record(&mut file.brief, load_roster, refused)?;
+    file.brief.clear_first();
     file.transition(Transition::Park, now)
         .map_err(|error| refused(not_moved(&error, Status::Draft)))?;
     Ok(format!("parked {number}"))
@@ -691,7 +695,8 @@ pub(crate) fn amend(
 /// Makes `body` the whole of a draft's or a parked brief's file under its
 /// header (`amend --replace`): both are still the planner's to edit. A
 /// queued or later brief is refused, as its amendments are a record of
-/// what was decided when.
+/// what was decided when; so is a parked brief that has amendments, which
+/// a queued one may have gained before it was parked again.
 pub(crate) fn replace_brief(
     project: &mut Project,
     number: BriefId,
@@ -706,6 +711,17 @@ pub(crate) fn replace_brief(
         "is rewritten whole; a queued or later brief's amendments are a record",
     )
     .map_err(refused)?;
+    if file.status() == Ok(Status::Parked)
+        && file
+            .brief
+            .section(AMENDMENTS)
+            .is_some_and(|section| section.has_text())
+    {
+        return Err(refused(
+            "it is parked with amendments; those are a record, which --replace would rewrite"
+                .to_owned(),
+        ));
+    }
     project
         .brief_mut(number)
         .map_err(|why| refused(no_brief(number, why)))?

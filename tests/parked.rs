@@ -317,6 +317,8 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
     let a = world.a();
     draft(&a, 1);
     a.board(&["queue", "1"]).ok();
+    // Queued, it parks (see the next test): parked, it is refused.
+    assert_eq!(a.board(&["park", "1"]).ok(), "parked 1\n");
     // An empty draft: no sections.
     a.board(&["new", "brief", "empty"]).ok();
     draft(&a, 3);
@@ -324,7 +326,7 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
     for (args, why) in [
         (
             &["park", "1"][..],
-            "board: park 1: it is queued, not draft\n",
+            "board: park 1: it is parked, not draft or queued\n",
         ),
         (
             &["park", "2"],
@@ -340,6 +342,60 @@ fn park_refuses_what_queue_refuses_and_changes_nothing() {
     let said = a.board(&["park", "3", "--after", "c9"]).failed(1);
     assert!(said.contains("c9 was never given on this board"), "{said}");
     assert_eq!(world.remote_blobs("proj"), files);
+}
+
+/// A queued brief parks again, `first:` dropped so its release does not
+/// bring the old priority back; `--after` and `--tier` work as on a draft.
+#[test]
+fn a_queued_brief_parks_again_and_releases_without_its_first() {
+    let world = World::with_planner();
+    let a = world.a();
+    a.board(&["add", "chore", "Deploy"]).ok();
+    draft(&a, 1);
+    draft(&a, 2);
+    a.board(&["queue", "1", "--first"]).ok();
+    a.board(&["queue", "2"]).ok();
+    let queued = text(world.remote_file("proj/briefs/1-b.md"));
+    assert_eq!(header(&queued, "first").as_deref(), Some("1"));
+    assert_eq!(
+        a.board(&["park", "1", "--after", "c1", "--tier", "deep"])
+            .ok(),
+        "parked 1\n"
+    );
+    let parked = text(world.remote_file("proj/briefs/parked/1-b.md"));
+    assert_eq!(header(&parked, "status").as_deref(), Some("parked"));
+    assert_eq!(header(&parked, "first"), None, "{parked}");
+    assert_eq!(header(&parked, "after").as_deref(), Some("c1"));
+    assert_eq!(header(&parked, "tier").as_deref(), Some("deep"));
+    assert!(header(&parked, "parked").is_some(), "{parked}");
+    // Released again, it comes back unmarked: no `first:` to return to.
+    assert_eq!(a.board(&["queue", "1"]).ok(), "queued 1\n");
+    let released = text(world.remote_file("proj/briefs/1-b.md"));
+    assert_eq!(header(&released, "first"), None, "{released}");
+    assert_eq!(header(&released, "status").as_deref(), Some("queued"));
+}
+
+/// A queued brief that has amendments parks, and `amend --replace` then
+/// refuses it: the amendments are a record of what was decided when.
+#[test]
+fn a_parked_brief_with_amendments_is_not_replaced() {
+    let world = World::with_planner();
+    let a = world.a();
+    draft(&a, 1);
+    a.board(&["queue", "1"]).ok();
+    assert_eq!(
+        a.board_with_input(&["amend", "1"], b"later").ok(),
+        "amended 1\n"
+    );
+    a.board(&["park", "1"]).ok();
+    let before = text(world.remote_file("proj/briefs/parked/1-b.md"));
+    assert_eq!(
+        a.board_with_input(&["amend", "1", "--replace"], SECTIONS.as_bytes())
+            .failed(1),
+        "board: amend 1 --replace: it is parked with amendments; those are a record, \
+         which --replace would rewrite\n"
+    );
+    assert_eq!(text(world.remote_file("proj/briefs/parked/1-b.md")), before);
 }
 
 #[test]

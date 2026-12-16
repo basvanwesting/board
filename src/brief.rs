@@ -246,14 +246,16 @@ impl Transition {
         use Status::{Blocked, Draft, Filed, Parked, Queued, Reported, Started};
         use Transition::{Block, Claim, File, Park, Queue, Report, Resume};
         match (self, from) {
-            (Park, Draft) => Some(Parked),
+            // A queued brief parks again: a dependency's release cooldown can
+            // outlast the queue (owner, 2026-12-16, talk t65).
+            (Park, Draft | Queued) => Some(Parked),
             (Queue, Draft | Parked) => Some(Queued),
             (Claim, Queued) => Some(Started),
             (Block, Started) => Some(Blocked),
             (Resume, Blocked) => Some(Started),
             (Report, Started) => Some(Reported),
             (File, Reported) => Some(Filed),
-            (Park, Parked | Queued | Started | Blocked | Reported | Filed)
+            (Park, Parked | Started | Blocked | Reported | Filed)
             | (Queue, Queued | Started | Blocked | Reported | Filed)
             | (Claim, Draft | Parked | Started | Blocked | Reported | Filed)
             | (Block, Draft | Parked | Queued | Blocked | Reported | Filed)
@@ -645,6 +647,14 @@ impl Brief {
         self.set(crate::project::FIRST, &counter.to_string());
     }
 
+    /// Takes the brief out of the queue's order: no `first:` line. `park`
+    /// does, as `queue` writes `first:` only with `--first`, so a release
+    /// would otherwise bring an old priority back.
+    pub(crate) fn clear_first(&mut self) {
+        self.doc.header.remove(crate::project::FIRST);
+        self.doc.header.order(&ORDER);
+    }
+
     /// The `## ` sections of the body, in file order ([`Doc::sections`]).
     pub fn sections(&self) -> Vec<Section<'_>> {
         self.doc.sections()
@@ -796,7 +806,7 @@ mod tests {
         #[rustfmt::skip]
         let table: [(Transition, [Option<Status>; 7]); 7] = [
             // from:              draft         parked        queued         started         blocked        reported     filed
-            (Transition::Park,   [Some(Parked), NO,           NO,            NO,             NO,            NO,          NO]),
+            (Transition::Park,   [Some(Parked), NO,           Some(Parked),  NO,             NO,            NO,          NO]),
             (Transition::Queue,  [Some(Queued), Some(Queued), NO,            NO,             NO,            NO,          NO]),
             (Transition::Claim,  [NO,           NO,           Some(Started), NO,             NO,            NO,          NO]),
             (Transition::Block,  [NO,           NO,           NO,            Some(Blocked),  NO,            NO,          NO]),

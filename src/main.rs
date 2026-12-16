@@ -89,8 +89,8 @@ enum Command {
         #[command(flatten)]
         planning: PlanningArgs,
     },
-    /// Park a written draft in briefs/parked/ until the owner's word queues
-    /// it (`queue <id>`, or `queue --parked` for all)
+    /// Park a written draft, or a queued brief again, in briefs/parked/ until
+    /// the owner's word queues it (`queue <id>`, or `queue --parked` for all)
     Park {
         /// Like 128
         id: BriefId,
@@ -147,9 +147,10 @@ enum Command {
         /// Make stdin the item's body in place of the one it has; empty
         /// stdin removes it. For a draft or a parked brief, all of its file
         /// under the header (refusing unclosed fences and reserved
-        /// ## Questions, ## Amendments or ## Report headings). Not for a
-        /// talk or a queued or later brief: its turns or amendments are a
-        /// record of what was decided when
+        /// ## Questions, ## Amendments or ## Report headings), a parked one
+        /// only without amendments. Not for a talk or a queued or later
+        /// brief: its turns or amendments are a record of what was decided
+        /// when
         #[arg(long)]
         replace: bool,
     },
