@@ -28,6 +28,9 @@ Add backlog on the user's word or from a worker finding. Keep user items in Defa
 - **Decision** means outcomes differ for the user. Ask in a talk or put the finding in `Spinoff` with its source and a first body line of `Decision: <choice>`.
 - **Ready** means a concrete cost or failure with no user decision pending. Park a brief, light if simple. Batch related findings.
 - **Noise** means no concrete cost or the work is already tracked. Drop it.
+- **Upkeep** means periodic work whose scope is set by outside state at the moment it runs: dependency upgrades, security advisories, toolchain bumps. Don't park it or add it to the backlog or chores; a list of packages and versions is stale before a worker reads it. When the owner asks for it, queue one light brief that names the check to run and the rule for what to apply (for advisories: every fix past the 24 h cooldown), never the findings. What the rule leaves out is named in the report and is no reason to report not built.
+
+Upkeep covers only outside state. Other recurring finds, such as a flaky test, still go through normal triage. Nothing prompts upkeep; that gap is accepted for now.
 
 Chores are additional user steps left by a build, such as installing or deploying. Record routine verification the worker could not run in the report and commit body. Give a chore a check when the title does not make completion clear.
 
