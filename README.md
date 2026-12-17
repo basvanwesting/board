@@ -66,8 +66,10 @@ discussing → filed
 ## Install and setup
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
+
+`cargo install --locked` installs the versions in the committed `Cargo.lock`, the ones reviewed for the 24-hour rule. Plain `cargo install` takes the newest compatible release of every dependency.
 
 The boards live in a second git repository, `board-data`: private, with a remote every machine reaches over https, cloned once per machine at `$BOARD_ROOT` (default `~/Work/board-data`). The clone must be a full one, not shallow (`git clone --depth`): IDs are counted from its history. It must be on branch `main`, with its remote named `origin` and at least one commit; the tool creates everything inside it.
 
