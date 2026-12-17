@@ -277,7 +277,8 @@ enum Command {
     Review {
         /// The brief's number, like 128
         id: BriefId,
-        /// Read a builder's or planner's note from stdin
+        /// Read a builder's or planner's note from stdin: findings and
+        /// resolutions, or a draft commit message (with the first build review)
         #[arg(long)]
         note: bool,
         /// Print the review prompt with any diff inline, without starting a reviewer
@@ -1539,6 +1540,7 @@ mod docs {
     /// fresh read, as the planner does.
     const REVIEW: &str = "board review 128";
     const MANUAL_REVIEW: &str = "board agent --tier <tier> --not-supplier <supplier>";
+    const REVIEW_NOTE: &str = "board review 128 --note";
     const REVIEW_HELP: &str = "board review --help";
     /// A codex run aborts its subagents and background commands at its
     /// exit (brief 63); agy waits for both (brief 64), claude -p for a
@@ -1571,7 +1573,11 @@ mod docs {
                         .into_iter()
                         .filter(|command| command.starts_with("board review "))
                         .collect();
-                    assert_eq!(review_commands, [REVIEW, REVIEW_HELP], "{prompt}");
+                    assert_eq!(
+                        review_commands,
+                        [REVIEW, REVIEW_NOTE, REVIEW_HELP],
+                        "{prompt}"
+                    );
                     assert!(!names(&prompt, MANUAL_REVIEW), "{prompt}");
                     assert_eq!(prompt.contains(WAIT), harness == Harness::Codex, "{prompt}");
                     // The protocol stands alone (talk t53). Flag combinations
@@ -1583,7 +1589,8 @@ mod docs {
                         "stop any action that would expose it further",
                         "give the secret's name and where it appeared, never its value",
                         "--report when there is no diff",
-                        "--note for follow-ups and the commit message claim check",
+                        "Draft the commit message before the first call and send it on stdin with `board review 128 --note`",
+                        "--note for findings, follow-ups and the draft message",
                         "--fresh for another reviewer",
                         "--prompt for the packet",
                         "one `Reviewed-by: <name>` trailer per distinct reviewer, including the message check",

@@ -372,9 +372,13 @@ pub fn worker_prompt(id: BriefId, kind: BriefKind, restart: bool, harness: Harne
          - If a secret value reaches your output (tool output, log, file or commit), stop any \
          action that would expose it further. In your report or block give the secret's name \
          and where it appeared, never its value.\n\
-         - Review with `board review {id}` even for trivial edits. See `board review --help` for \
-         --report when there is no diff, --note for follow-ups and the commit message claim \
-         check, --fresh for another reviewer, and --prompt for the packet to give a fresh \
+         - Review with `board review {id}` even for trivial edits. Draft the commit message before \
+         the first call and send it on stdin with `board review {id} --note`, so one review checks \
+         the diff and the message. \
+         A message changed after review goes with the follow-up that checks the fixes. See \
+         `board review --help` for --report when there is no diff, --note for findings, \
+         follow-ups and the draft message, --fresh for another reviewer, and --prompt for the \
+         packet to give a fresh \
          harness subagent if no roster agent answers. Review a revised no-diff report with \
          --report again, including findings and resolutions. Each commit carries one \
          `Reviewed-by: <name>` trailer per distinct reviewer, including the message check, \

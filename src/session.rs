@@ -1,5 +1,5 @@
 //! The reviewer session a review stage keeps for its follow-ups (owner,
-//! 2026-12-10, talks t47 and t48): a second round or a message check
+//! 2026-12-10, talks t47 and t48): a second round or a changed message
 //! prefers the reviewer that answered before, for its warm context.
 //!
 //! A record on this machine, not on the board: a harness session lives in
