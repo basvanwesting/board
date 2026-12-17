@@ -20,7 +20,7 @@ use crate::project::{
     self, BoardPath, BriefFile, Env, Place, Project, ProjectName, QueuePlace, Slug, resolve,
 };
 use crate::review;
-use crate::roster::{self, Input, OneOff, Pick, Roster, Sessions, Tier};
+use crate::roster::{self, Asked, Input, OneOff, Pick, Roster, Sessions, Tier};
 use crate::run::AssignWorker;
 use crate::session::{Kept, Scope, Stage};
 use crate::sync::{self, Fetched, Note};
@@ -269,12 +269,13 @@ impl Board {
         // with a fresh context, and its review starts as fresh. Without
         // `run:` (a run id that never came) no session can be told from
         // an earlier run's, so none is kept or continued.
-        let scope = brief.brief.run().map(|run| {
+        let run = brief.brief.run();
+        let scope = run.as_deref().map(|run| {
             Scope::new(
                 &self.state,
                 &self.project,
                 id,
-                Stage::Build { run: &run },
+                Stage::Build { run },
                 &checkout.root,
             )
         });
@@ -303,6 +304,7 @@ impl Board {
                 None => Sessions::None,
             },
         )?;
+        self.record_round(command, id, run.as_deref(), asked, &answer);
         if let Some(scope) = &scope {
             remember(scope, answer.kept.as_ref(), command, asked.notes);
         }
@@ -383,8 +385,29 @@ impl Board {
                 another: asked.fresh,
             },
         )?;
+        self.record_round(command, id, draft.brief.run().as_deref(), asked, &answer);
         remember(&scope, answer.kept.as_ref(), command, asked.notes);
         Ok(answer.text)
+    }
+
+    fn record_round(
+        &self,
+        command: OneOff,
+        id: BriefId,
+        run: Option<&str>,
+        asked: &Reviewing<'_>,
+        answer: &Asked,
+    ) {
+        let dir = self
+            .state
+            .join("board/review-rounds")
+            .join(self.project.to_string());
+        if let Err(error) = review::save_round(&dir, &self.project, id, asked.stage, run, answer) {
+            (asked.notes)(format!(
+                "note: {command}: could not save the review round in {}: {error}",
+                dir.display()
+            ));
+        }
     }
 
     /// The findings of this project, then the roster's, which is every

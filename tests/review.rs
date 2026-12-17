@@ -188,6 +188,27 @@ fn review(a: &Machine, bin: &Path, args: &[&str], input: &str) -> (i32, String, 
     (ran.code, String::from_utf8(ran.stdout).unwrap(), ran.stderr)
 }
 
+fn round_dir(a: &Machine) -> PathBuf {
+    a.home().join(".local/state/board/review-rounds")
+}
+
+fn rounds(a: &Machine, project: &str) -> Vec<serde_json::Value> {
+    fs::read_dir(round_dir(a).join(project))
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            assert_eq!(path.extension().unwrap(), "json");
+            assert!(!path.file_name().unwrap().to_str().unwrap().contains(':'));
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(record["project"], project);
+            assert!(record["time"].as_str().unwrap().ends_with('Z'));
+            assert!(record["elapsed_ms"].as_u64().is_some());
+            record
+        })
+        .collect()
+}
+
 fn answered(by: &str, how: &str, notes: &str) -> (i32, String, String) {
     (
         0,
@@ -506,6 +527,34 @@ fn each_harness_continues_its_build_review_with_the_current_input() {
             !large_prompt.contains("DISTINCTIVE_LARGE_MARKER"),
             "{harness}: {large_prompt}"
         );
+        let rounds = rounds(&a, "proj");
+        assert_eq!(rounds.len(), 6, "{harness}: {rounds:?}");
+        for round in &rounds {
+            assert_eq!(round["brief"], 1);
+            assert_eq!(round["stage"], "build");
+            assert_eq!(round["run"], "r1");
+            assert_eq!(round["reviewer"], "rev");
+            let how = if round["continued"].as_bool().unwrap() {
+                "continued"
+            } else {
+                "fresh"
+            };
+            assert_eq!(round["answer"], format!("{how} by {harness}"));
+        }
+        assert_eq!(
+            rounds
+                .iter()
+                .filter(|round| round["continued"] == true)
+                .count(),
+            3
+        );
+        assert_eq!(
+            rounds
+                .iter()
+                .filter(|round| round["note"] == "Fixed finding 1.")
+                .count(),
+            1
+        );
     }
 }
 
@@ -517,7 +566,7 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
         let bin = bin(&world);
         fakes(&bin);
         roster(&a, harness);
-        brief(&a, 1, "builder: builder\nrun: r1\n");
+        written_draft(&a, 1);
         for (call, how, notes) in [(1, "fresh", ""), (2, "continued", CONTINUED)] {
             assert_eq!(
                 review(
@@ -539,6 +588,19 @@ fn each_draft_read_keeps_reader_permissions_on_follow_up() {
             };
             assert!(args.windows(2).any(|p| p == permission), "{args:?}");
             assert!(prompt(&bin, harness, call).starts_with(READ_PREFIX));
+        }
+        let rounds = rounds(&a, "proj");
+        assert_eq!(rounds.len(), 2);
+        for continued in [false, true] {
+            assert!(
+                rounds.iter().any(|round| {
+                    round["stage"] == "brief"
+                        && round["continued"] == continued
+                        && round["note"] == "Read this."
+                        && round["run"].is_null()
+                }),
+                "{harness}: {rounds:?}"
+            );
         }
     }
 }
@@ -606,6 +668,19 @@ fn a_session_is_not_continued_for_another_brief_stage_run_or_project() {
     assert_eq!(thread(10), None);
     assert_eq!(review(&a, &bin, &["1"], ""), continued());
     assert_eq!(thread(11).as_deref(), Some("t-7"));
+    let records = rounds(&a, "proj");
+    for (stage, run, count) in [("build", "r1", 2), ("build", "r2", 3), ("brief", "r1", 2)] {
+        assert_eq!(
+            records
+                .iter()
+                .filter(|round| {
+                    round["brief"] == 1 && round["stage"] == stage && round["run"] == run
+                })
+                .count(),
+            count
+        );
+    }
+    assert_eq!(rounds(&a, "other").len(), 1);
 }
 
 /// Without `run:` nothing tells a session from an earlier run's: every
@@ -655,6 +730,48 @@ fn a_build_review_without_a_run_id_keeps_no_session() {
     );
     let resumed = args(&bin, "codex", 4);
     assert_eq!(resumed[resumed.len() - 2], "t-1");
+    let rounds = rounds(&a, "proj");
+    assert_eq!(rounds.len(), 4);
+    let without_run: Vec<_> = rounds
+        .iter()
+        .filter(|round| round["run"].is_null())
+        .collect();
+    assert_eq!(without_run.len(), 2);
+    assert!(without_run.iter().all(|round| {
+        round["reviewer"] == "rev"
+            && round["continued"] == false
+            && round["answer"] == "plain by codex"
+    }));
+}
+
+#[test]
+fn an_unwritable_round_directory_does_not_cost_the_answer_or_session() {
+    let world = World::new();
+    let a = world.a();
+    let bin = bin(&world);
+    fakes(&bin);
+    roster(&a, "codex");
+    brief(&a, 1, "builder: builder\nrun: r1\n");
+    fs::write(a.proj().join("pending"), "first\n").unwrap();
+    let dir = round_dir(&a);
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::write(&dir, "occupied").unwrap();
+
+    let (code, stdout, stderr) = review(&a, &bin, &["1"], "");
+    assert_eq!((code, stdout.as_str()), (0, "fresh by codex\n"));
+    assert!(
+        stderr.contains("could not save the review round"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&dir).unwrap(), "occupied");
+    fs::remove_file(dir).unwrap();
+    assert_eq!(
+        review(&a, &bin, &["1"], ""),
+        answered("codex", "continued", CONTINUED)
+    );
+    let rounds = rounds(&a, "proj");
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0]["continued"], true);
 }
 
 /// The fresh read of a draft: a deep reader, the planner's supplier last,
@@ -872,6 +989,7 @@ fn draft_packet_reads_source_chains_and_the_stored_draft() {
     let (code, preview, stderr) = review(&a, &bin, &preview_args, note);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(calls(&bin, "codex"), 0);
+    assert!(!round_dir(&a).exists());
 
     assert_eq!(
         review(&a, &bin, &args, note),
@@ -1014,6 +1132,7 @@ fn report_review_checks_cited_evidence_with_or_without_a_diff() {
     let (code, preview, stderr) = review(&a, &bin, &["1", "--report", "--prompt"], report);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(calls(&bin, "codex"), 0);
+    assert!(!round_dir(&a).exists());
 
     assert_eq!(
         review(&a, &bin, &["1", "--report"], report),
@@ -1058,6 +1177,13 @@ fn report_review_checks_cited_evidence_with_or_without_a_diff() {
         assert!(stderr.contains(expected), "{stderr}");
     }
     assert_eq!(calls(&bin, "codex"), 2);
+    let rounds = rounds(&a, "proj");
+    assert_eq!(rounds.len(), 2);
+    for (note, continued) in [(report, false), (revised, true)] {
+        assert!(rounds.iter().any(|round| {
+            round["stage"] == "build" && round["note"] == note && round["continued"] == continued
+        }));
+    }
 }
 
 /// The kept reviewer left the roster's selection: a note, and a fresh one.
@@ -1136,6 +1262,18 @@ fn fresh_asks_the_other_reviewers_before_the_one_that_answered() {
     }
     // The builder's own supplier stays the last resort.
     assert_eq!(calls(&bin, "claude"), 0);
+    let rounds = rounds(&a, "proj");
+    for (reviewer, continued, count) in [("low", false, 4), ("high", false, 3), ("high", true, 3)] {
+        assert_eq!(
+            rounds
+                .iter()
+                .filter(|round| {
+                    round["reviewer"] == reviewer && round["continued"] == continued
+                })
+                .count(),
+            count
+        );
+    }
 }
 
 /// The kept reviewer cannot start: noted and counted once, not once for

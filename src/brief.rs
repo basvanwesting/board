@@ -320,6 +320,11 @@ impl Stamp {
     pub fn now() -> Option<Stamp> {
         Stamp::from_system_time(SystemTime::now())
     }
+
+    /// The UTC stamp as a filename takes it, for example `20261207T105635Z`.
+    pub(crate) fn for_filename(self) -> String {
+        self.to_string().replace(['-', ':'], "")
+    }
 }
 
 // The two calendar conversions are Howard Hinnant's `civil_from_days` and

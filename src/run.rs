@@ -530,7 +530,9 @@ fn go(
         .join("board")
         .join("runs")
         .join(board.project().to_string());
-    let stamp = file_stamp()?;
+    let stamp = Stamp::now()
+        .ok_or_else(|| Error::Setup("the clock is outside the years 1970 to 9999".to_owned()))?
+        .for_filename();
     let files = fs::create_dir_all(&dir)
         .map_err(|source| format!("cannot make {}: {source}", dir.display()))
         .and_then(|()| {
@@ -671,13 +673,6 @@ fn said(id: BriefId, what: &str, out: Option<&Path>) -> String {
         Some(out) => format!("{id} {what}  {}", out.display()),
         None => format!("{id} {what}  (no output file)"),
     }
-}
-
-/// The start time as a file name takes it: `20261207T105635Z`.
-fn file_stamp() -> Result<String, Error> {
-    let now = Stamp::now()
-        .ok_or_else(|| Error::Setup("the clock is outside the years 1970 to 9999".to_owned()))?;
-    Ok(now.to_string().replace(['-', ':'], ""))
 }
 
 /// A new run id, as `uuidgen` makes one (version 4): the form claude's

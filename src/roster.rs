@@ -20,6 +20,7 @@ use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use crate::error::Error;
 use crate::git::{Git, Oid};
@@ -564,7 +565,8 @@ impl Roster {
                 Some(_) => format!("{CONTINUED}\n\n{}", input.text()),
                 None => input.text().to_owned(),
             };
-            match agent.harness.ask(
+            let started = Instant::now();
+            let answer = agent.harness.ask(
                 &program,
                 cwd,
                 &Ask {
@@ -577,7 +579,9 @@ impl Roster {
                         Input::Review { board_root, .. } => Access::Write { board_root },
                     },
                 },
-            ) {
+            );
+            let elapsed = started.elapsed();
+            match answer {
                 Ok(answer) => {
                     if let Some(note) = answer.note {
                         notes(format!("note: {}: {note}", agent.name));
@@ -602,6 +606,9 @@ impl Roster {
                     }
                     return Ok(Asked {
                         text: answer.text.trim().to_owned(),
+                        reviewer: agent.name.clone(),
+                        continued: continued.is_some(),
+                        elapsed,
                         kept: answer.session.map(|session| Kept {
                             agent: agent.name.clone(),
                             session,
@@ -651,9 +658,12 @@ pub(crate) enum Sessions<'a> {
     },
 }
 
-/// An answer, and the session its reviewer kept for a follow-up.
+/// The answer and metadata of the successful attempt.
 pub(crate) struct Asked {
     pub(crate) text: String,
+    pub(crate) reviewer: String,
+    pub(crate) continued: bool,
+    pub(crate) elapsed: Duration,
     pub(crate) kept: Option<Kept>,
 }
 

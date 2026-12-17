@@ -1,15 +1,72 @@
-//! Brief and build review packets.
+//! Brief and build review packets and answered rounds.
 
 use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::board::BuildReview;
-use crate::brief::TIER;
+use crate::board::{BuildReview, ReviewStage};
+use crate::brief::{Stamp, TIER};
 use crate::error::Error;
 use crate::git::Git;
 use crate::id::BriefId;
 use crate::project::{BriefFile, ProjectName};
-use crate::roster::Tier;
+use crate::roster::{Asked, Tier};
+
+pub(crate) fn save_round(
+    dir: &Path,
+    project: &ProjectName,
+    id: BriefId,
+    stage: ReviewStage<'_>,
+    run: Option<&str>,
+    answer: &Asked,
+) -> io::Result<()> {
+    let (stage, note) = match stage {
+        ReviewStage::Brief { note, .. } => ("brief", note),
+        ReviewStage::Build(BuildReview::Diff(note)) => ("build", note),
+        ReviewStage::Build(BuildReview::Report(report)) => ("build", Some(report)),
+    };
+    let time = Stamp::now()
+        .ok_or_else(|| io::Error::other("the clock is outside the years 1970 to 9999"))?;
+    let record = serde_json::json!({
+        "time": time.to_string(),
+        "project": project.to_string(),
+        "brief": id.get(),
+        "stage": stage,
+        "run": run,
+        "reviewer": answer.reviewer,
+        "continued": answer.continued,
+        "elapsed_ms": answer.elapsed.as_millis(),
+        "note": note,
+        "answer": answer.text,
+    });
+    fs::create_dir_all(dir)?;
+    let stamp = time.for_filename();
+    // Keep each answer independently of the replaceable session. Exclusive
+    // creation preserves rounds that finish in the same second.
+    for suffix in 0..=u64::MAX {
+        let path = dir.join(format!("{id}-{stage}-{stamp}-{suffix}.json"));
+        let mut file = match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = serde_json::to_writer_pretty(&mut file, &record)
+            .map_err(io::Error::from)
+            .and_then(|()| file.write_all(b"\n"));
+        if written.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        return written;
+    }
+    Err(io::Error::other("review round filename suffix exhausted"))
+}
 
 const BUILD_INSTRUCTIONS: &str = concat!(
     "Change no tracked file and commit nothing. Run the project's checks (tests, lint or build) ",
