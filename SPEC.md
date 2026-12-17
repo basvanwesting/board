@@ -22,7 +22,7 @@ The independent draft read found build-changing errors in each of its first tria
 
 ## Principles
 
-Approved by the owner on 2026-12-11 (talk t52) and updated on 2026-12-14 (talk t60). The stance the principles below follow from is in `AGENTS.md` (moved there: owner, 2026-12-12, talk t56).
+Approved by the owner on 2026-12-11 (talk t52), updated on 2026-12-14 (talk t60), with principle 14 added on 2026-12-17 (talk t66). The stance the principles below follow from is in `AGENTS.md` (moved there: owner, 2026-12-12, talk t56).
 
 1. Trust inside, review afterwards. An agent works freely; another agent, of another supplier where one answers, reviews the result before the commit. The commit is the unit of trust. Reason: heavy upfront barriers slow builds and still miss design and logic errors, while an independent pre-commit review catches them without blocking normal work, and another supplier avoids shared blind spots.
 
@@ -49,6 +49,8 @@ Approved by the owner on 2026-12-11 (talk t52) and updated on 2026-12-14 (talk t
 12. The owner decides priority, design questions and the push. Everything with one defensible answer, an agent decides and reports. Reason: stopping for low-stakes choices stalls unattended runs and wastes the owner's attention, while keeping priority, design and pushing with the owner preserves control where intent and risk matter; reporting each agent decision keeps it visible and reversible. Reopened when a class of choices turns out to carry real trade-offs or irreversible effects.
 
 13. Stay minimal; avoid the handicap of a head start. Agents and harnesses improve rapidly; board adds only what they do not provide: a vendor-neutral, git-synced record of talks, briefs, chores and backlog, one serialized run per checkout, a TUI for multi-project oversight, and thin routing across subscription harnesses. Do not grow board into a general agent runtime, and routinely prune legacy migrations, unused flags, and expired harness workarounds. Reason: heavy orchestration and prescriptive tooling turn an early advantage into drag (law of the handicap of a head start), forcing maintenance against moving harnesses instead of riding their improvements. Reopened only where a capability is durable across harnesses and clearly missing from them.
+
+14. A review round is worth its cost while it is productive. The waste is in unproductive rounds at the tail, not in the number of rounds, so board sets no round limit and keeps a record of every round to judge them by. Before adding a limit, look at those records. A finding that keeps coming back across briefs is better prevented earlier: in the brief, or by a project check where a machine can tell. Reason: a fixed limit cuts a round that would find a real bug as readily as an empty one, and without records the value of late rounds is a guess. Reopened when the records show that late rounds rarely find anything that matters.
 
 ## Data
 
